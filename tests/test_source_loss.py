@@ -335,3 +335,33 @@ def test_persistent_nan_is_nan_hold_then_d8_ramp_and_estop(cfg: dict[str, Any]) 
     assert len(sent) > n_sent  # D8 conf-0 updates flowed (ramp toward safe pose)
     assert ramp_at is not None and 0.5 < ramp_at - last_good < 0.5 + 3 * CYCLE
     assert estop_at is not None and 3.0 <= estop_at - last_good < 3.0 + CYCLE
+
+
+def test_next_source_deadline_fires_exactly_at_deadline(cfg: dict[str, Any]) -> None:
+    """last + limit - last < limit in floating point must not make the live loop
+    wake at the deadline and miss it (one cycle late); mirrors the C++ twin."""
+    hits = 0
+    for last in (0.1, 1.7, 12.3456789, 1234.5678, 98765.4321, 1.0e6 + 0.3):
+        for limit in (2.0 * CYCLE, 0.2, 0.7, 3.0):
+            step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE)  # type: ignore[arg-type]
+            step.source_timeout_s, step.source_estop_s = limit, limit + 1.0
+            step.start(last)
+            naive = last + limit
+            hits += (naive - last) < limit
+            d = step.next_source_deadline(last)
+            assert d is not None and d >= naive and d - last >= limit
+            assert step.on_source_timeout(d) is not None
+            assert step.on_source_timeout(np.nextafter(d, -np.inf)) is None
+            e = step.next_source_deadline(d)
+            assert e is not None and e - last >= limit + 1.0
+            assert step.next_source_deadline(e) is None
+    assert hits > 0  # the sweep really exercises the rounding case
+
+
+def test_next_source_deadline_non_finite(cfg: dict[str, Any]) -> None:
+    step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE)  # type: ignore[arg-type]
+    step.start(10.0)
+    assert step.next_source_deadline(float("nan")) is None
+    assert step.next_source_deadline(float("inf")) is None
+    step.start(float("inf"))
+    assert step.next_source_deadline(0.0) is None

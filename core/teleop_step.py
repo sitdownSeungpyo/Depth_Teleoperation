@@ -218,8 +218,18 @@ class TeleopStep:
         """Absolute time of the next D8 threshold after ``now`` (timeout, then
         E-stop), or None once both have passed. Live loops cap their frame wait
         with it so the thresholds fire on time, not up to one cycle late."""
+        last = self._last_usable_t
         for limit in (self.source_timeout_s, self.source_estop_s):
-            deadline = self._last_usable_t + limit
+            # First double d with `d - last >= limit` (what on_source_timeout
+            # tests); in floating point that can be 1-2 ulp after last + limit,
+            # and waking at the plain sum would miss it by one cycle.
+            deadline = last + limit
+            if not (math.isfinite(deadline) and math.isfinite(now)):
+                return None
+            for _ in range(8):
+                if deadline - last >= limit:
+                    break
+                deadline = math.nextafter(deadline, math.inf)
             if deadline > now:
                 return deadline
         return None
