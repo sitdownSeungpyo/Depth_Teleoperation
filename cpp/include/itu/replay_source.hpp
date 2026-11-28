@@ -96,10 +96,14 @@ class ReplaySource : public FrameSource {
   // Realtime: start() runs a pacing thread that releases every item at
   //   start + item.t (wall clock): frames into a LatestSlot (drop-oldest),
   //   events into a lossless EventFifo (overflow -> on_event_overflow).
+  //   loop=true (realtime only; soak runs): after the last item the file is
+  //   replayed again, every item shifted by k * loop_period() (frame
+  //   timestamps and event t included, so time keeps increasing); the source
+  //   then never reaches Stopped on its own.
   enum class Pacing { Lockstep, Realtime };
 
   explicit ReplaySource(ReplayData data, Pacing pacing = Pacing::Lockstep,
-                        std::function<void()> on_event_overflow = {});
+                        std::function<void()> on_event_overflow = {}, bool loop = false);
   ~ReplaySource() override;
   ReplaySource(const ReplaySource&) = delete;
   ReplaySource& operator=(const ReplaySource&) = delete;
@@ -113,6 +117,9 @@ class ReplaySource : public FrameSource {
 
   const ReplayData& data() const { return data_; }
   const std::vector<ReplayItem>& items() const { return data_.items; }
+  // Realtime loop period: end of the last item (gap end included) + one frame
+  // period (1 / header fps, else the mean frame spacing, else 1/30 s).
+  double loop_period() const;
   // Realtime only: frames replaced in the slot before the consumer took them.
   std::uint64_t frames_dropped() const { return slot_.dropped(); }
 
@@ -121,6 +128,7 @@ class ReplaySource : public FrameSource {
 
   ReplayData data_;
   Pacing pacing_;
+  bool loop_ = false;
   std::atomic<SourceState> state_{SourceState::Connecting};
 
   // Lockstep cursor (consumer thread only).

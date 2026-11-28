@@ -237,8 +237,27 @@ ReplayData load_replay(const std::string& path) {
 
 // ---------------------------------------------------------------------------
 
-ReplaySource::ReplaySource(ReplayData data, Pacing pacing, std::function<void()> on_event_overflow)
-    : data_(std::move(data)), pacing_(pacing), fifo_(std::move(on_event_overflow)) {}
+ReplaySource::ReplaySource(ReplayData data, Pacing pacing, std::function<void()> on_event_overflow,
+                           bool loop)
+    : data_(std::move(data)), pacing_(pacing), loop_(loop && pacing == Pacing::Realtime),
+      fifo_(std::move(on_event_overflow)) {}
+
+double ReplaySource::loop_period() const {
+  double end = 0.0, first_frame = 0.0, last_frame = 0.0;
+  std::size_t frames = 0;
+  for (const ReplayItem& it : data_.items) {
+    end = std::max(end, it.t + (it.kind == ReplayItem::Kind::Gap ? it.gap_duration_s : 0.0));
+    if (it.kind != ReplayItem::Kind::Frame) continue;
+    if (frames++ == 0) first_frame = it.t;
+    last_frame = it.t;
+  }
+  double frame_dt = 1.0 / 30.0;
+  if (data_.header.fps && *data_.header.fps > 0.0 && std::isfinite(*data_.header.fps))
+    frame_dt = 1.0 / *data_.header.fps;
+  else if (frames > 1 && last_frame > first_frame)
+    frame_dt = (last_frame - first_frame) / static_cast<double>(frames - 1);
+  return end + frame_dt;
+}
 
 ReplaySource::~ReplaySource() { stop(); }
 
@@ -270,19 +289,35 @@ void ReplaySource::stop() {
 void ReplaySource::pace_loop() {
   using clock = std::chrono::steady_clock;
   const auto base = clock::now();
+  const double period = loop_ ? loop_period() : 0.0;
   try {
-    for (const ReplayItem& it : data_.items) {
-      const auto due = base + std::chrono::duration_cast<clock::duration>(
-                                  std::chrono::duration<double>(std::max(0.0, it.t)));
-      {
-        std::unique_lock<std::mutex> lk(pace_mtx_);
-        if (pace_cv_.wait_until(lk, due, [this] { return pace_stop_; })) return;
+    for (std::uint64_t k = 0;; ++k) {
+      const double shift = static_cast<double>(k) * period;
+      for (const ReplayItem& it : data_.items) {
+        const double t = it.t + shift;
+        const auto due = base + std::chrono::duration_cast<clock::duration>(
+                                    std::chrono::duration<double>(std::max(0.0, t)));
+        {
+          std::unique_lock<std::mutex> lk(pace_mtx_);
+          if (pace_cv_.wait_until(lk, due, [this] { return pace_stop_; })) return;
+        }
+        switch (it.kind) {
+          case ReplayItem::Kind::Frame: {
+            FrameItem f = it.frame;
+            f.frame.timestamp += shift;
+            slot_.put(std::move(f));
+            break;
+          }
+          case ReplayItem::Kind::Event: {
+            OperatorEvent e = it.event;
+            e.t += shift;
+            fifo_.push(std::move(e));
+            break;
+          }
+          case ReplayItem::Kind::Gap: break;  // silence comes from the item times
+        }
       }
-      switch (it.kind) {
-        case ReplayItem::Kind::Frame: slot_.put(it.frame); break;
-        case ReplayItem::Kind::Event: fifo_.push(it.event); break;
-        case ReplayItem::Kind::Gap: break;  // silence comes from the item times
-      }
+      if (!loop_) break;
     }
   } catch (const std::exception& e) {
     log_message(LogLevel::Error, std::string("replay pacing thread failed: ") + e.what());

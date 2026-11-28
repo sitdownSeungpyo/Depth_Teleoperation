@@ -90,6 +90,8 @@ if(ITU_BUILD_APPS)
     src/lockstep_driver.cpp
     src/control_pipeline.cpp
     src/replay_runner.cpp
+    src/app_runner.cpp
+    src/stop_signal.cpp
   )
   target_include_directories(itu_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_app PUBLIC itu_core itu_publisher PRIVATE nlohmann_json::nlohmann_json)
@@ -97,6 +99,14 @@ if(ITU_BUILD_APPS)
   # E2E runner (lockstep, §3/§5.7) and the control-step perf baseline.
   add_executable(itu_replay apps/itu_replay.cpp)
   target_link_libraries(itu_replay PRIVATE itu_app)
+  if(ITU_BUILD_NUMIK)
+    # --realtime --publisher mujoco; MuJoCo is a DLL, copy it next to the exe.
+    target_link_libraries(itu_replay PRIVATE itu_numik)
+    target_compile_definitions(itu_replay PRIVATE ITU_HAVE_NUMIK=1)
+    add_custom_command(TARGET itu_replay POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${MUJOCO_DIR}/bin/mujoco.dll" "$<TARGET_FILE_DIR:itu_replay>")
+  endif()
   add_executable(itu_bench_pipeline apps/itu_bench_pipeline.cpp)
   target_link_libraries(itu_bench_pipeline PRIVATE itu_app)
 

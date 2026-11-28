@@ -34,6 +34,7 @@ if(ITU_BUILD_APPS)
     test_lockstep_driver.cpp
     test_ipc_protocol.cpp
     test_control_pipeline.cpp
+    test_app_runner.cpp
   )
   target_link_libraries(itu_tests PRIVATE itu_app itu_ipc)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
@@ -65,6 +66,50 @@ else()
   gtest_discover_tests(itu_tests)
 endif()
 
+# ---- P4.5 threaded runner, process level (APP_LOOP_AND_IPC.md §7 P4.5) ----
+# Short soak (the 60 s soak is a manual run, see HANDOFF.md §8.5): exit 0 and
+# no E-stop logged. FAIL_REGULAR_EXPRESSION keeps the exit-code check.
+if(ITU_BUILD_APPS)
+  set(_itu_repo "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+  add_test(NAME app.realtime_soak_mock
+           COMMAND itu_replay --realtime --publisher mock --loop --duration 5
+                   --config "${_itu_repo}/config/default.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
+  set_tests_properties(app.realtime_soak_mock PROPERTIES
+    FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;ERROR;stop=end_of_source" TIMEOUT 30)
+  # UDP wiring: loopback only (never a robot address in tests). A non-sim
+  # publisher without deadman events keeps the deadman required (nothing moves).
+  add_test(NAME app.realtime_udp_loopback
+           COMMAND itu_replay --realtime --publisher udp --udp-host 127.0.0.1 --udp-port 39917
+                   --loop --duration 2
+                   --config "${_itu_repo}/config/default.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
+  set_tests_properties(app.realtime_udp_loopback PROPERTIES
+    FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;deadman=off" TIMEOUT 30)
+  # Explicit bench opt-out: commands flow without a deadman (loud warning).
+  add_test(NAME app.realtime_udp_allow_no_deadman
+           COMMAND itu_replay --realtime --publisher udp --udp-host 127.0.0.1 --udp-port 39917
+                   --allow-no-deadman --loop --duration 1
+                   --config "${_itu_repo}/config/default.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
+  set_tests_properties(app.realtime_udp_allow_no_deadman PROPERTIES
+    FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;deadman=required" TIMEOUT 30)
+  add_test(NAME app.realtime_udp_needs_host
+           COMMAND itu_replay --realtime --publisher udp
+                   --config "${_itu_repo}/config/default.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl")
+  set_tests_properties(app.realtime_udp_needs_host PROPERTIES WILL_FAIL TRUE)
+  if(ITU_BUILD_NUMIK)
+    add_test(NAME app.realtime_mujoco
+             COMMAND itu_replay --realtime --publisher mujoco --loop --duration 2
+                     --config "${_itu_repo}/config/default.yaml"
+                     --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING
+             WORKING_DIRECTORY "${_itu_repo}")
+    set_tests_properties(app.realtime_mujoco PROPERTIES
+      FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true" TIMEOUT 30)
+  endif()
+endif()
+
 # ---- test_e2e: Python reference vs itu_replay + compare.py (APP_LOOP_AND_IPC.md §3) ----
 # Each e2e.<fixture> test runs cpp/tools/e2e/run_e2e.py, which launches
 # run_reference.py, itu_replay --lockstep and compare.py (default.yaml + ubp.yaml).
@@ -89,6 +134,14 @@ if(ITU_BUILD_APPS)
       add_test(NAME e2e.variants
                COMMAND "${ITU_E2E_PYTHON}" "${_itu_e2e_runner}"
                        --itu-replay "$<TARGET_FILE:itu_replay>" --suite variants)
+      # P4.5: real Ctrl+C (CTRL_BREAK_EVENT / SIGINT) at a random time x20 ->
+      # exit 0, no E-stop logged, exit <= 1 s after the signal. Stdlib only.
+      add_test(NAME app.signal_shutdown
+               COMMAND "${ITU_E2E_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/app_signal_test.py"
+                       --itu-replay "$<TARGET_FILE:itu_replay>"
+                       --repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." --runs 20
+                       --min-delay 0.3 --max-delay 1.5)
+      set_tests_properties(app.signal_shutdown PROPERTIES TIMEOUT 120)
     else()
       message(WARNING "ITU_E2E=ON but no Python found: e2e.python_missing will fail")
       add_test(NAME e2e.python_missing COMMAND "${CMAKE_COMMAND}" -E false)

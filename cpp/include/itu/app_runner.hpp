@@ -1,0 +1,187 @@
+// AppRunner — the threaded (non-lockstep) app loop, APP_LOOP_AND_IPC.md §5.4/§5.6.
+//
+// Threads while running:
+//   * control  (owned here): wait for a frame (<= cycle_dt, and exactly at the
+//     next D8 threshold) -> drain the lossless event FIFO -> on_source_timeout(now)
+//     on EVERY wake-up -> ControlPipeline::on_frame if a frame arrived
+//     (-> safety.watchdog_tick() after a cmd, app/main.py parity). Events are
+//     drained after the wait so an event released before a frame is applied
+//     before that frame (the §3.3 tie order).
+//   * safety watchdog (SafetyLayer, watchdog_thread=true): watchdog_tick() every
+//     cycle_dt; E-stop("watchdog") when no update/note_alive for
+//     cycle_dt * watchdog_factor.
+//   * publisher worker (InterpolatingPublisherBase), source threads (e.g. the
+//     ReplaySource realtime pacing thread).
+// Frames cross threads only through the source's LatestSlot (drop-oldest);
+// operator events only through its EventFifo (lossless; overflow ->
+// E-stop("event overflow")). ControlPipeline belongs to the control thread
+// alone; SafetyLayer is the only object two threads touch (mutex-guarded).
+//
+// Operator events (ScriptedHotkey, created iff AppConfig::with_hotkey): the
+// event updates the hotkey state; a reset press edge calls reset_estop() (which
+// refuses while the deadman is held); an estop press latches
+// E-stop("estop hotkey") immediately (SafetyLayer::update would also latch it
+// on its next call — this just does not wait for one).
+//
+// Shutdown (normative order, §5.6), done by stop() and guarded again in the
+// destructor:
+//   1. stop_flag = true
+//   2. join the control thread (it sees the flag when its frame wait returns,
+//      <= cycle_dt); the source keeps running, so no spurious D8 E-stop; output
+//      holds the last sent pose (no ramp on shutdown)
+//   3. safety.stop(): joins the watchdog, then publisher.stop(), then hotkey.stop()
+//   4. source.stop(): joins the source threads
+// The log sink is owned by the caller and must outlive the runner.
+//
+// An exception escaping the control loop -> log Error +
+// trigger_estop("control error: <what>"), the loop ends, run() returns
+// StopReason::ControlError; the shutdown above still runs (never std::terminate).
+//
+// Windows: start() calls timeBeginPeriod(1) and stop() the matching
+// timeEndPeriod(1), so condition-variable waits and sleeps resolve to ~1 ms
+// instead of the default ~15.6 ms scheduler tick (the watchdog and the frame
+// wait time out on schedule).
+#pragma once
+
+#include "itu/control_pipeline.hpp"
+#include "itu/frame_source.hpp"
+#include "itu/publisher.hpp"
+#include "itu/safety.hpp"
+#include "itu/scripted_hotkey.hpp"
+
+#include <yaml-cpp/yaml.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+
+namespace itu {
+
+struct AppConfig {
+  YAML::Node cfg;                      // full app config (config/default.yaml schema)
+  std::string publisher_kind = "mock"; // -> build_safety_config require_reference
+  // true: ScriptedHotkey driven by the source's operator events, deadman
+  // required. false: no hotkey -> allow_without_deadman, but ONLY for sim
+  // publishers (is_sim_publisher; loud warning). For any other publisher the
+  // deadman stays required (a ScriptedHotkey that only source events can press;
+  // with none, nothing moves) unless allow_no_deadman is set explicitly.
+  bool with_hotkey = false;
+  // Explicit opt-out (itu_replay --allow-no-deadman): commands flow to a
+  // NON-sim publisher without a deadman. Bench use only; logged loudly.
+  bool allow_no_deadman = false;
+  // End the run when the source reports Stopped and no frame is left (replay EOF).
+  bool stop_at_end_of_source = true;
+};
+
+// Test instrumentation; leave empty in production. Runs on the control thread.
+struct AppHooks {
+  // After every ControlPipeline::on_frame (and its watchdog_tick). May sleep
+  // (stall tests) or throw (shutdown tests).
+  std::function<void(const StepResult&)> after_frame;
+  // After every operator event was applied.
+  std::function<void(const OperatorEvent&)> after_event;
+};
+
+// Sim publishers (mock, mujoco, pybullet): the implicit no-deadman default is
+// allowed for them only. Same set as build_safety_config's require_reference.
+bool is_sim_publisher(const std::string& kind);
+
+enum class StopReason { NotStopped, Requested, Duration, EndOfSource, ControlError };
+const char* to_string(StopReason r);
+
+struct AppStats {
+  std::uint64_t wakeups = 0;
+  std::uint64_t frames = 0;           // on_frame calls
+  std::uint64_t cmds = 0;             // stage Cmd
+  std::uint64_t events = 0;           // operator events drained and applied
+  std::uint64_t source_timeouts = 0;  // wake-ups where the D8 rule fired
+};
+
+struct AppRunResult {
+  StopReason reason = StopReason::NotStopped;
+  std::string error;  // ControlError: the exception text
+  AppStats stats;
+  bool estopped = false;  // SafetyLayer latch at the end of the run
+};
+
+class AppRunner {
+ public:
+  // The factory is called once, inside the constructor, with the callback the
+  // source must call when its event FIFO overflows (-> E-stop). Throws what
+  // the config builders / factory throw.
+  using SourceFactory =
+      std::function<std::unique_ptr<FrameSource>(std::function<void()> on_event_overflow)>;
+
+  AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher, const SourceFactory& source,
+            AppHooks hooks = {});
+  ~AppRunner();  // stop(), never throws
+  AppRunner(const AppRunner&) = delete;
+  AppRunner& operator=(const AppRunner&) = delete;
+
+  // Starts source, safety (publisher, hotkey, watchdog), then the control
+  // thread. On failure everything started is stopped again and the exception
+  // propagates. Call once.
+  void start();
+  // Async-safe request: only sets the stop flag (the control thread exits at
+  // its next wake-up). Use stop() to finish the shutdown.
+  void request_stop() { stop_flag_.store(true); }
+  // Blocks until the control loop ended on its own (EOF / error) or timeout_s.
+  bool wait_finished(double timeout_s);
+  // Full ordered shutdown (see the file comment). Idempotent. Must not be
+  // called from the control thread (or a hook).
+  void stop();
+
+  // start(), then wait until the loop ends, *external_stop becomes true
+  // (signal handler flag, polled every 10 ms) or duration_s elapses; then stop().
+  AppRunResult run(const std::atomic<bool>* external_stop = nullptr,
+                   std::optional<double> duration_s = std::nullopt);
+
+  AppStats stats() const;
+  StopReason stop_reason() const;
+  std::string error() const;
+  double cycle_dt() const { return pipeline_->cycle_dt(); }
+  // true when commands need the deadman (a hotkey exists; see AppConfig).
+  bool deadman_required() const { return hotkey_ != nullptr; }
+  SafetyLayer& safety() { return *safety_; }
+  FrameSource& source() { return *source_; }
+  Publisher& publisher() { return *publisher_; }
+
+ private:
+  void control_main();
+  void control_loop();
+  void apply_event(const OperatorEvent& e);
+  void finish(StopReason reason, std::string error = {});
+
+  // Declaration order = §5.6 ownership order; destruction runs in reverse, but
+  // the destructor stops every thread first and never relies on it.
+  AppConfig config_;
+  AppHooks hooks_;
+  std::optional<Eigen::Vector3d> gravity_cfg_;
+  std::unique_ptr<Publisher> publisher_;
+  std::unique_ptr<ScriptedHotkey> hotkey_;
+  std::unique_ptr<SafetyLayer> safety_;
+  std::unique_ptr<FrameSource> source_;
+  std::unique_ptr<ControlPipeline> pipeline_;
+
+  std::atomic<bool> stop_flag_{false};
+  std::atomic<std::uint64_t> wakeups_{0}, frames_{0}, cmds_{0}, events_{0}, timeouts_{0};
+
+  mutable std::mutex state_mtx_;
+  std::condition_variable finished_cv_;
+  bool finished_ = false;
+  StopReason reason_ = StopReason::NotStopped;
+  std::string error_;
+
+  std::mutex lifecycle_mtx_;
+  bool started_ = false, source_started_ = false, safety_started_ = false;
+  bool stopped_ = false, timer_period_ = false;
+  std::thread control_;
+};
+
+}  // namespace itu

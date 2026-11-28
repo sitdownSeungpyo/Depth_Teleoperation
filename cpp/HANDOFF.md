@@ -233,7 +233,7 @@ cpp/
   [--mode analytic] [--publisher-kind K] [--feedback none|zeros] [--deadman-script]
   [--proc-delay S] [--log-level L]`. Exit 2 on usage / config / replay errors (and
   after writing the output when > 1 % of replay lines are malformed, §6). `--realtime`
-  and `--dump-stages` are not implemented (P4.5 / on demand).
+  is the threaded runner (§8.5); `--dump-stages` is not implemented (on demand).
 - `RetargetErr` is unreachable with the current retarget: `retarget_full_upper_body`
   swallows per-arm `SingularConfigurationError` (both sides), so it is not covered by
   a fixture — the branch is kept for parity.
@@ -294,3 +294,98 @@ wrist-relative 3D hands); body→hand chaining stays in the sidecar. P4 handles
 `SkeletonAssembler` types (depth lift for `pixel2d`, synthetic neck/torso, hand
 merge) are **deferred to P5.5**; `FrameItem` / `ControlPipeline` stay unchanged when
 they land (the assembler runs on the IPC rx thread).
+
+### 8.5 Threaded runner (P4.5)
+
+- `AppRunner` (`include/itu/app_runner.hpp`, `src/app_runner.cpp`, lib `itu_app`) owns,
+  in §5.6 declaration order, the publisher, a `ScriptedHotkey` (iff `with_hotkey`),
+  the `SafetyLayer` (`watchdog_thread=true`), the `FrameSource` (built by a factory
+  that receives the event-overflow callback → `trigger_estop("event overflow")`), the
+  `ControlPipeline` and the control `std::thread`.
+- Control thread, every wake-up: `next_frame(min(cycle_dt, next D8 deadline))` →
+  (stop flag → exit, no further pipeline/safety call) → drain the event FIFO (deadman /
+  estop / reset into the ScriptedHotkey; reset press edge → `reset_estop()`; estop press
+  → `trigger_estop("estop hotkey")` at once) → `on_source_timeout(now)` → `on_frame` if a
+  frame came → `watchdog_tick()` after a cmd (main.py parity). Events are drained after
+  the wait (not before, as the §5.4 table lists) so an event released before a frame is
+  applied before it (§3.3 tie order). `now` = `perf_now_seconds()` (the clock the
+  interpolating publishers stamp against). End of a non-looping replay (source
+  `Stopped`, slot empty) ends the run.
+- Shutdown (`stop()`, again guarded in `~AppRunner`): stop flag → join control (≤
+  cycle_dt; the source still runs, so no spurious D8) → `safety.stop()` (watchdog join →
+  `publisher.stop()` → `hotkey.stop()`) → `source.stop()` → `timeEndPeriod(1)`. The log
+  sink is the caller's and must outlive the runner. A failed `start()` unwinds what it
+  started. An exception in the control loop → log Error →
+  `trigger_estop("control error: <what>")` → `StopReason::ControlError`, ordered shutdown.
+- Windows timing: `start()` calls `timeBeginPeriod(1)` (balanced in `stop()`), so cv
+  waits / sleeps resolve to ~1 ms instead of 15.6 ms. The timing tests rely on it.
+- `ReplaySource(..., Realtime, on_overflow, loop=true)` repeats the file, shifting every
+  item by `k × loop_period()` (soak runs).
+- `itu_replay --realtime --config C --replay R [flags]`. Flags (realtime only unless
+  noted):
+
+  | Flag | Meaning |
+  |---|---|
+  | `--publisher mock\|udp\|mujoco` | default mock. `mujoco` only with `ITU_BUILD_NUMIK` (mujoco.dll copied next to the exe; model `publisher.mujoco.model_path`, default `./models/ubp.xml`, cwd-relative) |
+  | `--udp-host H` | required with `--publisher udp` (the config default is a robot address) |
+  | `--udp-port P` | default `publisher.udp.port`, else 9000 |
+  | `--duration S` | stop after S s |
+  | `--loop` | repeat the replay (soak) |
+  | `--deadman-script` | (both modes) deadman required, scripted by replay events |
+  | `--allow-no-deadman` | NON-sim publishers only: let commands flow without a deadman. Bench only; loud warning |
+  | `--log-level L` | (both modes) DEBUG / INFO / WARNING / ERROR |
+
+  Deadman rule: replay with deadman/estop/reset events or `--deadman-script` → deadman
+  required (ScriptedHotkey). Otherwise sim publishers (`is_sim_publisher`: mock, mujoco,
+  pybullet) run without one (loud warning, as main.py without `--deadman`); any other
+  publisher (udp, future real ones) **keeps the deadman required — nothing is sent —
+  unless `--allow-no-deadman`** (`AppConfig::allow_no_deadman`; loud warning).
+- Stop handling (`include/itu/stop_signal.hpp`, `StopSignal`): Ctrl+C / Ctrl+Break
+  (`SetConsoleCtrlHandler`), SIGINT/SIGTERM elsewhere → `request()` only (atomic store).
+  Console close / logoff / shutdown (`CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` /
+  `CTRL_SHUTDOWN_EVENT`) → `request()` then block in the handler (its own thread) for at
+  most `kConsoleCloseWaitS` = 4 s (Windows kills the process ~5 s after, or as soon as the
+  handler returns) until main calls `mark_shutdown_done()` after the runner is destroyed
+  and output flushed. Windows delivers LOGOFF/SHUTDOWN to console processes only in some
+  session types; handled identically when they arrive. The handler is installed before
+  any loading.
+- Summary line on stdout: `realtime: stop=… frames=… cmds=… events=… dropped=…
+  source_timeouts=… wakeups=… estopped=… deadman=required|off`.
+- Exit codes:
+
+  | Code | Meaning |
+  |---|---|
+  | 0 | ok: end of replay, `--duration`, Ctrl+C / console close — also if safety latched an E-stop on the way (`estopped=`) |
+  | 1 | other error (e.g. the publisher failed to start) |
+  | 2 | usage / config / replay error; > 1 % malformed replay lines (reported after the run) |
+  | 3 | realtime: the control thread threw (E-stop("control error: …") latched, ordered shutdown ran) |
+- Tests: `AppRunner.*` in itu_tests (3 s soak; EOF stop; stop at a random time ×20 with
+  a log capture → no E-stop / ramp logged, `stop()` ≤ cycle_dt + 0.1 s; exception
+  mid-run → one E-stop("control error: …"), clean exit; destructor without `stop()`
+  joins everything, thread count back to baseline (Windows Toolhelp); failed start
+  unwinds; 200 ms control stall → E-stop("watchdog") between 133 ms and 133 + 33 +
+  15 ms after the stall began; 2000 events at 1 kHz during a ~2 kHz frame flood → all
+  applied, in order, no FIFO overflow; overflow callback → E-stop);
+  `AppRunnerDeadman.*` (udp kind without events / flag → deadman required, pipeline
+  produces cmds but the publisher receives nothing; with the flag → flows + one loud
+  warning; mock → implicit allow); `StopSignal.*` (bounded wait, wait returns on
+  `mark_shutdown_done`, `handle_console_ctrl`: C/BREAK no wait, CLOSE/LOGOFF/SHUTDOWN
+  block until done or the bound; CTRL_CLOSE itself cannot be injected in CI). ctest
+  `app.realtime_soak_mock` (5 s), `app.realtime_udp_loopback` (127.0.0.1 only),
+  `app.realtime_udp_needs_host`, `app.realtime_udp_allow_no_deadman`,
+  `app.realtime_mujoco` (NUMIK), `app.signal_shutdown`
+  (`tests/app_signal_test.py`: real CTRL_BREAK_EVENT / SIGINT at a random 0.3–1.5 s ×20
+  → exit 0, `stop=requested`, no E-stop, exit ≤ 1 s after the signal).
+- 60 s soak, by hand (host only, dev PC):
+
+  ```powershell
+  cppuild
+inja-release\itu_replay.exe --realtime --publisher mock --loop --duration 60 `
+      --config config\default.yaml --replay testsixturesrm_circle.jsonl --log-level WARNING
+  ```
+
+  Result at P4.5: `stop=duration frames=1801 cmds=1772 events=0 dropped=0
+  source_timeouts=0 wakeups=1945 estopped=false`, exit 0, wall 60.10 s.
+- Known noise (pre-existing, not P4.5): while E-stopped / deadman released, SafetyLayer
+  re-sends the held command with its original timestamp, so the interpolating publisher
+  logs "publisher input is stale" on every hold (output correctly holds the pose).
