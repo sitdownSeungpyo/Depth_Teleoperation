@@ -13,6 +13,7 @@ the pre-refactor loop body (tests/tools/dump_prerefactor_stages.py).
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -67,6 +68,42 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
     )
 
 
+def default_loop_dt(cfg: dict[str, Any]) -> float:
+    """1 / main.loop_rate_hz (default 60 Hz), as ``app/main.py::run`` computes it."""
+    return 1.0 / float(cfg.get("main", {}).get("loop_rate_hz", 60))
+
+
+def cycle_dt_from_cfg(cfg: dict[str, Any], loop_dt: float) -> float:
+    """max(loop_dt, 1 / tracker.realsense.fps) — the control cycle (§3.3)."""
+    # The main loop is paced by the camera fps, not loop_rate_hz: the watchdog
+    # budget must be based on the slower of the two, otherwise a single dropped
+    # camera frame trips it.
+    cam_fps = float(cfg.get("tracker", {}).get("realsense", {}).get("fps", 0) or 0)
+    frame_dt = 1.0 / cam_fps if cam_fps > 0 else loop_dt
+    return max(loop_dt, frame_dt)
+
+
+def source_loss_limits(cfg: dict[str, Any], cycle_dt: float) -> tuple[float, float]:
+    """(source_timeout_s, source_estop_s) from ``safety.*`` (D8, §5.5).
+
+    ``source_timeout_s`` absent or null -> 2 x cycle_dt; ``source_estop_s``
+    absent or null -> 3.0 s. Both must be finite and > 0, estop >= timeout.
+    """
+    s_cfg = cfg.get("safety", {})
+    timeout = s_cfg.get("source_timeout_s")
+    estop = s_cfg.get("source_estop_s")
+    timeout_s = 2.0 * cycle_dt if timeout is None else float(timeout)
+    estop_s = 3.0 if estop is None else float(estop)
+    if not (math.isfinite(timeout_s) and timeout_s > 0.0):
+        raise ValueError(f"safety.source_timeout_s must be finite and > 0, got {timeout_s!r}")
+    if not (math.isfinite(estop_s) and estop_s >= timeout_s):
+        raise ValueError(
+            f"safety.source_estop_s must be finite and >= source_timeout_s "
+            f"({timeout_s!r}), got {estop_s!r}"
+        )
+    return timeout_s, estop_s
+
+
 def build_safety_config(
     cfg: dict[str, Any],
     loop_dt: float,
@@ -74,12 +111,7 @@ def build_safety_config(
     publisher_kind: str = "mock",
 ) -> SafetyConfig:
     s_cfg = cfg["safety"]
-    # The main loop is paced by tracker.stream() (camera fps), not loop_rate_hz:
-    # the watchdog budget must be based on the slower of the two, otherwise a
-    # single dropped camera frame trips it.
-    cam_fps = float(cfg.get("tracker", {}).get("realsense", {}).get("fps", 0) or 0)
-    frame_dt = 1.0 / cam_fps if cam_fps > 0 else loop_dt
-    cycle_dt = max(loop_dt, frame_dt)
+    cycle_dt = cycle_dt_from_cfg(cfg, loop_dt)
     return SafetyConfig(
         deadman_key=str(s_cfg["deadman"]["key"]),
         estop_key=str(s_cfg["estop_key"]),
@@ -98,7 +130,7 @@ def build_safety_config(
     )
 
 
-Stage = Literal["align_err", "no_body", "calib", "retarget_err", "cmd"]
+Stage = Literal["align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost"]
 
 
 @dataclass
@@ -120,11 +152,28 @@ class TeleopStep:
     Owns the safety calls: ``on_frame`` calls ``safety.update`` (stage ``cmd``)
     or ``safety.note_alive`` (every other stage) itself. The caller still runs
     ``safety.watchdog_tick()`` after a ``cmd`` step, as ``app/main.py`` did.
+
+    Source loss (D8, APP_LOOP_AND_IPC.md §5.5): the caller calls
+    ``on_source_timeout(now)`` on every tick / control wake-up. Usable frames are
+    stages ``calib``, ``cmd`` and ``retarget_err``; ``no_body`` and ``align_err``
+    (and no frame at all) are not. ``start(now)`` sets the "time of start" the
+    rule counts from (default 0.0, the lockstep virtual clock origin).
     """
 
-    def __init__(self, cfg: dict[str, Any], safety: SafetyLayer) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        safety: SafetyLayer,
+        cycle_dt: float | None = None,
+    ) -> None:
         self._cfg = cfg
         self._safety = safety
+        self.cycle_dt = (
+            cycle_dt_from_cfg(cfg, default_loop_dt(cfg)) if cycle_dt is None else float(cycle_dt)
+        )
+        self.source_timeout_s, self.source_estop_s = source_loss_limits(cfg, self.cycle_dt)
+        self._last_usable_t = 0.0
+        self._last_filtered: JointCommand | None = None
         self._filt = build_filter(cfg)
 
         # Keypoint smoothing — IK 직선팔 singularity 노이즈 억제. retarget 전에 적용.
@@ -158,6 +207,48 @@ class TeleopStep:
         self.target_calib_frames = int(cfg["retarget"].get("calibration_frames", 30))
         self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
         self.calibration: Calibration | None = None
+
+    def start(self, now: float) -> None:
+        """Start the D8 source-loss timer at ``now`` (call when frames may flow)."""
+        self._last_usable_t = now
+
+    def next_source_deadline(self, now: float) -> float | None:
+        """Absolute time of the next D8 threshold after ``now`` (timeout, then
+        E-stop), or None once both have passed. Live loops cap their frame wait
+        with it so the thresholds fire on time, not up to one cycle late."""
+        for limit in (self.source_timeout_s, self.source_estop_s):
+            deadline = self._last_usable_t + limit
+            if deadline > now:
+                return deadline
+        return None
+
+    def on_source_timeout(self, now: float) -> StepResult | None:
+        """D8 rule (§5.5). None while a usable frame arrived < source_timeout_s ago.
+
+        Timed out: before the first ``cmd`` only ``note_alive`` (never ramps or
+        E-stops); after it, ``safety.update(last filtered @ now, conf=0)`` so the
+        safety layer's grace + ramp runs, and once the loss lasts
+        >= source_estop_s, ``trigger_estop("source lost")``.
+        """
+        lost_for = now - self._last_usable_t
+        if lost_for < self.source_timeout_s:
+            return None
+        safety = self._safety
+        last = self._last_filtered
+        if last is None:
+            safety.note_alive()
+            return StepResult("source_lost", None, None, 0.0)
+        safety.update(
+            JointCommand(
+                timestamp=now,
+                positions=dict(last.positions),
+                source_frame_ts=last.source_frame_ts,
+            ),
+            mean_confidence=0.0,
+        )
+        if lost_for >= self.source_estop_s:
+            safety.trigger_estop("source lost")
+        return StepResult("source_lost", None, None, 0.0)
 
     def on_frame(
         self,
@@ -208,6 +299,7 @@ class TeleopStep:
                 calibration_done = calibration
             else:
                 safety.note_alive()
+                self._last_usable_t = now
                 return StepResult("calib", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
         try:
@@ -218,6 +310,7 @@ class TeleopStep:
         except SingularConfigurationError as exc:
             log.warning("retarget skipped frame: %s", exc)
             safety.note_alive()
+            self._last_usable_t = now
             return StepResult(
                 "retarget_err", None, None, mean_conf,
                 smoothed=frame, aligned=aligned, calibration_done=calibration_done,
@@ -232,6 +325,8 @@ class TeleopStep:
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         safety.update(cmd, mean_confidence=mean_conf)
+        self._last_filtered = cmd
+        self._last_usable_t = now
         return StepResult(
             "cmd", joint_targets, cmd, mean_conf,
             smoothed=frame, aligned=aligned, calibration_done=calibration_done,

@@ -1,0 +1,225 @@
+"""P4.2: D8 source-loss rule — TeleopStep.on_source_timeout (§5.5) and its
+back-port into app/main.py::run (timeout-based frame wait)."""
+
+from __future__ import annotations
+
+import copy
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import app.main as app_main
+from core.config import load_config
+from core.safety import SafetyLayer
+from core.teleop_step import TeleopStep, build_safety_config, source_loss_limits
+from core.types import JointCommand
+from tracker.mock_tracker import MockTracker
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG = REPO_ROOT / "config" / "default.yaml"
+CYCLE = 1.0 / 30.0
+
+
+class SpySafety:
+    """Records the safety call sequence TeleopStep makes."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+
+    def note_alive(self) -> None:
+        self.calls.append(("note_alive",))
+
+    def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
+        self.calls.append(("update", command.timestamp, dict(command.positions), mean_confidence))
+
+    def trigger_estop(self, reason: str = "manual") -> None:
+        self.calls.append(("trigger_estop", reason))
+
+
+@pytest.fixture
+def cfg() -> dict[str, Any]:
+    return load_config(CONFIG)
+
+
+def test_config_defaults_and_validation(cfg: dict[str, Any]) -> None:
+    assert cfg["safety"]["source_timeout_s"] is None
+    assert source_loss_limits(cfg, CYCLE) == (2.0 * CYCLE, 3.0)
+    c = copy.deepcopy(cfg)
+    c["safety"]["source_timeout_s"] = 0.2
+    c["safety"]["source_estop_s"] = 1.0
+    assert source_loss_limits(c, CYCLE) == (0.2, 1.0)
+    for t, e in ((0.0, 3.0), (-1.0, 3.0), (float("nan"), 3.0), (0.5, 0.4), (0.1, float("inf"))):
+        c["safety"]["source_timeout_s"], c["safety"]["source_estop_s"] = t, e
+        with pytest.raises(ValueError):
+            source_loss_limits(c, CYCLE)
+    step = TeleopStep(cfg, SpySafety())  # type: ignore[arg-type]
+    assert step.cycle_dt == CYCLE and step.source_timeout_s == 2.0 * CYCLE
+
+
+def test_on_source_timeout_rule(cfg: dict[str, Any]) -> None:
+    spy = SpySafety()
+    step = TeleopStep(cfg, spy, cycle_dt=CYCLE)  # type: ignore[arg-type]
+    step.start(10.0)
+    # not timed out: no call at all
+    assert step.on_source_timeout(10.0 + 2.0 * CYCLE - 1e-9) is None
+    assert spy.calls == []
+    # timed out before the first cmd: note_alive only, never ramps / E-stops
+    r = step.on_source_timeout(10.0 + 2.0 * CYCLE + 1e-9)
+    assert r is not None and r.stage == "source_lost" and r.filtered is None
+    assert step.on_source_timeout(10.0 + 100.0).stage == "source_lost"
+    assert spy.calls == [("note_alive",), ("note_alive",)]
+
+    # after a cmd: conf-0 update of the last filtered command, stamped `now`
+    step._last_filtered = JointCommand(timestamp=11.0, positions={"r_elbow": 0.4}, source_frame_ts=11.0)
+    step._last_usable_t = 11.0
+    spy.calls.clear()
+    assert step.on_source_timeout(11.05) is None
+    step.on_source_timeout(11.1)
+    assert spy.calls == [("update", 11.1, {"r_elbow": 0.4}, 0.0)]
+    spy.calls.clear()
+    step.on_source_timeout(13.999)
+    assert spy.calls == [("update", 13.999, {"r_elbow": 0.4}, 0.0)]
+    spy.calls.clear()
+    step.on_source_timeout(14.0)  # >= source_estop_s: update THEN trigger_estop
+    assert spy.calls == [("update", 14.0, {"r_elbow": 0.4}, 0.0), ("trigger_estop", "source lost")]
+
+
+def _real_step(cfg: dict[str, Any]) -> tuple[TeleopStep, SafetyLayer, Any, list]:
+    clock = type("C", (), {"t": 0.0})()
+    sent: list[JointCommand] = []
+    pub = type("P", (), {"start": lambda s: None, "stop": lambda s: None,
+                         "set_target": lambda s, c: sent.append(c), "current": lambda s: None})()
+    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False),
+                         clock=lambda: clock.t)
+    return TeleopStep(cfg, safety, cycle_dt=CYCLE), safety, clock, sent
+
+
+def test_usable_stages_reset_the_timer_unusable_do_not(cfg: dict[str, Any]) -> None:
+    frames = MockTracker(REPO_ROOT / "tests" / "fixtures" / "tpose.jsonl", loop=False)
+    frames._load()
+    step, safety, clock, _sent = _real_step(cfg)
+    safety.start()
+    t = 0.0
+    for f in frames._frames[:40]:  # 29 calib + cmd frames
+        clock.t = t
+        res = step.on_frame(replace(f, timestamp=t), now=t, gravity_up=None)
+        t += CYCLE
+    assert res.stage == "cmd"
+    last_good = t - CYCLE
+    # align_err frames (head missing) do not reset the timer
+    bad = frames._frames[40]
+    bad = replace(bad, keypoints={k: v for k, v in bad.keypoints.items() if k != "head"}, timestamp=t)
+    clock.t = t
+    assert step.on_frame(bad, now=t, gravity_up=None).stage == "align_err"
+    tick = last_good + 2.0 * CYCLE + 1e-3
+    clock.t = tick
+    assert step.on_source_timeout(tick).stage == "source_lost"
+    # no_body (None) does not either
+    assert step.on_frame(None, now=tick, gravity_up=None).stage == "no_body"
+    assert step.on_source_timeout(tick + 1e-3) is not None
+    # a good frame does
+    good = replace(frames._frames[41], timestamp=tick + 2e-3)
+    clock.t = tick + 2e-3
+    assert step.on_frame(good, now=tick + 2e-3, gravity_up=None).stage == "cmd"
+    assert step.on_source_timeout(tick + 3e-3) is None
+    assert not safety.estopped
+
+
+# --------------------------------------------------------------- main.run
+class StallingTracker(MockTracker):
+    """Yields the first `n` frames paced at 30 Hz, then goes silent until stop()."""
+
+    def __init__(self, path: Path, n: int) -> None:
+        super().__init__(path, loop=True)
+        self._n = n
+        self.last_yield_t: float | None = None
+
+    def stream(self) -> Iterator[Any]:
+        for k, f in enumerate(super().stream()):
+            if k >= self._n:
+                break
+            self.last_yield_t = time.perf_counter()
+            yield f
+        self._stop.wait()
+
+
+def test_main_run_stalling_tracker_ramps_then_estops_at_3s(
+    monkeypatch: pytest.MonkeyPatch, arm_circle_jsonl: Path
+) -> None:
+    tracker = StallingTracker(arm_circle_jsonl, n=40)  # 30 calib frames + ~10 cmd
+    updates: list[tuple[float, float, bool]] = []
+    estops: list[tuple[float, str]] = []
+    lock = threading.Lock()
+
+    class RecordingSafety(SafetyLayer):
+        def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
+            super().update(command, mean_confidence)
+            with lock:
+                updates.append((time.perf_counter(), mean_confidence, self.debug_state()["ramping"]))
+
+        def trigger_estop(self, reason: str = "manual") -> None:
+            with lock:
+                estops.append((time.perf_counter(), reason))
+            super().trigger_estop(reason)
+            tracker.stop()  # end the run promptly once E-stopped
+
+    monkeypatch.setattr(app_main, "_build_tracker", lambda cfg, kind, replay: tracker)
+    monkeypatch.setattr(app_main, "SafetyLayer", RecordingSafety)
+
+    t0 = time.perf_counter()
+    app_main.run(CONFIG, "mock", "mock", replay=arm_circle_jsonl, duration_s=8.0)
+    wall = time.perf_counter() - t0
+
+    good = [u for u in updates if u[1] >= 0.5]
+    lost = [u for u in updates if u[1] == 0.0]
+    assert good and lost, (len(good), len(lost))
+    t_good = good[-1][0]  # last usable frame's update (stall begins)
+    assert estops and estops[0][1] == "source lost", estops  # not "watchdog"
+    dt_estop = estops[0][0] - t_good
+    assert abs(dt_estop - 3.0) <= CYCLE, dt_estop  # 3 s +/- 1 cycle (wall clock)
+    dt_lost = lost[0][0] - t_good
+    assert 2.0 * CYCLE - CYCLE <= dt_lost <= 2.0 * CYCLE + CYCLE, dt_lost
+    first_ramp = next(u[0] for u in lost if u[2])
+    assert 0.5 - CYCLE <= first_ramp - lost[0][0] <= 0.5 + CYCLE
+    assert first_ramp < estops[0][0]
+    assert wall < 7.0  # run() returned promptly after the E-stop
+    assert not any(t.name == "tracker-pump" and t.is_alive() for t in threading.enumerate())
+
+
+def test_main_run_exits_when_non_looping_stream_ends(
+    monkeypatch: pytest.MonkeyPatch, tpose_jsonl: Path
+) -> None:
+    tracker = MockTracker(tpose_jsonl, loop=False)
+    monkeypatch.setattr(app_main, "_build_tracker", lambda cfg, kind, replay: tracker)
+    t0 = time.perf_counter()
+    summary = app_main.run(CONFIG, "mock", "mock", replay=tpose_jsonl, duration_s=None)
+    assert summary["frames"] > 100
+    assert time.perf_counter() - t0 < 200 / 30 + 2.0
+    assert not any(t.name == "tracker-pump" and t.is_alive() for t in threading.enumerate())
+
+
+def test_main_run_tracker_exception_estops_and_raises(
+    monkeypatch: pytest.MonkeyPatch, tpose_jsonl: Path
+) -> None:
+    class Boom(MockTracker):
+        def stream(self) -> Iterator[Any]:
+            yield from ()
+            raise RuntimeError("camera unplugged")
+
+    estops: list[str] = []
+
+    class RecordingSafety(SafetyLayer):
+        def trigger_estop(self, reason: str = "manual") -> None:
+            estops.append(reason)
+            super().trigger_estop(reason)
+
+    monkeypatch.setattr(app_main, "_build_tracker", lambda cfg, kind, replay: Boom(tpose_jsonl))
+    monkeypatch.setattr(app_main, "SafetyLayer", RecordingSafety)
+    with pytest.raises(RuntimeError, match="camera unplugged"):
+        app_main.run(CONFIG, "mock", "mock", replay=tpose_jsonl, duration_s=5.0)
+    assert estops == ["source lost (tracker error)"]

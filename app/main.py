@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import queue
 import threading
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ import yaml
 
 from core.aligner import resolve_gravity_up
 from core.safety import PynputHotkey, SafetyLayer
-from core.teleop_step import TeleopStep, build_filter, build_safety_config
+from core.teleop_step import TeleopStep, build_filter, build_safety_config, cycle_dt_from_cfg
 from publisher.mock_publisher import MockPublisher
 from publisher.udp_publisher import UdpPublisherSkeleton
 from tracker.body_backend import BodyBackend, MediaPipeBodyBackend
@@ -281,7 +282,7 @@ def run(
         np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
     )
 
-    step = TeleopStep(cfg, safety)
+    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt))
     log.info(
         "[CALIBRATION] 양팔 자연스럽게 내리고 어깨 편안히 (~%.1fs hold). "
         "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",
@@ -296,26 +297,62 @@ def run(
     tracker.start()
     safety.start()
 
-    # Wall-clock watchdog: if frame yields stop arriving, the for-loop never iterates
-    # and the in-loop duration check would never fire. Give the tracker a chance to
-    # be stopped cleanly so the loop unblocks.
-    duration_thread: threading.Thread | None = None
-    if duration_s is not None:
-        def _stop_after_duration() -> None:
-            time.sleep(duration_s + 2.0)
-            try:
-                tracker.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        duration_thread = threading.Thread(target=_stop_after_duration, daemon=True)
-        duration_thread.start()
+    # D8 (cpp/docs/APP_LOOP_AND_IPC.md §5.5): the control loop never blocks in
+    # tracker.stream(). A pump thread iterates it into a 1-slot drop-oldest
+    # queue; the loop waits at most one cycle for a frame and runs the
+    # source-loss rule on EVERY wake-up (conf-0 ramp after source_timeout_s,
+    # E-stop("source lost") after source_estop_s). The watchdog thread stays the
+    # backstop for a stalled control loop.
+    slot: "queue.Queue[Any]" = queue.Queue(maxsize=1)
+    stream_done = threading.Event()
+    stream_error: list[BaseException] = []
+    pump_stop = threading.Event()
+
+    def _pump() -> None:
+        try:
+            for f in tracker.stream():
+                if pump_stop.is_set():
+                    break
+                try:
+                    slot.put_nowait(f)
+                except queue.Full:  # drop-oldest; this thread is the only producer
+                    try:
+                        slot.get_nowait()
+                    except queue.Empty:
+                        pass
+                    slot.put_nowait(f)
+        except BaseException as exc:  # noqa: BLE001 - reported to the control loop
+            stream_error.append(exc)
+        finally:
+            stream_done.set()
+
+    pump = threading.Thread(target=_pump, name="tracker-pump", daemon=True)
+    pump.start()
+    step.start(time.perf_counter())
 
     try:
-        for frame in tracker.stream():
+        while True:
+            # Wake at least every cycle, and exactly at the next D8 threshold.
+            timeout = step.cycle_dt
+            deadline = step.next_source_deadline(time.perf_counter())
+            if deadline is not None:
+                timeout = min(timeout, max(deadline - time.perf_counter(), 0.0))
+            try:
+                frame = slot.get(timeout=timeout)
+            except queue.Empty:
+                frame = None
             now = time.perf_counter()
             if duration_s is not None and now - start > duration_s:
                 break
+            if frame is None and stream_done.is_set() and slot.empty():
+                if stream_error:
+                    safety.trigger_estop("source lost (tracker error)")
+                    raise stream_error[0]
+                break  # end of a non-looping replay
             reset_was_pressed = _poll_reset_key(safety, hotkey, reset_key, reset_was_pressed)
+            step.on_source_timeout(now)
+            if frame is None:
+                continue
             res = step.on_frame(
                 frame, now=now, gravity_up=resolve_gravity_up(tracker, gravity_up)
             )
@@ -351,8 +388,12 @@ def run(
                     r_elb, l_elb, r_elb - l_elb,
                 )
     finally:
+        pump_stop.set()
         safety.stop()
         tracker.stop()
+        pump.join(timeout=2.0)
+        if pump.is_alive():
+            log.error("tracker pump thread did not stop within 2 s")
 
     end = time.perf_counter()
     base = post_calib_start if post_calib_start is not None else start
