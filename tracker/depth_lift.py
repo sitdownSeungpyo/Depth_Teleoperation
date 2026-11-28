@@ -52,8 +52,10 @@ def foreground_depth(
     """
     h, w = depth_image.shape
     r = window // 2
-    x0, x1 = max(0, px - r), min(w, px + r + 1)
-    y0, y1 = max(0, py - r), min(h, py + r + 1)
+    # Clamp both ends to [0, size]: a negative slice end would wrap around in
+    # numpy and sample (almost) the whole row/column for a fully-outside window.
+    x0, x1 = min(w, max(0, px - r)), max(0, min(w, px + r + 1))
+    y0, y1 = min(h, max(0, py - r)), max(0, min(h, py + r + 1))
     win = depth_image[y0:y1, x0:x1].ravel().astype(np.float64)
     valid = win[win > 0] * depth_scale
     valid = valid[(valid > 0.0) & (valid <= depth_max_m)]

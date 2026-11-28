@@ -1,0 +1,238 @@
+"""Deterministic per-frame teleop composition (Mode A, analytic).
+
+Extracted verbatim from the per-frame body of ``app/main.py::run`` (P4.1,
+cpp/docs/APP_LOOP_AND_IPC.md §3.2): keypoint smoothing -> torso alignment ->
+calibration -> retarget -> output gain -> filter -> ``safety.update`` /
+``safety.note_alive``. No clock reads and no I/O besides logging: the caller
+passes ``now`` and the resolved gravity-up vector.
+
+``tests/test_teleop_step.py`` pins this against a per-stage golden dumped from
+the pre-refactor loop body (tests/tools/dump_prerefactor_stages.py).
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+
+from core.aligner import AlignedFrame, AlignmentError, align_to_torso
+from core.filter import (
+    FilterAndLimiter,
+    JointLimits,
+    JointLimiterConfig,
+    KeypointSmoother,
+    OneEuroParams,
+)
+from core.retarget import (
+    Calibration,
+    CalibrationCollector,
+    RobotGeometry,
+    SingularConfigurationError,
+    retarget_full_upper_body,
+)
+from core.safety import SafetyConfig, SafetyLayer
+from core.types import JointCommand, SkeletonFrame
+
+log = logging.getLogger(__name__)
+
+# Simulator publishers (no physical robot). Every OTHER publisher kind is treated
+# as real hardware: the safety layer then never sends a joint it has no slew
+# reference for (fail-closed default for any new hardware backend).
+SIM_PUBLISHERS = {"mock", "mujoco", "pybullet"}
+
+
+def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
+    f_cfg = cfg["filter"]
+    one_euro = OneEuroParams(
+        min_cutoff=float(f_cfg["one_euro"]["min_cutoff"]),
+        beta=float(f_cfg["one_euro"]["beta"]),
+        d_cutoff=float(f_cfg["one_euro"].get("d_cutoff", 1.0)),
+    )
+    factor = float(f_cfg["joint_limits_factor"])
+    max_v = float(f_cfg["max_velocity_rad_s"])
+    limits = {
+        joint: JointLimits(soft_min=lo * factor, soft_max=hi * factor, max_velocity=max_v)
+        for joint, (lo, hi) in f_cfg["mechanical_limits"].items()
+    }
+    return FilterAndLimiter(
+        one_euro=one_euro,
+        limiter=JointLimiterConfig(
+            limits=limits,
+            velocity_violation_factor=float(f_cfg.get("velocity_violation_factor", 5.0)),
+            max_dt_s=float(f_cfg.get("max_dt_s", 0.15)),
+        ),
+    )
+
+
+def build_safety_config(
+    cfg: dict[str, Any],
+    loop_dt: float,
+    with_hotkey: bool,
+    publisher_kind: str = "mock",
+) -> SafetyConfig:
+    s_cfg = cfg["safety"]
+    # The main loop is paced by tracker.stream() (camera fps), not loop_rate_hz:
+    # the watchdog budget must be based on the slower of the two, otherwise a
+    # single dropped camera frame trips it.
+    cam_fps = float(cfg.get("tracker", {}).get("realsense", {}).get("fps", 0) or 0)
+    frame_dt = 1.0 / cam_fps if cam_fps > 0 else loop_dt
+    cycle_dt = max(loop_dt, frame_dt)
+    return SafetyConfig(
+        deadman_key=str(s_cfg["deadman"]["key"]),
+        estop_key=str(s_cfg["estop_key"]),
+        confidence_threshold=float(s_cfg["confidence_threshold"]),
+        loss_grace_period_s=float(s_cfg["loss_grace_period_s"]),
+        ramp_to_safe_s=float(s_cfg["ramp_to_safe_s"]),
+        # 4 x 33 ms = 133 ms at 30 fps: tolerates 2 consecutive dropped frames.
+        watchdog_factor=int(s_cfg.get("watchdog_factor", 4)),
+        cycle_dt_s=cycle_dt,
+        safe_pose=dict(s_cfg["safe_pose"]),
+        # Without --deadman there is no hotkey backend; SafetyLayer is fail-closed
+        # by default, so opt in explicitly to keep the headless/sim behaviour.
+        allow_without_deadman=not with_hotkey,
+        max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
+        require_reference=publisher_kind not in SIM_PUBLISHERS,
+    )
+
+
+Stage = Literal["align_err", "no_body", "calib", "retarget_err", "cmd"]
+
+
+@dataclass
+class StepResult:
+    stage: Stage
+    raw_targets: dict[str, float] | None  # after output_gain, before filter (cmd only)
+    filtered: JointCommand | None  # filter output (cmd only)
+    mean_confidence: float
+    # Diagnostics (not part of the §3.4 record): smoothed input, aligned frame,
+    # and the calibration when it was finalised on THIS frame.
+    smoothed: SkeletonFrame | None = None
+    aligned: AlignedFrame | None = None
+    calibration_done: Calibration | None = None
+
+
+class TeleopStep:
+    """Mode A (analytic). Deterministic: no clock reads, no I/O.
+
+    Owns the safety calls: ``on_frame`` calls ``safety.update`` (stage ``cmd``)
+    or ``safety.note_alive`` (every other stage) itself. The caller still runs
+    ``safety.watchdog_tick()`` after a ``cmd`` step, as ``app/main.py`` did.
+    """
+
+    def __init__(self, cfg: dict[str, Any], safety: SafetyLayer) -> None:
+        self._cfg = cfg
+        self._safety = safety
+        self._filt = build_filter(cfg)
+
+        # Keypoint smoothing — IK 직선팔 singularity 노이즈 억제. retarget 전에 적용.
+        kp_cfg = cfg["filter"].get("keypoint_smoother", {})
+        self._kp_smoother = KeypointSmoother(
+            OneEuroParams(
+                min_cutoff=float(kp_cfg.get("min_cutoff", 0.5)),
+                beta=float(kp_cfg.get("beta", 0.005)),
+                d_cutoff=float(kp_cfg.get("d_cutoff", 1.0)),
+            )
+        )
+
+        # Per-joint motion scaling — robot은 운영자 motion의 N%만큼만 따라가도록 dampen.
+        # 운영자 작은 motion → IK가 큰 robot angle 산출하는 amplification 억제.
+        # config.retarget.output_gain[joint_name] (기본 1.0). 0.5 = 50% 만 따라감.
+        self._output_gain: dict[str, float] = dict(cfg["retarget"].get("output_gain", {}))
+
+        # Decoupled shoulder_pitch ↔ elbow (Yi 2012 식 3에서 `-theta_5` 제거).
+        # MediaPipe elbow 노이즈가 sh_p 로 propagate 되는 것 차단.
+        self._decouple_pitch_elbow = bool(
+            cfg.get("retarget", {}).get("decouple_pitch_elbow", False)
+        )
+
+        robot_cfg = cfg["retarget"]["robot"]
+        self._robot = RobotGeometry(
+            upper_arm_length=float(robot_cfg["upper_arm_length"]),
+            lower_arm_length=float(robot_cfg["lower_arm_length"]),
+            shoulder_offset=tuple(robot_cfg["shoulder_offset"]),
+        )
+        self._fallback_arm_length = float(cfg["retarget"]["fixed_arm_length"])
+        self.target_calib_frames = int(cfg["retarget"].get("calibration_frames", 30))
+        self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
+        self.calibration: Calibration | None = None
+
+    def on_frame(
+        self,
+        frame: SkeletonFrame | None,
+        now: float,
+        gravity_up: np.ndarray | None,
+    ) -> StepResult:
+        safety = self._safety
+        if frame is None:  # no body detected (not produced by app/main.py today)
+            safety.note_alive()
+            return StepResult("no_body", None, None, 0.0)
+
+        # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
+        frame = self._kp_smoother.smooth(frame)
+        mean_conf = frame.mean_confidence()
+        try:
+            aligned = align_to_torso(frame, gravity_up=gravity_up)
+        except AlignmentError as exc:
+            log.warning("aligner skipped frame: %s", exc)
+            safety.note_alive()
+            return StepResult("align_err", None, None, mean_conf, smoothed=frame)
+
+        calibration_done: Calibration | None = None
+        if self.calibration is None:
+            self._collector.push(aligned)
+            if self._collector.ready():
+                try:
+                    calibration = self._collector.finalise(
+                        robot=self._robot,
+                        decouple_pitch_elbow=self._decouple_pitch_elbow,
+                    )
+                    # Config rest_offsets (if any) override auto-captured values
+                    # per joint — auto for unspecified joints, manual for the rest.
+                    rest_cfg = self._cfg["retarget"].get("rest_offsets") or {}
+                    if rest_cfg:
+                        calibration.rest_offsets = {
+                            **calibration.rest_offsets,
+                            **{k: float(v) for k, v in rest_cfg.items()},
+                        }
+                    log.info(
+                        "calibration done: operator_arm_length=%.3f m, rest_offsets=%s",
+                        calibration.operator_arm_length,
+                        calibration.rest_offsets,
+                    )
+                except SingularConfigurationError:
+                    calibration = Calibration(operator_arm_length=self._fallback_arm_length)
+                self.calibration = calibration
+                calibration_done = calibration
+            else:
+                safety.note_alive()
+                return StepResult("calib", None, None, mean_conf, smoothed=frame, aligned=aligned)
+
+        try:
+            joint_targets = retarget_full_upper_body(
+                aligned, self._robot, self.calibration,
+                decouple_pitch_elbow=self._decouple_pitch_elbow,
+            )
+        except SingularConfigurationError as exc:
+            log.warning("retarget skipped frame: %s", exc)
+            safety.note_alive()
+            return StepResult(
+                "retarget_err", None, None, mean_conf,
+                smoothed=frame, aligned=aligned, calibration_done=calibration_done,
+            )
+
+        # Apply per-joint motion scaling (1.0 = pass through)
+        if self._output_gain:
+            joint_targets = {
+                j: v * self._output_gain.get(j, 1.0)
+                for j, v in joint_targets.items()
+            }
+
+        cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
+        safety.update(cmd, mean_confidence=mean_conf)
+        return StepResult(
+            "cmd", joint_targets, cmd, mean_conf,
+            smoothed=frame, aligned=aligned, calibration_done=calibration_done,
+        )

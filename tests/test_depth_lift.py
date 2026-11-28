@@ -37,6 +37,17 @@ def test_foreground_empty_returns_zero() -> None:
     assert foreground_depth(np.zeros((7, 7), np.uint16), 3, 3, 7, 40.0, SCALE, MAXM) == 0.0
 
 
+def test_foreground_window_fully_outside_is_empty() -> None:
+    # Regression: px + window//2 + 1 < 0 made the slice end negative, which numpy
+    # wraps to the row end -> sampled nearly the whole row instead of nothing.
+    img = _uniform(1500, shape=(20, 20))
+    for px, py in [(-10, 10), (10, -10), (-10, -10), (-4, 10), (10, -4), (30, 10), (10, 30)]:
+        assert foreground_depth(img, px, py, 7, 40.0, SCALE, MAXM) == 0.0, (px, py)
+    # A window that still overlaps the image edge samples the overlap.
+    assert foreground_depth(img, -3, 10, 7, 40.0, SCALE, MAXM) > 0.0
+    assert foreground_depth(img, 22, 22, 7, 40.0, SCALE, MAXM) > 0.0
+
+
 def test_lifter_hole_fill_then_drop() -> None:
     lift = RobustDepthLifter(SCALE, MAXM, max_stale_frames=2)
     lift.begin_frame()

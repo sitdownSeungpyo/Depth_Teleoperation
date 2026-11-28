@@ -251,6 +251,17 @@ class SafetyLayer:
     def estopped(self) -> bool:
         return self._estopped
 
+    def debug_state(self) -> dict[str, Any]:
+        """Read-only snapshot for replay/E2E records (APP_LOOP_AND_IPC.md §3.4):
+        ``{estopped, ramping, loss_started_at, armed}``."""
+        with self._lock:
+            return {
+                "estopped": self._estopped,
+                "ramping": self._loss.ramping,
+                "loss_started_at": self._loss.started_at,
+                "armed": self._armed,
+            }
+
     def trigger_estop(self, reason: str = "manual") -> None:
         """Latch E-stop: output holds the last sent pose from now on.
 

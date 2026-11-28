@@ -17,22 +17,9 @@ from typing import Any
 import numpy as np
 import yaml
 
-from core.aligner import AlignmentError, align_to_torso, resolve_gravity_up
-from core.filter import (
-    FilterAndLimiter,
-    JointLimits,
-    JointLimiterConfig,
-    KeypointSmoother,
-    OneEuroParams,
-)
-from core.retarget import (
-    Calibration,
-    CalibrationCollector,
-    RobotGeometry,
-    SingularConfigurationError,
-    retarget_full_upper_body,
-)
-from core.safety import PynputHotkey, SafetyConfig, SafetyLayer
+from core.aligner import resolve_gravity_up
+from core.safety import PynputHotkey, SafetyLayer
+from core.teleop_step import TeleopStep, build_filter, build_safety_config
 from publisher.mock_publisher import MockPublisher
 from publisher.udp_publisher import UdpPublisherSkeleton
 from tracker.body_backend import BodyBackend, MediaPipeBodyBackend
@@ -216,33 +203,8 @@ def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None) 
     raise ValueError(f"unknown tracker: {tracker_kind}")
 
 
-def _build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
-    f_cfg = cfg["filter"]
-    one_euro = OneEuroParams(
-        min_cutoff=float(f_cfg["one_euro"]["min_cutoff"]),
-        beta=float(f_cfg["one_euro"]["beta"]),
-        d_cutoff=float(f_cfg["one_euro"].get("d_cutoff", 1.0)),
-    )
-    factor = float(f_cfg["joint_limits_factor"])
-    max_v = float(f_cfg["max_velocity_rad_s"])
-    limits = {
-        joint: JointLimits(soft_min=lo * factor, soft_max=hi * factor, max_velocity=max_v)
-        for joint, (lo, hi) in f_cfg["mechanical_limits"].items()
-    }
-    return FilterAndLimiter(
-        one_euro=one_euro,
-        limiter=JointLimiterConfig(
-            limits=limits,
-            velocity_violation_factor=float(f_cfg.get("velocity_violation_factor", 5.0)),
-            max_dt_s=float(f_cfg.get("max_dt_s", 0.15)),
-        ),
-    )
-
-
-# Simulator publishers (no physical robot). Every OTHER publisher kind is treated
-# as real hardware: the safety layer then never sends a joint it has no slew
-# reference for (fail-closed default for any new hardware backend).
-_SIM_PUBLISHERS = {"mock", "mujoco", "pybullet"}
+# Kept as a module-level name: app/sim_teleop.py and app/viz_teleop.py import it.
+_build_filter = build_filter
 
 
 def _build_safety(
@@ -253,30 +215,8 @@ def _build_safety(
     publisher_kind: str = "mock",
 ) -> tuple[SafetyLayer, PynputHotkey | None, str]:
     """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key)."""
-    s_cfg = cfg["safety"]
-    # The main loop is paced by tracker.stream() (camera fps), not loop_rate_hz:
-    # the watchdog budget must be based on the slower of the two, otherwise a
-    # single dropped camera frame trips it.
-    cam_fps = float(cfg.get("tracker", {}).get("realsense", {}).get("fps", 0) or 0)
-    frame_dt = 1.0 / cam_fps if cam_fps > 0 else loop_dt
-    cycle_dt = max(loop_dt, frame_dt)
-    reset_key = str(s_cfg.get("reset_key", "r"))
-    safety_cfg = SafetyConfig(
-        deadman_key=str(s_cfg["deadman"]["key"]),
-        estop_key=str(s_cfg["estop_key"]),
-        confidence_threshold=float(s_cfg["confidence_threshold"]),
-        loss_grace_period_s=float(s_cfg["loss_grace_period_s"]),
-        ramp_to_safe_s=float(s_cfg["ramp_to_safe_s"]),
-        # 4 x 33 ms = 133 ms at 30 fps: tolerates 2 consecutive dropped frames.
-        watchdog_factor=int(s_cfg.get("watchdog_factor", 4)),
-        cycle_dt_s=cycle_dt,
-        safe_pose=dict(s_cfg["safe_pose"]),
-        # Without --deadman there is no hotkey backend; SafetyLayer is fail-closed
-        # by default, so opt in explicitly to keep the headless/sim behaviour.
-        allow_without_deadman=not with_hotkey,
-        max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
-        require_reference=publisher_kind not in _SIM_PUBLISHERS,
-    )
+    reset_key = str(cfg["safety"].get("reset_key", "r"))
+    safety_cfg = build_safety_config(cfg, loop_dt, with_hotkey, publisher_kind)
     if not with_hotkey:
         log.warning(
             "!!! DEADMAN DISABLED: running without a deadman switch "
@@ -329,26 +269,10 @@ def run(
 
     tracker = _build_tracker(cfg, tracker_kind, replay)
     publisher = _build_publisher(cfg, publisher_kind)
-    filt = _build_filter(cfg)
     safety, hotkey, reset_key = _build_safety(
         cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
     )
     reset_was_pressed = False
-
-    # Keypoint smoothing — IK 직선팔 singularity 노이즈 억제. retarget 전에 적용.
-    kp_cfg = cfg["filter"].get("keypoint_smoother", {})
-    kp_smoother = KeypointSmoother(
-        OneEuroParams(
-            min_cutoff=float(kp_cfg.get("min_cutoff", 0.5)),
-            beta=float(kp_cfg.get("beta", 0.005)),
-            d_cutoff=float(kp_cfg.get("d_cutoff", 1.0)),
-        )
-    )
-
-    # Per-joint motion scaling — robot은 운영자 motion의 N%만큼만 따라가도록 dampen.
-    # 운영자 작은 motion → IK가 큰 robot angle 산출하는 amplification 억제.
-    # config.retarget.output_gain[joint_name] (기본 1.0). 0.5 = 50% 만 따라감.
-    output_gain: dict[str, float] = dict(cfg["retarget"].get("output_gain", {}))
 
     # Gravity-aligned aligner — 운영자 토르소 tilt 의 영향을 제거.
     # config.tracker.realsense.gravity_up (list[3]) 가 있으면 body-relative 대신 사용.
@@ -357,24 +281,11 @@ def run(
         np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
     )
 
-    # Decoupled shoulder_pitch ↔ elbow (Yi 2012 식 3에서 `-theta_5` 제거).
-    # MediaPipe elbow 노이즈가 sh_p 로 propagate 되는 것 차단.
-    decouple_pitch_elbow = bool(cfg.get("retarget", {}).get("decouple_pitch_elbow", False))
-
-    robot_cfg = cfg["retarget"]["robot"]
-    robot = RobotGeometry(
-        upper_arm_length=float(robot_cfg["upper_arm_length"]),
-        lower_arm_length=float(robot_cfg["lower_arm_length"]),
-        shoulder_offset=tuple(robot_cfg["shoulder_offset"]),
-    )
-    fallback_arm_length = float(cfg["retarget"]["fixed_arm_length"])
-    target_calib_frames = int(cfg["retarget"].get("calibration_frames", 30))
-    collector = CalibrationCollector(target_frames=target_calib_frames)
-    calibration: Calibration | None = None
+    step = TeleopStep(cfg, safety)
     log.info(
         "[CALIBRATION] 양팔 자연스럽게 내리고 어깨 편안히 (~%.1fs hold). "
         "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",
-        target_calib_frames / loop_rate,
+        step.target_calib_frames / loop_rate,
     )
 
     latencies: list[float] = []
@@ -405,63 +316,14 @@ def run(
             if duration_s is not None and now - start > duration_s:
                 break
             reset_was_pressed = _poll_reset_key(safety, hotkey, reset_key, reset_was_pressed)
-            # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
-            frame = kp_smoother.smooth(frame)
-            try:
-                gu = resolve_gravity_up(tracker, gravity_up)  # IMU if available
-                aligned = align_to_torso(frame, gravity_up=gu)
-            except AlignmentError as exc:
-                log.warning("aligner skipped frame: %s", exc)
-                safety.note_alive()
+            res = step.on_frame(
+                frame, now=now, gravity_up=resolve_gravity_up(tracker, gravity_up)
+            )
+            if post_calib_start is None and res.calibration_done is not None:
+                post_calib_start = time.perf_counter()
+            if res.stage != "cmd":
                 continue
-
-            if calibration is None:
-                collector.push(aligned)
-                if collector.ready():
-                    try:
-                        calibration = collector.finalise(
-                            robot=robot,
-                            decouple_pitch_elbow=decouple_pitch_elbow,
-                        )
-                        # Config rest_offsets (if any) override auto-captured values
-                        # per joint — auto for unspecified joints, manual for the rest.
-                        rest_cfg = cfg["retarget"].get("rest_offsets") or {}
-                        if rest_cfg:
-                            calibration.rest_offsets = {
-                                **calibration.rest_offsets,
-                                **{k: float(v) for k, v in rest_cfg.items()},
-                            }
-                        log.info(
-                            "calibration done: operator_arm_length=%.3f m, rest_offsets=%s",
-                            calibration.operator_arm_length,
-                            calibration.rest_offsets,
-                        )
-                    except SingularConfigurationError:
-                        calibration = Calibration(operator_arm_length=fallback_arm_length)
-                    post_calib_start = time.perf_counter()
-                else:
-                    safety.note_alive()
-                    continue
-
-            try:
-                joint_targets = retarget_full_upper_body(
-                    aligned, robot, calibration,
-                    decouple_pitch_elbow=decouple_pitch_elbow,
-                )
-            except SingularConfigurationError as exc:
-                log.warning("retarget skipped frame: %s", exc)
-                safety.note_alive()
-                continue
-
-            # Apply per-joint motion scaling (1.0 = pass through)
-            if output_gain:
-                joint_targets = {
-                    j: v * output_gain.get(j, 1.0)
-                    for j, v in joint_targets.items()
-                }
-
-            cmd = filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-            safety.update(cmd, mean_confidence=frame.mean_confidence())
+            cmd = res.filtered
             safety.watchdog_tick()
 
             # Latency = time from frame capture to *after* the command is forwarded.
