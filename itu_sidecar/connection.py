@@ -24,7 +24,8 @@ written whole, so the per-direction seq stays continuous).
 Exit codes returned by `run` (and used by `python -m itu_sidecar`):
   0 graceful (C++ BYE), 1 connection lost / protocol error / fatal ERROR from
   C++, 3 handshake rejected (bad token, major mismatch, closed before HELLO_ACK),
-  4 no message from C++ for PEER_TIMEOUT_S.
+  4 no message from C++ for PEER_TIMEOUT_S, 5 engine.load() failed (ERROR
+  fatal=true + BYE were sent).
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ EXIT_OK = 0
 EXIT_LOST = 1
 EXIT_REJECTED = 3
 EXIT_PEER_TIMEOUT = 4
+EXIT_LOAD_FAILED = 5
 
 
 class HandshakeRejected(Exception):
@@ -104,6 +106,7 @@ class Engine(Protocol):
     body_backend: str
     hand_backend: str
     body_kind: str
+    # Optional: `caps: list[str]` for HELLO (missing -> []).
 
     def load(self) -> dict[str, Any]:
         """Load models; returns the READY body ({load_ms, device, warmup_frames})."""
@@ -343,7 +346,7 @@ class Session:
             "body_backend": self.engine.body_backend,
             "hand_backend": self.engine.hand_backend,
             "body_kind": self.engine.body_kind,
-            "caps": [],
+            "caps": list(getattr(self.engine, "caps", [])),
         }
         hello = self.hooks.hello(hello)
         # Encoded without schema validation so fault hooks can send a bad version.
@@ -386,7 +389,21 @@ class Session:
         self._suppress_hb = not self.hooks.heartbeats_during_load
         self._start_thread(self._hb_main, "itu-sidecar-hb")
         self._start_thread(self._rx_main, "itu-sidecar-rx")
-        ready = self.engine.load()
+        try:
+            ready = self.engine.load()
+        except Exception as e:  # noqa: BLE001 - any model-load failure ends the session
+            log.exception("engine load failed")
+            self._suppress_hb = False
+            self.send(
+                T.ERROR,
+                {"code": "load_failed", "message": f"{type(e).__name__}: {e}", "fatal": True},
+            )
+            self.send(T.BYE, {"reason": "load failed"})
+            self._fail(EXIT_LOAD_FAILED, "engine load failed")
+            for t in self._threads:
+                t.join(timeout=1.0)
+            self._close()
+            return self.exit_code
         self._suppress_hb = False
         if self.hooks.before_ready(self):
             self.state = "ready"

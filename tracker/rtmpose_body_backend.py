@@ -30,6 +30,7 @@ from tracker.body_backend import (
     BodyBackend,
     BodyDetection,
     DepthDeprojector,
+    Raw2D,
     _median_depth_3x3,
 )
 from tracker.depth_lift import (
@@ -211,6 +212,13 @@ class RTMPoseBodyBackend(BodyBackend):
         timestamp_ms: int,
         depth_image: NDArray[np.uint16] | None = None,
     ) -> BodyDetection | None:
+        raw = self.detect_2d(rgb_image, timestamp_ms)
+        if raw is None:
+            return None
+        return self.lift(raw, depth_image)
+
+    def detect_2d(self, rgb_image: NDArray[np.uint8], timestamp_ms: int) -> Raw2D | None:
+        """Image -> COCO-17 pixel keypoints + scores (person 0). No depth."""
         if self._body is None:
             return None
 
@@ -223,17 +231,59 @@ class RTMPoseBodyBackend(BodyBackend):
         # Single operator — use person 0 only.
         kpts = np.asarray(keypoints_xy[0], dtype=np.float64)  # (17, 2) pixel coords
         scrs = np.asarray(scores[0], dtype=np.float64)  # (17,)
-
-        keypoints: dict[str, NDArray[np.float64]] = {}
-        confidence: dict[str, float] = {}
         h, w = rgb_image.shape[:2]
-        if self._lifter is not None:
-            self._lifter.begin_frame()
 
+        keypoints_px: dict[str, tuple[float, float]] = {}
+        score: dict[str, float] = {}
         for idx, name in self._COCO_TO_NAME.items():
             if idx >= kpts.shape[0]:
                 continue
-            score = float(scrs[idx])
+            keypoints_px[name] = (float(kpts[idx, 0]), float(kpts[idx, 1]))
+            score[name] = float(scrs[idx])
+
+        # Image-normalized wrist coords for the hand backend's crop (no MediaPipe).
+        wrist_image_xy: dict[str, tuple[float, float]] = {}
+        if kpts.shape[0] > self._RIGHT_WRIST_IDX:
+            wrist_image_xy["left"] = (
+                float(kpts[self._LEFT_WRIST_IDX, 0] / w),
+                float(kpts[self._LEFT_WRIST_IDX, 1] / h),
+            )
+            wrist_image_xy["right"] = (
+                float(kpts[self._RIGHT_WRIST_IDX, 0] / w),
+                float(kpts[self._RIGHT_WRIST_IDX, 1] / h),
+            )
+
+        # Loose body bbox from all keypoint pixels (seed for hand crops).
+        bbox: tuple[int, int, int, int] | None = None
+        if kpts.shape[0] > 0:
+            x_min = max(0, int(kpts[:, 0].min()) - 10)
+            y_min = max(0, int(kpts[:, 1].min()) - 10)
+            x_max = min(w, int(kpts[:, 0].max()) + 10)
+            y_max = min(h, int(kpts[:, 1].max()) + 10)
+            bbox = (x_min, y_min, x_max, y_max)
+
+        return Raw2D(
+            keypoints_px=keypoints_px,
+            score=score,
+            image_wh=(w, h),
+            body_bbox_xyxy=bbox,
+            wrist_image_xy=wrist_image_xy,
+        )
+
+    def lift(
+        self, raw: Raw2D, depth_image: NDArray[np.uint16] | None = None
+    ) -> BodyDetection:
+        """Existing depth lift of detect(): score gating, robust depth +
+        deprojection, temporal median, segment gate, bone stabilizer, synthetic
+        neck/torso. Stateful (temporal filters): call once per frame, in order."""
+        keypoints: dict[str, NDArray[np.float64]] = {}
+        confidence: dict[str, float] = {}
+        w, h = raw.image_wh
+        if self._lifter is not None:
+            self._lifter.begin_frame()
+
+        for name, (fx, fy) in raw.keypoints_px.items():
+            score = raw.score[name]
             if score < self._min_visibility:
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
@@ -242,7 +292,7 @@ class RTMPoseBodyBackend(BodyBackend):
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
                 continue
-            px, py = int(round(kpts[idx, 0])), int(round(kpts[idx, 1]))
+            px, py = int(round(fx)), int(round(fy))
             if px < 0 or px >= w or py < 0 or py >= h:
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
@@ -287,30 +337,9 @@ class RTMPoseBodyBackend(BodyBackend):
                 confidence["neck"], confidence["left_hip"], confidence["right_hip"]
             )
 
-        # Image-normalized wrist coords for the hand backend's crop (no MediaPipe).
-        wrist_image_xy: dict[str, tuple[float, float]] = {}
-        if kpts.shape[0] > self._RIGHT_WRIST_IDX:
-            wrist_image_xy["left"] = (
-                float(kpts[self._LEFT_WRIST_IDX, 0] / w),
-                float(kpts[self._LEFT_WRIST_IDX, 1] / h),
-            )
-            wrist_image_xy["right"] = (
-                float(kpts[self._RIGHT_WRIST_IDX, 0] / w),
-                float(kpts[self._RIGHT_WRIST_IDX, 1] / h),
-            )
-
-        # Loose body bbox from all keypoint pixels (seed for hand crops).
-        bbox: tuple[int, int, int, int] | None = None
-        if kpts.shape[0] > 0:
-            x_min = max(0, int(kpts[:, 0].min()) - 10)
-            y_min = max(0, int(kpts[:, 1].min()) - 10)
-            x_max = min(w, int(kpts[:, 0].max()) + 10)
-            y_max = min(h, int(kpts[:, 1].max()) + 10)
-            bbox = (x_min, y_min, x_max, y_max)
-
         return BodyDetection(
             keypoints=keypoints,
             confidence=confidence,
-            body_bbox_xyxy=bbox,
-            wrist_image_xy=wrist_image_xy,
+            body_bbox_xyxy=raw.body_bbox_xyxy,
+            wrist_image_xy=dict(raw.wrist_image_xy),
         )

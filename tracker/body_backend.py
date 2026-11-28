@@ -43,6 +43,26 @@ class BodyDetection:
     wrist_image_xy: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
+@dataclass
+class Raw2D:
+    """Image -> 2D part of a detection (``detect_2d``), before any depth lift.
+
+    ``keypoints_px`` / ``score`` hold the canonical names the backend forwards
+    (no synthetic neck/torso), in the backend's mapping order, as subpixel
+    pixel coords of the input image and the model's raw score (RTMPose score /
+    MediaPipe visibility; no ``min_visibility`` gating applied). ``world_xyz``
+    is MediaPipe's hip-centred ``pose_world_landmarks`` when the backend runs
+    with ``use_world_landmarks`` and the model returned them, else None.
+    """
+
+    keypoints_px: dict[str, tuple[float, float]]
+    score: dict[str, float]
+    image_wh: tuple[int, int]
+    body_bbox_xyxy: tuple[int, int, int, int] | None = None
+    wrist_image_xy: dict[str, tuple[float, float]] = field(default_factory=dict)
+    world_xyz: dict[str, tuple[float, float, float]] | None = None
+
+
 class BodyBackend(ABC):
     """Abstract base for body-pose backends."""
 
@@ -160,6 +180,13 @@ class MediaPipeBodyBackend(BodyBackend):
         timestamp_ms: int,
         depth_image: NDArray[np.uint16] | None = None,
     ) -> BodyDetection | None:
+        raw = self.detect_2d(rgb_image, timestamp_ms)
+        if raw is None:
+            return None
+        return self.lift(raw, depth_image)
+
+    def detect_2d(self, rgb_image: NDArray[np.uint8], timestamp_ms: int) -> Raw2D | None:
+        """Image -> 2D landmarks (+ world landmarks when enabled). No depth."""
         if self._landmarker is None:
             return None
         import mediapipe as mp  # type: ignore[import-not-found]
@@ -174,26 +201,66 @@ class MediaPipeBodyBackend(BodyBackend):
             if self._use_world_landmarks and result.pose_world_landmarks
             else None
         )
-
-        keypoints: dict[str, NDArray[np.float64]] = {}
-        confidence: dict[str, float] = {}
         h, w = rgb_image.shape[:2]
 
+        keypoints_px: dict[str, tuple[float, float]] = {}
+        score: dict[str, float] = {}
+        world_xyz: dict[str, tuple[float, float, float]] | None = (
+            None if world is None else {}
+        )
         for idx, name in self._LANDMARK_TO_NAME.items():
             if idx >= len(landmarks):
                 continue
             lm = landmarks[idx]
-            visibility = float(getattr(lm, "visibility", 1.0))
+            keypoints_px[name] = (float(lm.x * w), float(lm.y * h))
+            score[name] = float(getattr(lm, "visibility", 1.0))
+            if world_xyz is not None and world is not None and idx < len(world):
+                wlm = world[idx]
+                world_xyz[name] = (float(wlm.x), float(wlm.y), float(wlm.z))
+
+        wrist_image_xy: dict[str, tuple[float, float]] = {}
+        if len(landmarks) > 16:
+            wrist_image_xy["left"] = (float(landmarks[15].x), float(landmarks[15].y))
+            wrist_image_xy["right"] = (float(landmarks[16].x), float(landmarks[16].y))
+
+        # Loose body bbox from observed landmarks.
+        xs = [float(lm.x) for lm in landmarks if lm is not None]
+        ys = [float(lm.y) for lm in landmarks if lm is not None]
+        bbox: tuple[int, int, int, int] | None = None
+        if xs and ys:
+            x_min = max(0, int(min(xs) * w) - 10)
+            y_min = max(0, int(min(ys) * h) - 10)
+            x_max = min(w, int(max(xs) * w) + 10)
+            y_max = min(h, int(max(ys) * h) + 10)
+            bbox = (x_min, y_min, x_max, y_max)
+
+        return Raw2D(
+            keypoints_px=keypoints_px,
+            score=score,
+            image_wh=(w, h),
+            body_bbox_xyxy=bbox,
+            wrist_image_xy=wrist_image_xy,
+            world_xyz=world_xyz,
+        )
+
+    def lift(
+        self, raw: Raw2D, depth_image: NDArray[np.uint16] | None = None
+    ) -> BodyDetection:
+        """Existing 3D step of detect(): world landmarks, else 3x3-median depth
+        deprojection; visibility gating; synthetic neck/torso."""
+        keypoints: dict[str, NDArray[np.float64]] = {}
+        confidence: dict[str, float] = {}
+        w, h = raw.image_wh
+
+        for name, (fx, fy) in raw.keypoints_px.items():
+            visibility = raw.score[name]
             if visibility < self._min_visibility:
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
                 continue
 
-            if world is not None and idx < len(world):
-                wlm = world[idx]
-                keypoints[name] = np.array(
-                    [float(wlm.x), float(wlm.y), float(wlm.z)], dtype=np.float64
-                )
+            if raw.world_xyz is not None and name in raw.world_xyz:
+                keypoints[name] = np.array(raw.world_xyz[name], dtype=np.float64)
                 confidence[name] = visibility
                 continue
 
@@ -202,7 +269,7 @@ class MediaPipeBodyBackend(BodyBackend):
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
                 continue
-            px, py = int(round(lm.x * w)), int(round(lm.y * h))
+            px, py = int(round(fx)), int(round(fy))
             if px < 0 or px >= w or py < 0 or py >= h:
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
@@ -229,27 +296,11 @@ class MediaPipeBodyBackend(BodyBackend):
                 confidence["neck"], confidence["left_hip"], confidence["right_hip"]
             )
 
-        wrist_image_xy: dict[str, tuple[float, float]] = {}
-        if len(landmarks) > 16:
-            wrist_image_xy["left"] = (float(landmarks[15].x), float(landmarks[15].y))
-            wrist_image_xy["right"] = (float(landmarks[16].x), float(landmarks[16].y))
-
-        # Loose body bbox from observed landmarks.
-        xs = [float(lm.x) for lm in landmarks if lm is not None]
-        ys = [float(lm.y) for lm in landmarks if lm is not None]
-        bbox: tuple[int, int, int, int] | None = None
-        if xs and ys:
-            x_min = max(0, int(min(xs) * w) - 10)
-            y_min = max(0, int(min(ys) * h) - 10)
-            x_max = min(w, int(max(xs) * w) + 10)
-            y_max = min(h, int(max(ys) * h) + 10)
-            bbox = (x_min, y_min, x_max, y_max)
-
         return BodyDetection(
             keypoints=keypoints,
             confidence=confidence,
-            body_bbox_xyxy=bbox,
-            wrist_image_xy=wrist_image_xy,
+            body_bbox_xyxy=raw.body_bbox_xyxy,
+            wrist_image_xy=dict(raw.wrist_image_xy),
         )
 
 
