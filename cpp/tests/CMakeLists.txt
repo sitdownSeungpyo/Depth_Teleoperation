@@ -33,6 +33,7 @@ if(ITU_BUILD_APPS)
     test_replay.cpp
     test_lockstep_driver.cpp
     test_ipc_protocol.cpp
+    test_control_pipeline.cpp
   )
   target_link_libraries(itu_tests PRIVATE itu_app itu_ipc)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
@@ -62,4 +63,35 @@ if(ITU_REQUIRE_GOLDEN)
   gtest_discover_tests(itu_tests PROPERTIES ENVIRONMENT "ITU_REQUIRE_GOLDEN=1")
 else()
   gtest_discover_tests(itu_tests)
+endif()
+
+# ---- test_e2e: Python reference vs itu_replay + compare.py (APP_LOOP_AND_IPC.md §3) ----
+# Each e2e.<fixture> test runs cpp/tools/e2e/run_e2e.py, which launches
+# run_reference.py, itu_replay --lockstep and compare.py (default.yaml + ubp.yaml).
+# The interpreter needs numpy + pyyaml: -DITU_E2E_PYTHON=<python>, else the
+# ITU_E2E_PYTHON env var, else the first `python` on PATH at configure time.
+# Like missing golden data, a missing interpreter FAILS (opt out: -DITU_E2E=OFF).
+if(ITU_BUILD_APPS)
+  option(ITU_E2E "ctest: E2E equivalence vs the Python reference (needs Python + numpy + pyyaml)" ON)
+  if(ITU_E2E)
+    if(NOT ITU_E2E_PYTHON AND DEFINED ENV{ITU_E2E_PYTHON})
+      set(ITU_E2E_PYTHON "$ENV{ITU_E2E_PYTHON}" CACHE FILEPATH "Python for the E2E reference")
+    endif()
+    find_program(ITU_E2E_PYTHON NAMES python python3)
+    set(_itu_e2e_runner "${CMAKE_CURRENT_SOURCE_DIR}/../tools/e2e/run_e2e.py")
+    if(ITU_E2E_PYTHON)
+      message(STATUS "E2E reference Python: ${ITU_E2E_PYTHON}")
+      foreach(fx arm_circle tpose hands_wave conf_dropout align_fail nan_frame gap operator)
+        add_test(NAME e2e.${fx}
+                 COMMAND "${ITU_E2E_PYTHON}" "${_itu_e2e_runner}"
+                         --itu-replay "$<TARGET_FILE:itu_replay>" --fixture ${fx})
+      endforeach()
+      add_test(NAME e2e.variants
+               COMMAND "${ITU_E2E_PYTHON}" "${_itu_e2e_runner}"
+                       --itu-replay "$<TARGET_FILE:itu_replay>" --suite variants)
+    else()
+      message(WARNING "ITU_E2E=ON but no Python found: e2e.python_missing will fail")
+      add_test(NAME e2e.python_missing COMMAND "${CMAKE_COMMAND}" -E false)
+    endif()
+  endif()
 endif()

@@ -88,9 +88,17 @@ if(ITU_BUILD_APPS)
   add_library(itu_app
     src/replay_source.cpp
     src/lockstep_driver.cpp
+    src/control_pipeline.cpp
+    src/replay_runner.cpp
   )
   target_include_directories(itu_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_app PUBLIC itu_core itu_publisher PRIVATE nlohmann_json::nlohmann_json)
+
+  # E2E runner (lockstep, §3/§5.7) and the control-step perf baseline.
+  add_executable(itu_replay apps/itu_replay.cpp)
+  target_link_libraries(itu_replay PRIVATE itu_app)
+  add_executable(itu_bench_pipeline apps/itu_bench_pipeline.cpp)
+  target_link_libraries(itu_bench_pipeline PRIVATE itu_app)
 
   # IPC v1 wire codec (§4.3-§4.5); nlohmann::json is part of its public API.
   add_library(itu_ipc src/ipc_protocol.cpp)

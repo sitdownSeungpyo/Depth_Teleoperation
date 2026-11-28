@@ -1,0 +1,473 @@
+// ControlPipeline (Mode A, mirror of core/teleop_step.py::TeleopStep):
+// stage sequence and the exact safety call order (update / note_alive /
+// trigger_estop) with a spy, the D8 source-loss rule (§5.5), config parsing,
+// and lockstep fixture consequences through run_lockstep_replay. Equivalence
+// with the Python reference itself is the ctest e2e.* suite (run_e2e.py).
+#include "itu/config.hpp"
+#include "itu/control_pipeline.hpp"
+#include "itu/replay_runner.hpp"
+#include "itu/replay_source.hpp"
+#include "itu/udp_publisher.hpp"
+
+#include "log_capture.hpp"
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace itu;
+using Stage = StepResult::Stage;
+using itu::test_support::LogCapture;
+
+namespace {
+
+const std::string kRepo = GOLDEN_REPO_ROOT;
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+YAML::Node default_cfg() { return load_config(kRepo + "/config/default.yaml"); }
+
+class SpySafety : public SafetyCalls {
+ public:
+  void update(const JointCommand& c, double conf) override {
+    calls.push_back("update");
+    updates.push_back(c);
+    confs.push_back(conf);
+  }
+  void note_alive() override { calls.push_back("note_alive"); }
+  void trigger_estop(const std::string& reason) override {
+    calls.push_back("trigger_estop:" + reason);
+  }
+  void clear() {
+    calls.clear();
+    updates.clear();
+    confs.clear();
+  }
+  std::vector<std::string> calls;
+  std::vector<JointCommand> updates;
+  std::vector<double> confs;
+};
+
+std::vector<SkeletonFrame> tpose_frames() {
+  const ReplayData d = load_replay(kRepo + "/tests/fixtures/tpose.jsonl");
+  std::vector<SkeletonFrame> out;
+  for (const auto& it : d.items)
+    if (it.kind == ReplayItem::Kind::Frame) out.push_back(it.frame.frame);
+  return out;
+}
+
+struct Fixture {
+  Fixture() : cfg(ControlPipelineConfig::from_yaml(default_cfg())), pipe(cfg, spy) {
+    pipe.start(0.0);
+  }
+  // Runs frames [0, n) of tpose at their own timestamps; returns the last result.
+  StepResult run_until_cmd(const std::vector<SkeletonFrame>& frames, std::size_t n = 30) {
+    StepResult r;
+    for (std::size_t k = 0; k < n; ++k) r = pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    return r;
+  }
+  ControlPipelineConfig cfg;
+  SpySafety spy;
+  ControlPipeline pipe;
+};
+
+std::vector<std::string> repeat(const std::string& s, std::size_t n) {
+  return std::vector<std::string>(n, s);
+}
+
+}  // namespace
+
+TEST(ControlPipeline, CalibThenCmdStageSequenceAndSafetyCalls) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  ASSERT_GE(frames.size(), 40u);
+  ASSERT_EQ(fx.cfg.calibration_frames, 30);
+  std::vector<std::string> want = repeat("note_alive", 29);
+  for (std::size_t k = 0; k < 40; ++k) {
+    const StepResult r = fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    SCOPED_TRACE("frame " + std::to_string(k));
+    if (k < 29) {
+      EXPECT_EQ(r.stage, Stage::Calib);
+      EXPECT_FALSE(r.raw);
+      EXPECT_FALSE(r.filtered);
+      EXPECT_FALSE(fx.pipe.calibration());
+    } else {
+      EXPECT_EQ(r.stage, Stage::Cmd);
+      ASSERT_TRUE(r.raw);
+      ASSERT_TRUE(r.filtered);
+      EXPECT_EQ(r.calibration_done, k == 29);
+      EXPECT_TRUE(fx.pipe.calibration());
+      // update() gets exactly the filter output and this frame's mean confidence.
+      ASSERT_FALSE(fx.spy.updates.empty());
+      EXPECT_EQ(fx.spy.updates.back().positions, r.filtered->positions);
+      EXPECT_EQ(fx.spy.updates.back().timestamp, frames[k].timestamp);
+      EXPECT_EQ(fx.spy.updates.back().source_frame_ts, frames[k].timestamp);
+      EXPECT_EQ(fx.spy.confs.back(), r.mean_confidence);
+      want.push_back("update");
+    }
+    EXPECT_EQ(r.mean_confidence, numpy_mean_confidence(frames[k]));
+  }
+  EXPECT_EQ(fx.spy.calls, want);
+}
+
+TEST(ControlPipeline, NoBodyNotesAliveAndIsNotUsable) {
+  Fixture fx;
+  const StepResult r = fx.pipe.on_frame(std::nullopt, 0.05, std::nullopt);
+  EXPECT_EQ(r.stage, Stage::NoBody);
+  EXPECT_EQ(r.mean_confidence, 0.0);
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"note_alive"}));
+  // last_usable_t stays at start (0.0): timed out at 0.07 >= 2/30.
+  const auto lost = fx.pipe.on_source_timeout(0.07);
+  ASSERT_TRUE(lost);
+  EXPECT_EQ(lost->stage, Stage::SourceLost);
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"note_alive", "note_alive"}));
+}
+
+TEST(ControlPipeline, SourceTimeoutBeforeFirstCmdOnlyNotesAliveNeverEstops) {
+  Fixture fx;
+  EXPECT_FALSE(fx.pipe.on_source_timeout(0.05));  // < 2/30: no call at all
+  EXPECT_TRUE(fx.spy.calls.empty());
+  ASSERT_TRUE(fx.pipe.on_source_timeout(10.0));
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"note_alive"}));
+}
+
+TEST(ControlPipeline, SourceTimeoutAfterCmdUpdatesConfZeroThenEstops) {
+  Fixture fx;
+  const auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  const double t0 = frames[29].timestamp;
+  fx.spy.clear();
+
+  ASSERT_EQ(fx.pipe.next_source_deadline(t0), t0 + fx.cfg.source_timeout_s);
+  EXPECT_FALSE(fx.pipe.on_source_timeout(t0 + 0.05));
+  EXPECT_TRUE(fx.spy.calls.empty());
+
+  ASSERT_TRUE(fx.pipe.on_source_timeout(t0 + 0.07));
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"update"}));
+  EXPECT_EQ(fx.spy.confs.back(), 0.0);
+  EXPECT_EQ(fx.spy.updates.back().timestamp, t0 + 0.07);
+  EXPECT_EQ(fx.spy.updates.back().positions, last.filtered->positions);
+  EXPECT_EQ(fx.spy.updates.back().source_frame_ts, last.filtered->source_frame_ts);
+  EXPECT_FALSE(fx.spy.updates.back().velocities);
+  ASSERT_EQ(fx.pipe.next_source_deadline(t0 + 0.07), t0 + fx.cfg.source_estop_s);
+
+  fx.spy.clear();
+  ASSERT_TRUE(fx.pipe.on_source_timeout(t0 + 3.01));
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"update", "trigger_estop:source lost"}));
+  EXPECT_FALSE(fx.pipe.next_source_deadline(t0 + 3.01));
+}
+
+TEST(ControlPipeline, AlignErrNotesAliveAndDoesNotRefreshUsable) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  fx.run_until_cmd(frames);
+  const double t0 = frames[29].timestamp;
+  fx.spy.clear();
+  SkeletonFrame bad = frames[30];
+  bad.timestamp = t0 + 0.03;
+  bad.keypoints["head"] = Eigen::Vector3d(kNaN, kNaN, kNaN);
+  const StepResult r = fx.pipe.on_frame(bad, bad.timestamp, std::nullopt);
+  EXPECT_EQ(r.stage, Stage::AlignErr);
+  EXPECT_FALSE(r.raw);
+  EXPECT_EQ(r.mean_confidence, numpy_mean_confidence(bad));
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"note_alive"}));
+  EXPECT_EQ(logs.count(LogLevel::Warn, "aligner skipped frame"), 1);
+  // Usable time is still t0: the D8 rule fires 2/30 s after t0.
+  ASSERT_TRUE(fx.pipe.on_source_timeout(t0 + 0.07));
+  EXPECT_EQ(fx.spy.calls.back(), "update");
+}
+
+TEST(ControlPipeline, NanHoldSkipsFilterKeepsLastFilteredAndRecovers) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames);
+  const double t0 = frames[29].timestamp;
+  fx.spy.clear();
+  SkeletonFrame nan_wrist = frames[30];
+  nan_wrist.keypoints["right_wrist"] = Eigen::Vector3d(kNaN, 0.0, 0.0);  // conf stays high
+  const StepResult r = fx.pipe.on_frame(nan_wrist, nan_wrist.timestamp, std::nullopt);
+  EXPECT_EQ(r.stage, Stage::NanHold);
+  EXPECT_FALSE(r.raw);
+  EXPECT_FALSE(r.filtered);
+  EXPECT_EQ(fx.spy.calls, (std::vector<std::string>{"note_alive"}));
+  EXPECT_EQ(logs.count(LogLevel::Warn, "nan_hold"), 1);
+
+  // Not usable, and last_filtered is the previous cmd's output.
+  ASSERT_TRUE(fx.pipe.on_source_timeout(t0 + 0.07));
+  EXPECT_EQ(fx.spy.updates.back().positions, last.filtered->positions);
+
+  // The smoother was not poisoned: the next good frame is a finite cmd.
+  const StepResult ok = fx.pipe.on_frame(frames[31], frames[31].timestamp, std::nullopt);
+  ASSERT_EQ(ok.stage, Stage::Cmd);
+  for (const auto& [j, v] : ok.filtered->positions) EXPECT_TRUE(std::isfinite(v)) << j;
+}
+
+TEST(ControlPipeline, StageNames) {
+  EXPECT_STREQ(to_string(Stage::AlignErr), "align_err");
+  EXPECT_STREQ(to_string(Stage::NoBody), "no_body");
+  EXPECT_STREQ(to_string(Stage::Calib), "calib");
+  EXPECT_STREQ(to_string(Stage::RetargetErr), "retarget_err");
+  EXPECT_STREQ(to_string(Stage::Cmd), "cmd");
+  EXPECT_STREQ(to_string(Stage::SourceLost), "source_lost");
+  EXPECT_STREQ(to_string(Stage::NanHold), "nan_hold");
+}
+
+TEST(ControlPipeline, NumpyMeanConfidenceIsPairwiseLikeNumpy) {
+  // Values where numpy's pairwise sum and a sequential sum differ in the last
+  // bit (np.mean -> 0.6463636363636365, sequential -> 0.6463636363636364).
+  const double v[] = {0.66, 0.58, 0.83, 0.54, 0.77, 0.68, 0.53, 0.75, 0.52, 0.72, 0.53};
+  SkeletonFrame f;
+  for (int k = 0; k < 11; ++k) f.confidence["k" + std::string(k < 10 ? "0" : "") + std::to_string(k)] = v[k];
+  EXPECT_EQ(numpy_mean_confidence(f), 0.6463636363636365);
+  EXPECT_EQ(f.mean_confidence(), 0.6463636363636364);
+  EXPECT_EQ(numpy_mean_confidence(SkeletonFrame{}), 0.0);
+}
+
+// ------------------------------------------------------------------ config
+TEST(ControlPipelineConfig, SourceLossLimitsDefaultsAndValidation) {
+  const double cyc = 1.0 / 30.0;
+  auto limits = [&](const char* yaml) { return source_loss_limits(YAML::Load(yaml), cyc); };
+  EXPECT_EQ(limits("{safety: {source_timeout_s: null, source_estop_s: null}}"),
+            std::make_pair(2.0 * cyc, 3.0));
+  EXPECT_EQ(limits("{}"), std::make_pair(2.0 * cyc, 3.0));
+  EXPECT_EQ(limits("{safety: {source_timeout_s: 0.1, source_estop_s: 0.5}}"),
+            std::make_pair(0.1, 0.5));
+  EXPECT_EQ(limits("{safety: {source_timeout_s: 0.2, source_estop_s: 0.2}}"),
+            std::make_pair(0.2, 0.2));
+  for (const char* bad : {"{safety: {source_timeout_s: 0}}", "{safety: {source_timeout_s: -1}}",
+                          "{safety: {source_timeout_s: .inf}}", "{safety: {source_timeout_s: .nan}}",
+                          "{safety: {source_timeout_s: 0.1, source_estop_s: 0.05}}",
+                          "{safety: {source_estop_s: .inf}}", "{safety: {source_estop_s: 0.01}}"}) {
+    SCOPED_TRACE(bad);
+    EXPECT_THROW(limits(bad), std::invalid_argument);
+  }
+  EXPECT_THROW(limits("{safety: {source_timeout_s: abc}}"), std::runtime_error);
+}
+
+TEST(ControlPipelineConfig, CycleDtIsSlowerOfLoopAndCamera) {
+  auto cyc = [](const char* yaml) {
+    const YAML::Node n = YAML::Load(yaml);
+    return cycle_dt_from_cfg(n, default_loop_dt(n));
+  };
+  EXPECT_EQ(cyc("{main: {loop_rate_hz: 60}, tracker: {realsense: {fps: 30}}}"), 1.0 / 30.0);
+  EXPECT_EQ(cyc("{main: {loop_rate_hz: 60}, tracker: {realsense: {fps: null}}}"), 1.0 / 60.0);
+  EXPECT_EQ(cyc("{main: {loop_rate_hz: 60}, tracker: {realsense: {fps: 0}}}"), 1.0 / 60.0);
+  EXPECT_EQ(cyc("{main: {loop_rate_hz: 20}, tracker: {realsense: {fps: 30}}}"), 1.0 / 20.0);
+  EXPECT_EQ(cyc("{}"), 1.0 / 60.0);
+}
+
+TEST(ControlPipelineConfig, BuildSafetyConfigFromRepoConfig) {
+  const YAML::Node cfg = default_cfg();
+  const double loop_dt = default_loop_dt(cfg);
+  const SafetyConfig c = build_safety_config(cfg, loop_dt, /*with_hotkey=*/false, "mock");
+  EXPECT_EQ(c.deadman_key, "space");
+  EXPECT_EQ(c.estop_key, "esc");
+  EXPECT_EQ(c.confidence_threshold, 0.5);
+  EXPECT_EQ(c.loss_grace_period_s, 0.5);
+  EXPECT_EQ(c.ramp_to_safe_s, 1.5);
+  EXPECT_EQ(c.watchdog_factor, 4);
+  EXPECT_EQ(c.cycle_dt_s, 1.0 / 30.0);
+  EXPECT_EQ(c.max_output_velocity_rad_s, 3.0);
+  EXPECT_EQ(c.safe_pose.size(), 13u);
+  EXPECT_EQ(c.safe_pose.at("r_shoulder_pitch"), 1.4);
+  EXPECT_TRUE(c.allow_without_deadman);
+  EXPECT_FALSE(c.require_reference);
+  EXPECT_TRUE(c.watchdog_thread);
+  EXPECT_FALSE(build_safety_config(cfg, loop_dt, true, "mock").allow_without_deadman);
+  for (const char* sim : {"mock", "mujoco", "pybullet"})
+    EXPECT_FALSE(build_safety_config(cfg, loop_dt, false, sim).require_reference) << sim;
+  for (const char* hw : {"udp", "dynamixel", "anything"})
+    EXPECT_TRUE(build_safety_config(cfg, loop_dt, false, hw).require_reference) << hw;
+  EXPECT_THROW(build_safety_config(YAML::Load("{safety: {estop_key: esc}}"), loop_dt, false),
+               std::runtime_error);
+}
+
+TEST(ControlPipelineConfig, FromYamlMirrorsTeleopStepBuilders) {
+  const ControlPipelineConfig d = ControlPipelineConfig::from_yaml(default_cfg());
+  EXPECT_EQ(d.cycle_dt, 1.0 / 30.0);
+  EXPECT_EQ(d.source_timeout_s, 2.0 / 30.0);
+  EXPECT_EQ(d.source_estop_s, 3.0);
+  // default.yaml has no keypoint_smoother: TeleopStep defaults.
+  EXPECT_EQ(d.keypoint_smoother.min_cutoff, 0.5);
+  EXPECT_EQ(d.keypoint_smoother.beta, 0.005);
+  EXPECT_EQ(d.keypoint_smoother.d_cutoff, 1.0);
+  EXPECT_EQ(d.one_euro.min_cutoff, 1.0);
+  EXPECT_EQ(d.one_euro.beta, 0.05);
+  EXPECT_EQ(d.limiter.limits.at("r_elbow").soft_max, 2.79 * 0.9);
+  EXPECT_EQ(d.limiter.limits.at("r_elbow").max_velocity, 6.0);
+  EXPECT_EQ(d.limiter.velocity_violation_factor, 5.0);
+  EXPECT_EQ(d.limiter.max_dt_s, 0.15);
+  EXPECT_TRUE(d.output_gain.empty());
+  EXPECT_TRUE(d.rest_offsets.empty());
+  EXPECT_EQ(d.robot.upper_arm_length, 0.060);
+  EXPECT_EQ(d.robot.shoulder_offset[2], 0.090);
+  EXPECT_EQ(d.fallback_arm_length, 0.55);
+  EXPECT_EQ(d.calibration_frames, 30);
+  EXPECT_FALSE(config_gravity_up(default_cfg()));
+
+  const YAML::Node ubp = load_config(kRepo + "/config/ubp.yaml");
+  const ControlPipelineConfig u = ControlPipelineConfig::from_yaml(ubp);
+  EXPECT_EQ(u.keypoint_smoother.min_cutoff, 1.5);
+  EXPECT_EQ(u.keypoint_smoother.beta, 0.03);
+  EXPECT_EQ(u.output_gain.at("r_elbow"), 3.0);
+  EXPECT_EQ(u.limiter.velocity_violation_factor, 50.0);
+  ASSERT_TRUE(config_gravity_up(ubp));
+  EXPECT_EQ(*config_gravity_up(ubp), Eigen::Vector3d(0.0, -1.0, 0.0));
+
+  // Explicit cycle_dt overrides the config-derived one (source timeout follows).
+  const ControlPipelineConfig c = ControlPipelineConfig::from_yaml(default_cfg(), 0.05);
+  EXPECT_EQ(c.cycle_dt, 0.05);
+  EXPECT_EQ(c.source_timeout_s, 0.1);
+
+  YAML::Node broken = default_cfg();
+  broken["filter"].remove("one_euro");
+  EXPECT_THROW(ControlPipelineConfig::from_yaml(broken), std::runtime_error);
+  SpySafety spy;
+  ControlPipelineConfig invalid = d;
+  invalid.source_estop_s = 0.01;
+  EXPECT_THROW(ControlPipeline(invalid, spy), std::invalid_argument);
+}
+
+// ------------------------------------------------------------------ records
+TEST(ReplayRunner, PyFloatReprMatchesPython) {
+  const std::pair<double, const char*> cases[] = {
+      {0.1, "0.1"},
+      {1e-05, "1e-05"},
+      {1.5e-05, "1.5e-05"},
+      {0.0001, "0.0001"},
+      {1e16, "1e+16"},
+      {1e15, "1000000000000000.0"},
+      {123.0, "123.0"},
+      {0.0, "0.0"},
+      {-0.0, "-0.0"},
+      {5e-324, "5e-324"},
+      {1.7976931348623157e+308, "1.7976931348623157e+308"},
+      {12345678901234567.0, "1.2345678901234568e+16"},
+      {-2.5e-7, "-2.5e-07"},
+      {0.30000000000000004, "0.30000000000000004"},
+      {1e22, "1e+22"},
+      {9999999999999998.0, "9999999999999998.0"},
+      {0.9499999999999997, "0.9499999999999997"},
+  };
+  for (const auto& [v, want] : cases) EXPECT_EQ(py_float_repr(v), want);
+}
+
+TEST(ReplayRunner, RenderRecordSchemaOrderAndNulls) {
+  E2ERecord r;
+  r.i = 3;
+  r.t = 0.5;
+  r.stage = "cmd";
+  r.mean_conf = 1.0;
+  r.raw = JointMap{{"b", 1.0}, {"a", kNaN}};
+  r.filtered = JointMap{};
+  r.sent = {JointMap{{"a", -0.25}}};
+  r.ramping = true;
+  r.source_lost = 2;
+  EXPECT_EQ(render_record(r),
+            R"({"i":3,"t":0.5,"stage":"cmd","mean_conf":1.0,"raw":{"a":null,"b":1.0},)"
+            R"("filtered":{},"sent":[{"a":-0.25}],"estopped":false,"ramping":true,"source_lost":2})");
+  E2ERecord e;
+  e.stage = "event";
+  EXPECT_EQ(render_record(e),
+            R"({"i":0,"t":0.0,"stage":"event","mean_conf":0.0,"raw":null,"filtered":null,)"
+            R"("sent":[],"estopped":false,"ramping":false,"source_lost":0})");
+}
+
+namespace {
+std::vector<E2ERecord> run_fixture(const std::string& path, const ReplayRunOptions& opt = {}) {
+  return run_lockstep_replay(default_cfg(), load_replay(path), opt);
+}
+const E2ERecord& at_t(const std::vector<E2ERecord>& rs, double t, const char* stage) {
+  for (const auto& r : rs)
+    if (std::abs(r.t - t) < 1e-9 && r.stage == stage) return r;
+  throw std::runtime_error("no record at t");
+}
+}  // namespace
+
+TEST(ReplayRunner, DeterministicAcrossRuns) {
+  LogCapture logs;
+  const std::string p = std::string(ITU_E2E_TOOLS_DIR) + "/fixtures/nan_frame.jsonl";
+  const auto a = run_fixture(p);
+  const auto b = run_fixture(p);
+  ASSERT_EQ(a.size(), b.size());
+  for (std::size_t k = 0; k < a.size(); ++k) EXPECT_EQ(render_record(a[k]), render_record(b[k]));
+}
+
+TEST(ReplayRunner, OperatorFixtureEstopHoldResetRefusedResetSlew) {
+  LogCapture logs;
+  const auto rs = run_fixture(std::string(ITU_E2E_TOOLS_DIR) + "/fixtures/operator.jsonl");
+  ASSERT_EQ(rs.size(), 313u);
+  // estop press at 5.01 latches; the reset at 6.01 (deadman held) is refused;
+  // deadman released at 6.51; the reset at 7.01 clears.
+  EXPECT_FALSE(at_t(rs, 3.51, "event").estopped);
+  // The estop KEY is read inside safety.update(): it latches on the next frame.
+  EXPECT_FALSE(at_t(rs, 5.01, "event").estopped);
+  EXPECT_TRUE(rs[static_cast<std::size_t>(&at_t(rs, 5.01, "event") - rs.data()) + 1].estopped);
+  EXPECT_TRUE(at_t(rs, 6.01, "event").estopped);
+  EXPECT_TRUE(at_t(rs, 6.51, "event").estopped);
+  EXPECT_FALSE(at_t(rs, 7.01, "event").estopped);
+
+  // While latched, every send repeats the held pose.
+  std::optional<JointMap> held;
+  double last_t = 0.0;
+  JointMap last_sent;
+  bool after_reset = false;
+  int checked = 0;
+  for (const auto& r : rs) {
+    if (r.t > 5.01 && r.t < 7.01) {
+      for (const auto& s : r.sent) {
+        if (!held) held = s;
+        EXPECT_EQ(s, *held) << "t=" << r.t;
+      }
+    }
+    if (after_reset && checked < 15) {
+      // Resume through the slew limiter: |step| <= 3.0 rad/s * dt.
+      for (const auto& s : r.sent) {
+        for (const auto& [j, v] : s)
+          EXPECT_LE(std::abs(v - last_sent.at(j)), 3.0 * (r.t - last_t) + 1e-12) << j << " t=" << r.t;
+        ++checked;
+      }
+    }
+    if (!r.sent.empty()) {
+      last_sent = r.sent.back();
+      last_t = r.t;
+    }
+    if (std::abs(r.t - 7.01) < 1e-9 && r.stage == "event") after_reset = true;
+  }
+  ASSERT_TRUE(held);
+  EXPECT_EQ(checked, 15);
+  EXPECT_TRUE(rs.back().estopped);  // final estop at 9.01
+}
+
+TEST(ReplayRunner, GapFixtureRampsThenEstopsAtSourceEstop) {
+  LogCapture logs;
+  const auto rs = run_fixture(std::string(ITU_E2E_TOOLS_DIR) + "/fixtures/gap.jsonl");
+  ASSERT_EQ(rs.size(), 152u);
+  bool saw_short_loss = false, saw_estop = false;
+  for (std::size_t k = 1; k < rs.size(); ++k) {
+    if (rs[k - 1].stage != "gap") continue;
+    if (rs[k].source_lost > 0 && !rs[k].estopped) saw_short_loss = true;
+    if (rs[k].source_lost > 0 && rs[k].estopped) saw_estop = true;
+  }
+  EXPECT_TRUE(saw_short_loss);
+  EXPECT_TRUE(saw_estop);
+  EXPECT_TRUE(rs.back().estopped);
+}
+
+TEST(ReplayRunner, FrameTimingCollectedPerFrame) {
+  LogCapture logs;
+  std::vector<double> step_s;
+  ReplayRunOptions opt;
+  opt.frame_step_seconds = &step_s;
+  const auto rs = run_fixture(kRepo + "/tests/fixtures/arm_circle.jsonl", opt);
+  EXPECT_EQ(step_s.size(), rs.size());  // arm_circle has frames only
+  for (double s : step_s) EXPECT_GE(s, 0.0);
+}

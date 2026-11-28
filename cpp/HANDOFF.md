@@ -13,8 +13,9 @@ C++ port lives under `cpp/`.
 Port the teleop pipeline to C++. **Only the neural-net forward pass stays Python**
 (a sidecar: RTMPose / MediaPipe / HMR2 / HaMeR → 2D pixel keypoints + score).
 Everything portable is C++: RealSense capture, deproject, depth_lift, aligner,
-retarget, numIK, filter, safety, publishers. The C++/Python seam is at the **2D
-keypoint level** (narrowest Python surface).
+retarget, numIK, filter, safety, publishers. ~~The C++/Python seam is at the **2D
+keypoint level**~~ — **superseded** by `docs/APP_LOOP_AND_IPC.md` D1/D2: the seam is
+the backend-native observation (see §8.4).
 
 Verification strategy: **golden tests**. `cpp/tools/golden/gen_golden.py` (run in
 a Python venv) dumps the Python reference I/O to JSON; GoogleTest reads it and
@@ -32,9 +33,11 @@ needing Python at runtime — see §5.
 | fbd4da4 | publishers (base/mock/udp/dxl-conv/mujoco-headless) + golden tests |
 | 1fe5cb0 | review fixes (config include, MuJoCo restart/leak, UDP returns, DXL NaN, log hook) |
 | 9a148f3 | SafetyLayer redesign (E-stop hold, deadman fail-closed, watchdog, slew) + golden |
-| (next) | golden data committed + manifest / `--check`; missing golden fails under ctest; sequence goldens for depth_lift, filter pipeline, KeypointSmoother, retarget hands + calibration, gravity, publisher timing |
+| 1eac2a1 | golden data committed + manifest / `--check`; missing golden fails under ctest; sequence goldens for depth_lift, filter pipeline, KeypointSmoother, retarget hands + calibration, gravity, publisher timing |
+| a3f8f0d … cb6b5b1 | P4.1–P4.3 + P5.1: `core/teleop_step.py`, E2E tools + fixtures + D8 back-port, C++ replay infra, IPC v1 codec, NaN rules |
+| (next) | P4.4: `ControlPipeline`, `itu_replay --lockstep`, E2E vs Python (ctest `e2e.*`), perf baseline — §8 |
 
-Done + verified (**ctest 98/98 green**, NUMIK + MuJoCo build, VS2022 Build Tools):
+Done + verified (**ctest 172/172 green** after P4.4, NUMIK + MuJoCo build, VS2022 Build Tools):
 - [x] types, config (yaml-cpp), mathutil (numpy-faithful), filter (OneEuro +
       limiter), gravity, aligner, depth_lift, retarget, safety
 - [x] numik (DLS IK) + robot_model (MuJoCo C API)
@@ -67,12 +70,11 @@ mock tracker), and the Dynamixel SDK / PyBullet / MuJoCo-viewer publishers (§3)
    PyBullet, MuJoCo GLFW viewer.
 2. **Device layer**: librealsense2 capture (color/depth/IMU + deproject) + OpenCV
    viz. Wraps a `cv::Mat` depth into `DepthImageView` (already defined).
-3. **Python sidecar + IPC**: the only Python that remains. Design the RGB→2D
-   keypoint protocol (recommend shared-memory or local socket; sidecar process so
-   a GPU/ML crash can't kill the C++ main). Sidecar reuses the existing
-   `tracker/rtmpose_body_backend.py` etc.
-4. **App main loop**: tracker → aligner → IK → filter → safety → publisher
-   orchestration (mirror `app/sim_teleop.py` / `app/main.py`).
+3. **Python sidecar + IPC**: designed in `docs/APP_LOOP_AND_IPC.md` §4 (localhost
+   TCP v1; codec done in P5.1). Next: P5.2 `IpcFrameSource` + fake sidecar.
+4. **App main loop**: Mode A lockstep done (P4.4, §8). Next: P4.5 threaded
+   `AppRunner` (`--realtime`, shutdown order, soak/stall tests); Mode N (numik +
+   safety) after P5.
 
 ## 4. Prerequisites on a fresh PC
 
@@ -190,6 +192,105 @@ cpp/
 ├── CMakeLists.txt, CMakePresets.json (ninja-release/debug), vcpkg.json
 ├── include/itu/*.hpp     # public headers
 ├── src/*.cpp             # implementations
+├── apps/itu_replay.cpp, apps/itu_bench_pipeline.cpp   # E2E runner, perf baseline
+├── docs/APP_LOOP_AND_IPC.md   # app loop / E2E / IPC v1 design (normative)
 ├── tests/                # GoogleTest + golden tests; golden/data/*.json + manifest.json (committed)
-└── tools/golden/gen_golden.py   # venv: regenerate golden data, or `--check` for drift
+├── tools/golden/gen_golden.py   # venv: regenerate golden data, or `--check` for drift
+├── tools/e2e/            # replay_io, run_reference, compare, make_fixtures, run_e2e, fixtures/
+└── tools/ipc/            # IPC v1 vectors (gen_ipc_vectors.py --check)
 ```
+
+## 8. App loop + E2E equivalence (P4.4)
+
+### 8.1 What exists
+
+- `ControlPipeline` (`include/itu/control_pipeline.hpp`, lib `itu_app`): Mode A
+  (analytic), line-for-line mirror of `core/teleop_step.py::TeleopStep`: smoother →
+  `align_to_torso` → `CalibrationCollector` (+ config `rest_offsets` override, fallback
+  `fixed_arm_length` on a singular calibration) → `retarget_full_upper_body` →
+  `output_gain` → non-finite check (`nan_hold`, filter NOT called) → `FilterAndLimiter`
+  → `safety.update`. Stages `calib/cmd/align_err/retarget_err/no_body/nan_hold`, plus
+  `on_source_timeout` → `source_lost` (D8, `docs/APP_LOOP_AND_IPC.md` §5.5:
+  `last_usable_t` refreshed by calib/cmd/retarget_err, `last_filtered` by cmd only;
+  before the first cmd only `note_alive`; after it conf-0 `update`, and
+  `trigger_estop("source lost")` at `source_estop_s`). It talks to safety through a
+  small `SafetyCalls` interface (`SafetyLayerCalls` forwards to `SafetyLayer`; tests
+  use a spy). `mean_confidence` uses numpy's pairwise sum (`numpy_mean_confidence`)
+  so it is bit-identical to `np.mean` (a sequential sum differs in the last bit for
+  some 11-value inputs).
+- Config builders (same rules as Python): `default_loop_dt`, `cycle_dt_from_cfg`
+  (`max(1/loop_rate_hz, 1/fps)`), `source_loss_limits` (`safety.source_timeout_s`
+  null/absent → 2 × cycle_dt, `source_estop_s` null/absent → 3.0; both finite,
+  timeout > 0, estop ≥ timeout, else `std::invalid_argument`),
+  `build_safety_config` (`require_reference` unless publisher ∈ {mock, mujoco,
+  pybullet}; `allow_without_deadman = !with_hotkey`), `config_gravity_up`.
+- `run_lockstep_replay` / `render_record` (`replay_runner.hpp`): the C++ twin of
+  `tools/e2e/run_reference.py` (CapturePublisher, ScriptedHotkey iff the replay has
+  operator events or `--deadman-script`, `watchdog_thread=false`, virtual clock, the
+  §3.3 schedule via `LockstepDriver`). Records are the §3.4 schema with Python-repr
+  floats, so most outputs are **byte-identical** to the Python reference.
+- `itu_replay --lockstep` — same flags as `run_reference.py`: `--config --replay --out
+  [--mode analytic] [--publisher-kind K] [--feedback none|zeros] [--deadman-script]
+  [--proc-delay S] [--log-level L]`. Exit 2 on usage / config / replay errors (and
+  after writing the output when > 1 % of replay lines are malformed, §6). `--realtime`
+  and `--dump-stages` are not implemented (P4.5 / on demand).
+- `RetargetErr` is unreachable with the current retarget: `retarget_full_upper_body`
+  swallows per-arm `SingularConfigurationError` (both sides), so it is not covered by
+  a fixture — the branch is kept for parity.
+
+### 8.2 E2E recipe
+
+ctest runs it: `e2e.<fixture>` for arm_circle, tpose (`tests/fixtures/`) and
+hands_wave, conf_dropout, align_fail, nan_frame, gap, operator (`tools/e2e/fixtures/`),
+each with `config/default.yaml` **and** `config/ubp.yaml` (output_gain,
+keypoint_smoother params, config gravity_up, 14-DOF safe_pose), plus `e2e.variants`
+(`--publisher-kind udp` with/without `--feedback zeros`, `--deadman-script`,
+`--proc-delay`). Every case launches the Python reference fresh, `itu_replay`, and
+`compare.py` (raw wrapped / filtered + sent unwrapped at 1e-9; stage, estopped,
+ramping, source_lost exact) via `tools/e2e/run_e2e.py`. **Decision:** the references
+are generated at test time, not committed (2.2 MB per config; fixtures are already
+committed and run_reference.py is byte-deterministic). Python is found as
+`-DITU_E2E_PYTHON=…`, else env `ITU_E2E_PYTHON`, else the first `python` on PATH at
+configure time (the §5 recipe puts the venv first); it needs numpy + pyyaml only. No
+Python → the test `e2e.python_missing` fails (opt out: `-DITU_E2E=OFF`).
+
+By hand:
+
+```powershell
+.\.venv\Scripts\python cpp\tools\e2e\run_e2e.py --itu-replay cpp\build\ninja-release\itu_replay.exe
+# one pair:
+.\.venv\Scripts\python cpp\tools\e2e\run_reference.py --config config\default.yaml --replay tests\fixtures\arm_circle.jsonl --out build\e2e\a.ref.jsonl
+cpp\build\ninja-release\itu_replay.exe --lockstep --config config\default.yaml --replay tests\fixtures\arm_circle.jsonl --out build\e2e\a.cpp.jsonl
+.\.venv\Scripts\python cpp\tools\e2e\compare.py build\e2e\a.ref.jsonl build\e2e\a.cpp.jsonl
+```
+
+Result at P4.4 (21/21 PASS, max differences seen): arm_circle, tpose and the
+udp/deadman-script variants are byte-identical; every other case differs only by
+≤ 1.33e-15 rad (raw / filtered / sent), mean_conf exactly equal.
+
+### 8.3 Perf baseline (control step, lockstep)
+
+`itu_bench_pipeline --config config/default.yaml --replay tests/fixtures/arm_circle.jsonl
+--frames 10000` times every `ControlPipeline::on_frame` (smoother → … → filter →
+`safety.update` → `CapturePublisher::set_target`), Release, VS2022 Build Tools, dev
+PC (host only), 3 runs:
+
+| config / input | p50 | p95 | p99 | mean |
+|---|---|---|---|---|
+| default.yaml, arm_circle tiled to 10k | 12.4–12.6 µs | 15.4–15.9 µs | 47–48 µs | 16.7 µs |
+| ubp.yaml, hands_wave tiled to 10k | 16.1 µs | 19.5 µs | 52 µs | 20.6 µs |
+
+p95 is ~100× under the 2 ms target (§5.4). The max (~11.6 ms, always frame 8121) is
+a harness artifact: `CapturePublisher` keeps every command and its `std::vector`
+reallocates (MSVC 1.5× growth, capacity 8092 → 12138) inside `set_target`. Real
+publishers do not accumulate history. Host numbers only; not measured on the target PC.
+
+### 8.4 Revised seam (supersedes §1)
+
+Per `docs/APP_LOOP_AND_IPC.md` D1/D2: the sidecar sends the **backend-native
+observation** (tagged body kind `pixel2d` / `world3d_hip` / `camera3d_model` +
+wrist-relative 3D hands); body→hand chaining stays in the sidecar. P4 handles
+`SkeletonFrame` (camera-frame 3D, replay v0/v1) only. The `KeypointFrame` /
+`SkeletonAssembler` types (depth lift for `pixel2d`, synthetic neck/torso, hand
+merge) are **deferred to P5.5**; `FrameItem` / `ControlPipeline` stay unchanged when
+they land (the assembler runs on the IPC rx thread).

@@ -1,0 +1,142 @@
+// ControlPipeline — deterministic Mode A (analytic) per-frame composition, the C++
+// mirror of core/teleop_step.py::TeleopStep (APP_LOOP_AND_IPC.md §3.2, §5.2, §5.5):
+//
+//   keypoint smoother -> align_to_torso -> CalibrationCollector (until ready)
+//   -> retarget_full_upper_body -> output_gain -> [non-finite -> nan_hold]
+//   -> FilterAndLimiter -> safety.update / safety.note_alive
+//
+// No threads, no clock reads, no I/O besides logging: the caller passes `now`
+// and the resolved gravity-up vector. The pipeline owns its safety calls and
+// makes exactly the same call sequence (update / note_alive / trigger_estop) as
+// the Python TeleopStep; test_control_pipeline pins it with a spy.
+//
+// Source loss (D8, §5.5): call on_source_timeout(now) on every tick (lockstep)
+// or control wake-up (live). Usable frames = stages Calib, Cmd, RetargetErr;
+// NoBody, AlignErr, NanHold and no frame at all are not.
+#pragma once
+
+#include "itu/filter.hpp"
+#include "itu/retarget.hpp"
+#include "itu/safety.hpp"
+#include "itu/types.hpp"
+
+#include <yaml-cpp/yaml.h>
+
+#include <Eigen/Core>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
+namespace itu {
+
+// What the pipeline calls on the safety layer. SafetyLayer itself is not
+// virtual; SafetyLayerCalls forwards to it, tests substitute a spy.
+class SafetyCalls {
+ public:
+  virtual ~SafetyCalls() = default;
+  virtual void update(const JointCommand& command, double mean_confidence) = 0;
+  virtual void note_alive() = 0;
+  virtual void trigger_estop(const std::string& reason) = 0;
+};
+
+class SafetyLayerCalls final : public SafetyCalls {
+ public:
+  explicit SafetyLayerCalls(SafetyLayer& s) : s_(s) {}
+  void update(const JointCommand& c, double conf) override { s_.update(c, conf); }
+  void note_alive() override { s_.note_alive(); }
+  void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }
+
+ private:
+  SafetyLayer& s_;
+};
+
+// ---- config builders (mirror core/teleop_step.py; throw std::runtime_error on
+// a missing/invalid key, std::invalid_argument on a bad source-loss limit) ----
+
+// 1 / main.loop_rate_hz (default 60 Hz).
+double default_loop_dt(const YAML::Node& cfg);
+// max(loop_dt, 1 / tracker.realsense.fps); fps absent/null/0 -> loop_dt.
+double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt);
+// (source_timeout_s, source_estop_s): null/absent -> (2 x cycle_dt, 3.0 s).
+// Both must be finite, timeout > 0 and estop >= timeout.
+std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle_dt);
+// SafetyConfig from safety.* (+ cycle_dt); watchdog_thread stays true (callers
+// in lockstep mode set it false). require_reference = publisher_kind not in
+// {mock, mujoco, pybullet}.
+SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
+                                 const std::string& publisher_kind = "mock");
+// tracker.realsense.gravity_up when it is a non-empty sequence (Python truthiness).
+std::optional<Eigen::Vector3d> config_gravity_up(const YAML::Node& cfg);
+
+struct ControlPipelineConfig {
+  double cycle_dt = 1.0 / 30.0;
+  double source_timeout_s = 2.0 / 30.0;
+  double source_estop_s = 3.0;
+  OneEuroParams keypoint_smoother{0.5, 0.005, 1.0};
+  OneEuroParams one_euro;
+  JointLimiterConfig limiter;
+  JointMap output_gain;  // empty = pass-through
+  bool decouple_pitch_elbow = false;
+  RobotGeometry robot{0.0, 0.0, {0.0, 0.0, 0.0}};
+  double fallback_arm_length = 0.55;
+  int calibration_frames = 30;
+  JointMap rest_offsets;  // retarget.rest_offsets (null/empty = none)
+
+  // cycle_dt nullopt -> cycle_dt_from_cfg(cfg, default_loop_dt(cfg)).
+  static ControlPipelineConfig from_yaml(const YAML::Node& cfg,
+                                         std::optional<double> cycle_dt = std::nullopt);
+};
+
+struct StepResult {
+  enum class Stage { AlignErr, NoBody, Calib, RetargetErr, Cmd, SourceLost, NanHold };
+  Stage stage = Stage::NoBody;
+  std::optional<JointMap> raw;            // after output_gain, before filter (Cmd only)
+  std::optional<JointCommand> filtered;   // filter output (Cmd only)
+  double mean_confidence = 0.0;
+  bool calibration_done = false;          // calibration finalised on THIS frame
+};
+
+// "align_err" | "no_body" | "calib" | "retarget_err" | "cmd" | "source_lost" | "nan_hold"
+const char* to_string(StepResult::Stage s);
+
+// numpy float64 mean (np.mean = pairwise add.reduce / n) of the confidences in
+// map order, bit-identical to Python SkeletonFrame.mean_confidence().
+double numpy_mean_confidence(const SkeletonFrame& frame);
+
+class ControlPipeline {
+ public:
+  // Mode A only (D6). The SafetyLayer / SafetyCalls must outlive the pipeline.
+  ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
+                  std::optional<double> cycle_dt = std::nullopt);
+  ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety);
+
+  // Starts the D8 timer at `now` (default origin 0.0 = lockstep clock origin).
+  void start(double now) { last_usable_t_ = now; }
+
+  // no_body -> pass nullopt. Calls safety.update / note_alive itself (§5.5).
+  StepResult on_frame(const std::optional<SkeletonFrame>& frame, double now,
+                      const std::optional<Eigen::Vector3d>& gravity_up);
+  // D8 rule; nullopt while a usable frame arrived < source_timeout_s ago.
+  std::optional<StepResult> on_source_timeout(double now);
+  // Absolute time of the next D8 threshold after `now` (timeout, then E-stop),
+  // nullopt once both have passed (live loops cap their frame wait with it).
+  std::optional<double> next_source_deadline(double now) const;
+
+  const std::optional<Calibration>& calibration() const { return calibration_; }
+  const ControlPipelineConfig& config() const { return cfg_; }
+  double cycle_dt() const { return cfg_.cycle_dt; }
+
+ private:
+  ControlPipelineConfig cfg_;
+  std::unique_ptr<SafetyLayerCalls> owned_calls_;
+  SafetyCalls* safety_;
+  KeypointSmoother smoother_;
+  FilterAndLimiter filter_;
+  CalibrationCollector collector_;
+  std::optional<Calibration> calibration_;
+  double last_usable_t_ = 0.0;
+  std::optional<JointCommand> last_filtered_;
+};
+
+}  // namespace itu

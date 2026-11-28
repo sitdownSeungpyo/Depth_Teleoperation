@@ -1,0 +1,401 @@
+#include "itu/control_pipeline.hpp"
+
+#include "itu/aligner.hpp"
+#include "itu/log.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+namespace itu {
+
+namespace {
+
+// Child of a map node, or an undefined-safe null Node when `n` is not a map or
+// has no such key (yaml-cpp's const operator[] on a missing key is not chainable).
+YAML::Node child(const YAML::Node& n, const char* key) {
+  if (!n.IsDefined() || !n.IsMap()) return YAML::Node();
+  const YAML::Node c = n[key];
+  return c.IsDefined() ? c : YAML::Node();
+}
+
+bool present(const YAML::Node& n) { return n.IsDefined() && !n.IsNull(); }
+
+YAML::Node require(const YAML::Node& n, const char* key, const std::string& path) {
+  YAML::Node c = child(n, key);
+  if (!present(c)) throw std::runtime_error("config: missing key " + path);
+  return c;
+}
+
+double as_double(const YAML::Node& n, const std::string& path) {
+  try {
+    return n.as<double>();
+  } catch (const YAML::Exception&) {
+    throw std::runtime_error("config: " + path + " must be a number");
+  }
+}
+
+double get_double(const YAML::Node& n, const char* key, const std::string& path) {
+  return as_double(require(n, key, path), path);
+}
+
+double get_double_or(const YAML::Node& n, const char* key, double dflt, const std::string& path) {
+  const YAML::Node c = child(n, key);
+  return present(c) ? as_double(c, path) : dflt;
+}
+
+std::string get_string(const YAML::Node& n, const char* key, const std::string& path) {
+  try {
+    return require(n, key, path).as<std::string>();
+  } catch (const YAML::Exception&) {
+    throw std::runtime_error("config: " + path + " must be a string");
+  }
+}
+
+JointMap get_joint_map(const YAML::Node& n, const std::string& path) {
+  JointMap out;
+  if (!present(n)) return out;
+  if (!n.IsMap()) throw std::runtime_error("config: " + path + " must be a mapping");
+  for (const auto& kv : n) {
+    const auto key = kv.first.as<std::string>();
+    out[key] = as_double(kv.second, path + "." + key);
+  }
+  return out;
+}
+
+OneEuroParams one_euro_params(const YAML::Node& n, OneEuroParams dflt, bool required,
+                              const std::string& path) {
+  OneEuroParams p = dflt;
+  if (required) {
+    p.min_cutoff = get_double(n, "min_cutoff", path + ".min_cutoff");
+    p.beta = get_double(n, "beta", path + ".beta");
+  } else {
+    p.min_cutoff = get_double_or(n, "min_cutoff", dflt.min_cutoff, path + ".min_cutoff");
+    p.beta = get_double_or(n, "beta", dflt.beta, path + ".beta");
+  }
+  p.d_cutoff = get_double_or(n, "d_cutoff", dflt.d_cutoff, path + ".d_cutoff");
+  return p;
+}
+
+bool all_finite(const JointMap& m) {
+  for (const auto& [j, v] : m)
+    if (!std::isfinite(v)) return false;
+  return true;
+}
+
+// numpy DOUBLE_pairwise_sum (numpy/_core/src/umath/loops_utils.h.src).
+double pairwise_sum(const double* a, std::size_t n) {
+  if (n < 8) {
+    double res = 0.0;
+    for (std::size_t i = 0; i < n; ++i) res += a[i];
+    return res;
+  }
+  if (n <= 128) {
+    double r[8];
+    for (int j = 0; j < 8; ++j) r[j] = a[j];
+    std::size_t i = 8;
+    for (; i < n - (n % 8); i += 8)
+      for (int j = 0; j < 8; ++j) r[j] += a[i + static_cast<std::size_t>(j)];
+    double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; ++i) res += a[i];
+    return res;
+  }
+  std::size_t n2 = n / 2;
+  n2 -= n2 % 8;
+  return pairwise_sum(a, n2) + pairwise_sum(a + n2, n - n2);
+}
+
+}  // namespace
+
+const char* to_string(StepResult::Stage s) {
+  switch (s) {
+    case StepResult::Stage::AlignErr: return "align_err";
+    case StepResult::Stage::NoBody: return "no_body";
+    case StepResult::Stage::Calib: return "calib";
+    case StepResult::Stage::RetargetErr: return "retarget_err";
+    case StepResult::Stage::Cmd: return "cmd";
+    case StepResult::Stage::SourceLost: return "source_lost";
+    case StepResult::Stage::NanHold: return "nan_hold";
+  }
+  return "?";
+}
+
+double numpy_mean_confidence(const SkeletonFrame& frame) {
+  if (frame.confidence.empty()) return 0.0;
+  std::vector<double> v;
+  v.reserve(frame.confidence.size());
+  for (const auto& [name, c] : frame.confidence) v.push_back(c);
+  // np.add.reduce starts from the identity 0.0, then the pairwise sum.
+  return (0.0 + pairwise_sum(v.data(), v.size())) / static_cast<double>(v.size());
+}
+
+// ------------------------------------------------------------------ config
+double default_loop_dt(const YAML::Node& cfg) {
+  return 1.0 / get_double_or(child(cfg, "main"), "loop_rate_hz", 60.0, "main.loop_rate_hz");
+}
+
+double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt) {
+  // The main loop is paced by the camera fps, not loop_rate_hz: the watchdog
+  // budget is based on the slower of the two.
+  const double cam_fps = get_double_or(child(child(cfg, "tracker"), "realsense"), "fps", 0.0,
+                                       "tracker.realsense.fps");
+  const double frame_dt = cam_fps > 0.0 ? 1.0 / cam_fps : loop_dt;
+  return std::max(loop_dt, frame_dt);
+}
+
+std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle_dt) {
+  const YAML::Node s = child(cfg, "safety");
+  const double timeout_s =
+      get_double_or(s, "source_timeout_s", 2.0 * cycle_dt, "safety.source_timeout_s");
+  const double estop_s = get_double_or(s, "source_estop_s", 3.0, "safety.source_estop_s");
+  if (!(std::isfinite(timeout_s) && timeout_s > 0.0)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "safety.source_timeout_s must be finite and > 0, got " << timeout_s;
+    throw std::invalid_argument(o.str());
+  }
+  if (!(std::isfinite(estop_s) && estop_s >= timeout_s)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "safety.source_estop_s must be finite and >= source_timeout_s (" << timeout_s
+      << "), got " << estop_s;
+    throw std::invalid_argument(o.str());
+  }
+  return {timeout_s, estop_s};
+}
+
+SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
+                                 const std::string& publisher_kind) {
+  const YAML::Node s = require(cfg, "safety", "safety");
+  SafetyConfig c;
+  c.deadman_key = get_string(require(s, "deadman", "safety.deadman"), "key", "safety.deadman.key");
+  c.estop_key = get_string(s, "estop_key", "safety.estop_key");
+  c.confidence_threshold = get_double(s, "confidence_threshold", "safety.confidence_threshold");
+  c.loss_grace_period_s = get_double(s, "loss_grace_period_s", "safety.loss_grace_period_s");
+  c.ramp_to_safe_s = get_double(s, "ramp_to_safe_s", "safety.ramp_to_safe_s");
+  const YAML::Node wf = child(s, "watchdog_factor");
+  if (present(wf)) {
+    try {
+      c.watchdog_factor = wf.as<int>();
+    } catch (const YAML::Exception&) {
+      // Python int(float) truncates toward zero.
+      c.watchdog_factor = static_cast<int>(as_double(wf, "safety.watchdog_factor"));
+    }
+  } else {
+    c.watchdog_factor = 4;
+  }
+  c.cycle_dt_s = cycle_dt_from_cfg(cfg, loop_dt);
+  c.safe_pose = get_joint_map(require(s, "safe_pose", "safety.safe_pose"), "safety.safe_pose");
+  // Without a hotkey backend SafetyLayer is fail-closed; opt in explicitly to
+  // keep the headless/sim behaviour (main.py without --deadman).
+  c.allow_without_deadman = !with_hotkey;
+  c.max_output_velocity_rad_s =
+      get_double_or(s, "max_output_velocity_rad_s", 3.0, "safety.max_output_velocity_rad_s");
+  c.require_reference =
+      !(publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet");
+  return c;
+}
+
+std::optional<Eigen::Vector3d> config_gravity_up(const YAML::Node& cfg) {
+  const YAML::Node g = child(child(child(cfg, "tracker"), "realsense"), "gravity_up");
+  if (!present(g)) return std::nullopt;
+  if (!g.IsSequence()) throw std::runtime_error("config: tracker.realsense.gravity_up must be a list");
+  if (g.size() == 0) return std::nullopt;
+  if (g.size() != 3)
+    throw std::runtime_error("config: tracker.realsense.gravity_up must have 3 elements");
+  Eigen::Vector3d v;
+  for (int i = 0; i < 3; ++i)
+    v[i] = as_double(g[static_cast<std::size_t>(i)], "tracker.realsense.gravity_up");
+  return v;
+}
+
+ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
+                                                       std::optional<double> cycle_dt) {
+  ControlPipelineConfig c;
+  c.cycle_dt = cycle_dt ? *cycle_dt : cycle_dt_from_cfg(cfg, default_loop_dt(cfg));
+  std::tie(c.source_timeout_s, c.source_estop_s) = source_loss_limits(cfg, c.cycle_dt);
+
+  // build_filter
+  const YAML::Node f = require(cfg, "filter", "filter");
+  c.one_euro = one_euro_params(require(f, "one_euro", "filter.one_euro"), OneEuroParams{1.0, 0.05, 1.0},
+                               /*required=*/true, "filter.one_euro");
+  const double factor = get_double(f, "joint_limits_factor", "filter.joint_limits_factor");
+  const double max_v = get_double(f, "max_velocity_rad_s", "filter.max_velocity_rad_s");
+  const YAML::Node mech = require(f, "mechanical_limits", "filter.mechanical_limits");
+  if (!mech.IsMap()) throw std::runtime_error("config: filter.mechanical_limits must be a mapping");
+  for (const auto& kv : mech) {
+    const auto joint = kv.first.as<std::string>();
+    const std::string path = "filter.mechanical_limits." + joint;
+    if (!kv.second.IsSequence() || kv.second.size() != 2)
+      throw std::runtime_error("config: " + path + " must be [lo, hi]");
+    const double lo = as_double(kv.second[0], path);
+    const double hi = as_double(kv.second[1], path);
+    c.limiter.limits[joint] = JointLimits{lo * factor, hi * factor, max_v};
+  }
+  c.limiter.velocity_violation_factor =
+      get_double_or(f, "velocity_violation_factor", 5.0, "filter.velocity_violation_factor");
+  c.limiter.max_dt_s = get_double_or(f, "max_dt_s", 0.15, "filter.max_dt_s");
+
+  c.keypoint_smoother = one_euro_params(child(f, "keypoint_smoother"), OneEuroParams{0.5, 0.005, 1.0},
+                                        /*required=*/false, "filter.keypoint_smoother");
+
+  const YAML::Node r = require(cfg, "retarget", "retarget");
+  c.output_gain = get_joint_map(child(r, "output_gain"), "retarget.output_gain");
+  const YAML::Node dpe = child(r, "decouple_pitch_elbow");
+  c.decouple_pitch_elbow = present(dpe) ? dpe.as<bool>() : false;
+  const YAML::Node robot = require(r, "robot", "retarget.robot");
+  c.robot.upper_arm_length = get_double(robot, "upper_arm_length", "retarget.robot.upper_arm_length");
+  c.robot.lower_arm_length = get_double(robot, "lower_arm_length", "retarget.robot.lower_arm_length");
+  const YAML::Node so = require(robot, "shoulder_offset", "retarget.robot.shoulder_offset");
+  if (!so.IsSequence() || so.size() != 3)
+    throw std::runtime_error("config: retarget.robot.shoulder_offset must have 3 elements");
+  for (std::size_t i = 0; i < 3; ++i)
+    c.robot.shoulder_offset[i] = as_double(so[i], "retarget.robot.shoulder_offset");
+  c.fallback_arm_length = get_double(r, "fixed_arm_length", "retarget.fixed_arm_length");
+  const YAML::Node cf = child(r, "calibration_frames");
+  c.calibration_frames = present(cf) ? cf.as<int>() : 30;
+  c.rest_offsets = get_joint_map(child(r, "rest_offsets"), "retarget.rest_offsets");
+  return c;
+}
+
+// ------------------------------------------------------------------ pipeline
+ControlPipeline::ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
+                                 std::optional<double> cycle_dt)
+    : cfg_(ControlPipelineConfig::from_yaml(cfg, cycle_dt)),
+      owned_calls_(std::make_unique<SafetyLayerCalls>(safety)),
+      safety_(owned_calls_.get()),
+      smoother_(cfg_.keypoint_smoother),
+      filter_(cfg_.one_euro, cfg_.limiter),
+      collector_(cfg_.calibration_frames) {}
+
+ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety)
+    : cfg_(std::move(config)),
+      safety_(&safety),
+      smoother_(cfg_.keypoint_smoother),
+      filter_(cfg_.one_euro, cfg_.limiter),
+      collector_(cfg_.calibration_frames) {
+  if (!(std::isfinite(cfg_.source_timeout_s) && cfg_.source_timeout_s > 0.0) ||
+      !(std::isfinite(cfg_.source_estop_s) && cfg_.source_estop_s >= cfg_.source_timeout_s))
+    throw std::invalid_argument("ControlPipeline: invalid source_timeout_s / source_estop_s");
+}
+
+std::optional<double> ControlPipeline::next_source_deadline(double now) const {
+  for (const double limit : {cfg_.source_timeout_s, cfg_.source_estop_s}) {
+    const double deadline = last_usable_t_ + limit;
+    if (deadline > now) return deadline;
+  }
+  return std::nullopt;
+}
+
+std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
+  const double lost_for = now - last_usable_t_;
+  if (lost_for < cfg_.source_timeout_s) return std::nullopt;
+  StepResult res;
+  res.stage = StepResult::Stage::SourceLost;
+  if (!last_filtered_) {  // nothing commanded yet: never ramps or E-stops
+    safety_->note_alive();
+    return res;
+  }
+  JointCommand c;
+  c.timestamp = now;
+  c.positions = last_filtered_->positions;
+  c.source_frame_ts = last_filtered_->source_frame_ts;
+  safety_->update(c, 0.0);  // grace, then ramp to safe_pose
+  if (lost_for >= cfg_.source_estop_s) safety_->trigger_estop("source lost");
+  return res;
+}
+
+StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_in, double now,
+                                     const std::optional<Eigen::Vector3d>& gravity_up) {
+  StepResult res;
+  if (!frame_in) {  // no body detected
+    safety_->note_alive();
+    res.stage = StepResult::Stage::NoBody;
+    return res;
+  }
+
+  // Smooth keypoints BEFORE alignment + IK (singularity noise suppression).
+  const SkeletonFrame frame = smoother_.smooth(*frame_in);
+  res.mean_confidence = numpy_mean_confidence(frame);
+
+  AlignedFrame aligned;
+  try {
+    aligned = align_to_torso(frame, gravity_up);
+  } catch (const AlignmentError& e) {
+    log_message(LogLevel::Warn, std::string("aligner skipped frame: ") + e.what());
+    safety_->note_alive();
+    res.stage = StepResult::Stage::AlignErr;
+    return res;
+  }
+
+  if (!calibration_) {
+    collector_.push(aligned);
+    if (collector_.ready()) {
+      Calibration calibration;
+      try {
+        calibration = collector_.finalise(cfg_.robot, cfg_.decouple_pitch_elbow);
+        // Config rest_offsets (if any) override auto-captured values per joint.
+        for (const auto& [j, v] : cfg_.rest_offsets) calibration.rest_offsets[j] = v;
+        std::ostringstream o;
+        o.precision(3);
+        o << std::fixed << "calibration done: operator_arm_length="
+          << calibration.operator_arm_length << " m";
+        log_message(LogLevel::Info, o.str());
+      } catch (const SingularConfigurationError&) {
+        calibration = Calibration{};
+        calibration.operator_arm_length = cfg_.fallback_arm_length;
+      }
+      calibration_ = std::move(calibration);
+      res.calibration_done = true;
+    } else {
+      safety_->note_alive();
+      last_usable_t_ = now;
+      res.stage = StepResult::Stage::Calib;
+      return res;
+    }
+  }
+
+  JointMap targets;
+  try {
+    targets = retarget_full_upper_body(aligned, cfg_.robot, *calibration_, cfg_.decouple_pitch_elbow);
+  } catch (const SingularConfigurationError& e) {
+    log_message(LogLevel::Warn, std::string("retarget skipped frame: ") + e.what());
+    safety_->note_alive();
+    last_usable_t_ = now;
+    res.stage = StepResult::Stage::RetargetErr;
+    return res;
+  }
+
+  // Per-joint motion scaling (1.0 = pass through).
+  if (!cfg_.output_gain.empty()) {
+    for (auto& [j, v] : targets) {
+      const auto it = cfg_.output_gain.find(j);
+      v = v * (it != cfg_.output_gain.end() ? it->second : 1.0);
+    }
+  }
+
+  if (!all_finite(targets)) {
+    // Non-finite targets (e.g. a NaN wrist): forwarding the filter's held
+    // command with this frame's confidence would refresh liveness and reset
+    // the tracking-loss state forever. Unusable frame instead (D8 applies).
+    log_message(LogLevel::Warn, "non-finite joint target; frame not used (nan_hold)");
+    safety_->note_alive();
+    res.stage = StepResult::Stage::NanHold;
+    return res;
+  }
+
+  JointCommand cmd = filter_(targets, now, frame.timestamp);
+  safety_->update(cmd, res.mean_confidence);
+  last_filtered_ = cmd;
+  last_usable_t_ = now;
+  res.stage = StepResult::Stage::Cmd;
+  res.raw = std::move(targets);
+  res.filtered = std::move(cmd);
+  return res;
+}
+
+}  // namespace itu
