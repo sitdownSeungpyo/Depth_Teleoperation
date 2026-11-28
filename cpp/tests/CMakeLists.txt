@@ -9,6 +9,7 @@ add_executable(itu_tests
   test_aligner.cpp
   test_retarget.cpp
   test_depth_lift.cpp
+  test_assembler.cpp
   test_publisher.cpp
   test_log.cpp
   test_safety.cpp
@@ -36,6 +37,7 @@ if(ITU_BUILD_APPS)
     test_control_pipeline.cpp
     test_app_runner.cpp
     test_ipc_faults.cpp
+    test_fault_safety.cpp
   )
   target_link_libraries(itu_tests PRIVATE itu_app itu_ipc itu_ipc_source)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses

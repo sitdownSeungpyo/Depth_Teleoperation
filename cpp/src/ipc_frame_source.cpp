@@ -55,6 +55,7 @@ constexpr std::size_t kMaxPending = 8;      // concurrent not-yet-authenticated 
 constexpr int kListenBacklog = 64;          // stray connect bursts must not refuse the sidecar
 constexpr std::uint32_t kMaxHelloBytes = 64 * 1024;
 constexpr std::size_t kSentLog = 64;        // recent frame_id -> capture time (late results)
+constexpr std::size_t kDepthKeep = 8;       // depth images kept for the newest sent frames
 constexpr double kPollS = 0.02;             // supervisor select() granularity
 constexpr const char* kTokenEnv = "ITU_SIDECAR_TOKEN";
 
@@ -590,6 +591,7 @@ IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg) {
     throw std::invalid_argument("camera.color_resolution out of range");
   if (c.heartbeat_ms < 1 || c.max_in_flight < 1)
     throw std::invalid_argument("ipc.heartbeat_ms / ipc.max_in_flight must be >= 1");
+  c.assembler_cfg = cfg;
   return c;
 }
 
@@ -621,6 +623,77 @@ BodySanitizeStats camera3d_body_to_frame(const json& body, double max_abs_m, Ske
     }
     out.keypoints[name] = p;
     out.confidence[name] = c;
+  }
+  return st;
+}
+
+BodySanitizeStats result_to_keypoint_frame(const json& result, double max_abs_m,
+                                           KeypointFrame& out) {
+  const json& body = result.at("body");
+  const std::string kind_s = body.at("kind").get<std::string>();
+  const std::optional<BodyKind> kind = body_kind_from_string(kind_s);
+  if (!kind) throw std::invalid_argument("unknown body kind '" + kind_s + "'");
+  out.body_kind = *kind;
+  BodySanitizeStats st;
+  if (*kind == BodyKind::Pixel2D) {
+    const json& conf = body.at("confidence");
+    for (const auto& [name, v] : body.at("keypoints").items()) {
+      const double u = finite_or_nan(v.at(0)), w = finite_or_nan(v.at(1));
+      double c = 0.0;
+      if (const auto ci = conf.find(name); ci != conf.end() && ci->is_number()) c = ci->get<double>();
+      if (!std::isfinite(u) || !std::isfinite(w) || !std::isfinite(c)) {
+        ++st.nonfinite;
+        if (st.first_nonfinite.empty()) st.first_nonfinite = name;
+        c = 0.0;
+      }
+      if (c < 0.0 || c > 1.0) {
+        ++st.conf_clamped;
+        if (st.first_conf_clamped.empty()) st.first_conf_clamped = name;
+        c = std::clamp(c, 0.0, 1.0);
+      }
+      out.body[name] = Eigen::Vector3d(u, w, 0.0);
+      out.body_conf[name] = c;
+    }
+  } else {
+    SkeletonFrame tmp;
+    st = camera3d_body_to_frame(body, max_abs_m, tmp);
+    out.body = std::move(tmp.keypoints);
+    out.body_conf = std::move(tmp.confidence);
+  }
+  if (const auto wi = body.find("wrist_image_xy"); wi != body.end() && wi->is_object()) {
+    for (const auto& [side, xy] : wi->items()) {
+      if (side != "left" && side != "right") continue;
+      const Eigen::Vector2d p(finite_or_nan(xy.at(0)), finite_or_nan(xy.at(1)));
+      if (p.allFinite()) out.wrist_image_xy[side == "left" ? 0 : 1] = p;
+    }
+  }
+  if (const auto hs = result.find("hands"); hs != result.end() && hs->is_array()) {
+    for (const json& h : *hs) {
+      const std::string side = h.at("side").get<std::string>();
+      HandObservation ho;
+      bool ok = side == "left" || side == "right";
+      ho.side = side == "left" ? HandSide::Left : HandSide::Right;
+      const json& c = h.at("confidence");
+      ho.confidence = c.is_number() ? c.get<double>() : std::numeric_limits<double>::quiet_NaN();
+      ok = ok && std::isfinite(ho.confidence);
+      for (const auto& [idx, v] : h.at("landmarks").items()) {
+        const Eigen::Vector3d p(finite_or_nan(v.at(0)), finite_or_nan(v.at(1)),
+                                finite_or_nan(v.at(2)));
+        if (!p.allFinite() || !(p.cwiseAbs().maxCoeff() <= max_abs_m)) ok = false;
+        // Keys are MediaPipe indices ("0".."20"); anything else is ignored
+        // (the assembler merges 0/5/9/17 only).
+        if (idx.empty() || idx.size() > 2 ||
+            !std::all_of(idx.begin(), idx.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+          continue;
+        ho.landmarks[std::stoi(idx)] = p;
+      }
+      if (!ok) {
+        ++st.dropped_hands;
+        continue;
+      }
+      ho.confidence = std::clamp(ho.confidence, 0.0, 1.0);
+      out.hands.push_back(std::move(ho));
+    }
   }
   return st;
 }
@@ -710,7 +783,8 @@ void IpcFrameSource::request_respawn() {
   state_cv_.notify_all();
 }
 
-bool IpcFrameSource::submit_frame(int w, int h, std::vector<std::uint8_t> rgb, std::size_t stride) {
+bool IpcFrameSource::submit_frame(int w, int h, std::vector<std::uint8_t> rgb, std::size_t stride,
+                                  std::shared_ptr<const DepthImage> depth) {
   if (w < 1 || w > 65535 || h < 1 || h > 65535)
     throw std::invalid_argument("submit_frame: w/h out of range");
   if (stride == 0) stride = static_cast<std::size_t>(w) * 3;
@@ -730,6 +804,7 @@ bool IpcFrameSource::submit_frame(int w, int h, std::vector<std::uint8_t> rgb, s
     f.h = h;
     f.stride = stride;
     f.pixels = std::move(rgb);
+    f.depth = std::move(depth);
     pending_ = std::move(f);
   }
   tx_cv_.notify_one();
@@ -1067,7 +1142,14 @@ void IpcFrameSource::run_session() {
   double next_hb = perf_now_seconds();
   double last_hb_rx = next_hb;
   bool ready = false;
-  RateLog nonfinite_log, range_log, clamp_log, kind_log, error_log, slow_log;
+  RateLog nonfinite_log, range_log, clamp_log, kind_log, error_log, slow_log, hand_log, depth_log;
+  // One assembler per session (fresh lift/filter state, like a respawned Python
+  // backend); pixel2d lift variant from the backend the sidecar actually built.
+  const std::string hello_backend = hello.value("body_backend", std::string());
+  SkeletonAssembler assembler(AssemblerConfig::from_yaml(
+      cfg_.assembler_cfg,
+      (hello_backend == "rtmpose" || hello_backend == "mediapipe") ? hello_backend : ""));
+  if (cfg_.deproject) assembler.set_deprojector(cfg_.deproject, cfg_.depth_scale);
   double win_start = perf_now_seconds();
   std::uint64_t win_results = 0, win_stale = 0;
   std::vector<double> win_infer;
@@ -1093,49 +1175,69 @@ void IpcFrameSource::run_session() {
         ++win_results;
         if (const auto it = b.find("infer_ms"); it != b.end() && it->is_number())
           win_infer.push_back(it->get<double>());
-        std::optional<double> capture_t;
-        for (const auto& [id, t] : sent_log_)
-          if (id == fid) capture_t = t;
-        if (!capture_t || fid <= last_delivered_id_) {
+        const SentFrame* sent = nullptr;
+        for (const SentFrame& sf : sent_log_)
+          if (sf.frame_id == fid) sent = &sf;
+        if (!sent || fid <= last_delivered_id_) {
           ++stats_.late;
-        } else if (now - *capture_t > cfg_.max_result_age_s) {
+        } else if (now - sent->capture_t > cfg_.max_result_age_s) {
           ++stats_.stale;  // ipc.stale
           ++win_stale;
         } else {
           FrameItem fi;
           fi.frame_id = fid;
-          fi.frame.timestamp = *capture_t;
+          fi.frame.timestamp = sent->capture_t;
           fi.no_body = true;
           if (status == "ok") {
-            const json& body = b.at("body");
-            const std::string kind = body.at("kind").get<std::string>();
-            if (kind == "camera3d_model") {
-              fi.no_body = false;
-              const BodySanitizeStats bs =
-                  camera3d_body_to_frame(body, cfg_.max_keypoint_abs_m, fi.frame);
-              stats_.nonfinite_keypoints += bs.nonfinite;
-              stats_.out_of_range_keypoints += bs.out_of_range;
-              stats_.clamped_confidences += bs.conf_clamped;
-              const std::string in_frame = "' in frame " + std::to_string(fid);
-              if (bs.nonfinite > 0 && nonfinite_log.due(now))
-                log_message(LogLevel::Warn, "ipc: non-finite keypoint '" + bs.first_nonfinite +
-                                                in_frame + ": confidence -> 0");
-              if (bs.out_of_range > 0 && range_log.due(now)) {
-                char lim[32];
-                std::snprintf(lim, sizeof(lim), "%.3g", cfg_.max_keypoint_abs_m);
-                log_message(LogLevel::Warn, "ipc: keypoint '" + bs.first_out_of_range + in_frame +
-                                                " beyond " + lim +
-                                                " m: treated as non-finite, confidence -> 0");
-              }
-              if (bs.conf_clamped > 0 && clamp_log.due(now))
-                log_message(LogLevel::Warn, "ipc: confidence of '" + bs.first_conf_clamped +
-                                                in_frame + " outside [0, 1]: clamped");
+            KeypointFrame kf;
+            kf.frame_id = fid;
+            kf.capture_ts = sent->capture_t;
+            kf.image_w = sent->w;
+            kf.image_h = sent->h;
+            const BodySanitizeStats bs = result_to_keypoint_frame(b, cfg_.max_keypoint_abs_m, kf);
+            stats_.nonfinite_keypoints += bs.nonfinite;
+            stats_.out_of_range_keypoints += bs.out_of_range;
+            stats_.clamped_confidences += bs.conf_clamped;
+            stats_.dropped_hands += bs.dropped_hands;
+            const std::string in_frame = "' in frame " + std::to_string(fid);
+            if (bs.nonfinite > 0 && nonfinite_log.due(now))
+              log_message(LogLevel::Warn, "ipc: non-finite keypoint '" + bs.first_nonfinite +
+                                              in_frame + ": confidence -> 0");
+            if (bs.out_of_range > 0 && range_log.due(now)) {
+              char lim[32];
+              std::snprintf(lim, sizeof(lim), "%.3g", cfg_.max_keypoint_abs_m);
+              log_message(LogLevel::Warn, "ipc: keypoint '" + bs.first_out_of_range + in_frame +
+                                              " beyond " + lim +
+                                              " m: treated as non-finite, confidence -> 0");
+            }
+            if (bs.conf_clamped > 0 && clamp_log.due(now))
+              log_message(LogLevel::Warn, "ipc: confidence of '" + bs.first_conf_clamped +
+                                              in_frame + " outside [0, 1]: clamped");
+            if (bs.dropped_hands > 0 && hand_log.due(now))
+              log_message(LogLevel::Warn, "ipc: hand with a non-finite / out-of-range value in "
+                                          "frame " + std::to_string(fid) + ": dropped");
+            const bool pixel = kf.body_kind == BodyKind::Pixel2D;
+            if (pixel && (!sent->depth || !assembler.has_deprojector())) {
+              // No device layer yet (P6): nothing supplies depth / intrinsics.
+              ++stats_.no_depth;
+              if (depth_log.due(now))
+                log_message(LogLevel::Warn,
+                            std::string("ipc: pixel2d body in frame ") + std::to_string(fid) +
+                                " needs " + (sent->depth ? "a deprojector" : "its depth image") +
+                                " (device layer, P6): treated as no_body");
             } else {
-              ++stats_.unsupported_kind;
-              if (kind_log.due(now))
-                log_message(LogLevel::Warn, "ipc: body kind '" + kind +
-                                                "' needs the SkeletonAssembler (P5.5): frame "
-                                                "treated as no_body");
+              try {
+                std::optional<DepthImageView> dv;
+                if (pixel) dv = sent->depth->view();
+                fi.frame = assembler.assemble(kf, dv);
+                fi.no_body = false;
+              } catch (const std::invalid_argument& e) {
+                ++stats_.unsupported_kind;
+                if (kind_log.due(now))
+                  log_message(LogLevel::Warn, std::string("ipc: frame ") + std::to_string(fid) +
+                                                  " not assembled (" + e.what() +
+                                                  "): treated as no_body");
+              }
             }
           } else if (status == "error" && error_log.due(now)) {
             const auto e = b.find("error");
@@ -1359,8 +1461,9 @@ void IpcFrameSource::tx_main() {
     pending_.reset();
     in_flight_[f.frame_id] = f.capture_t;
     last_sent_id_ = f.frame_id;
-    sent_log_.emplace_back(f.frame_id, f.capture_t);
+    sent_log_.push_back({f.frame_id, f.capture_t, f.w, f.h, std::move(f.depth)});
     if (sent_log_.size() > kSentLog) sent_log_.pop_front();
+    if (sent_log_.size() > kDepthKeep) sent_log_[sent_log_.size() - 1 - kDepthKeep].depth.reset();
     ++stats_.frames_sent;
     stats_.max_in_flight_seen = std::max(stats_.max_in_flight_seen, in_flight_.size());
     lk.unlock();

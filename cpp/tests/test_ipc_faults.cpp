@@ -691,6 +691,151 @@ TEST(IpcSanitize, ConfigKeyIsReadAndValidated) {
   EXPECT_THROW(itu::ipc_source_config_from_yaml(cfg), std::invalid_argument);
 }
 
+// ---- P5.5: RESULT -> KeypointFrame -> SkeletonAssembler -------------------
+
+TEST(IpcSanitize, Pixel2DAndHandsAreSanitisedIntoAKeypointFrame) {
+  nlohmann::json res = {
+      {"status", "ok"},
+      {"body",
+       {{"kind", "pixel2d"},
+        {"keypoints", {{"head", {10.4, 3.5}}, {"left_wrist", {nullptr, 2.0}}}},
+        {"confidence", {{"head", 1.7}, {"left_wrist", 0.9}}},
+        {"wrist_image_xy", {{"left", {0.25, 0.5}}}}}},
+      {"hands",
+       {{{"side", "left"}, {"kind", "wrist_rel_3d"}, {"confidence", 1.2},
+         {"landmarks", {{"0", {0.0, 0.0, 0.0}}, {"5", {0.01, 0.0, 0.0}}, {"tip", {0, 0, 0}}}}},
+        {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.8},
+         {"landmarks", {{"0", {nullptr, 0.0, 0.0}}}}},
+        {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", nullptr},
+         {"landmarks", {{"0", {0.0, 0.0, 0.0}}}}},
+        {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.8},
+         {"landmarks", {{"5", {50.0, 0.0, 0.0}}}}}}}};
+  itu::KeypointFrame kf;
+  const itu::BodySanitizeStats st = itu::result_to_keypoint_frame(res, 10.0, kf);
+  EXPECT_EQ(kf.body_kind, itu::BodyKind::Pixel2D);
+  EXPECT_EQ(kf.body.at("head"), Eigen::Vector3d(10.4, 3.5, 0.0));
+  EXPECT_EQ(kf.body_conf.at("head"), 1.0);       // clamped (RTMPose scores may exceed 1)
+  EXPECT_EQ(kf.body_conf.at("left_wrist"), 0.0);  // null pixel
+  EXPECT_TRUE(std::isnan(kf.body.at("left_wrist").x()));
+  ASSERT_TRUE(kf.wrist_image_xy[0]);
+  EXPECT_FALSE(kf.wrist_image_xy[1]);
+  ASSERT_EQ(kf.hands.size(), 1u);  // NaN landmark, null confidence, 50 m landmark: dropped
+  EXPECT_EQ(kf.hands[0].side, itu::HandSide::Left);
+  EXPECT_EQ(kf.hands[0].confidence, 1.0);
+  EXPECT_EQ(kf.hands[0].landmarks.size(), 2u);  // "tip" ignored
+  EXPECT_EQ(st.nonfinite, 1u);
+  EXPECT_EQ(st.conf_clamped, 1u);
+  EXPECT_EQ(st.dropped_hands, 3u);
+  res["body"]["kind"] = "voxels";
+  EXPECT_THROW(itu::result_to_keypoint_frame(res, 10.0, kf), std::invalid_argument);
+}
+
+namespace {
+
+// RESULT JSONL templates for the fake sidecar (it replays them in order).
+std::string write_templates(const std::string& name, const std::vector<nlohmann::json>& results) {
+  const auto path = std::filesystem::temp_directory_path() / ("itu_p55_" + name + ".jsonl");
+  std::ofstream f(path, std::ios::binary);
+  for (const auto& r : results) f << r.dump() << '\n';
+  return path.string();
+}
+
+nlohmann::json pixel2d_result() {
+  // An 8x6 frame: pixel keypoints inside it, scores above min_visibility.
+  return {{"frame_id", 0},
+          {"capture_ns", 0},
+          {"infer_ms", 1.0},
+          {"status", "ok"},
+          {"body",
+           {{"kind", "pixel2d"},
+            {"keypoints",
+             {{"head", {4.0, 0.6}}, {"left_shoulder", {2.2, 1.9}}, {"right_shoulder", {5.6, 2.1}},
+              {"left_elbow", {1.0, 3.0}}, {"right_elbow", {6.9, 3.0}}, {"left_wrist", {0.4, 4.4}},
+              {"right_wrist", {7.4, 4.5}}, {"left_hip", {3.0, 5.0}}, {"right_hip", {5.0, 5.0}}}},
+            {"confidence",
+             {{"head", 0.9}, {"left_shoulder", 0.9}, {"right_shoulder", 0.9}, {"left_elbow", 0.9},
+              {"right_elbow", 0.9}, {"left_wrist", 0.9}, {"right_wrist", 0.9}, {"left_hip", 0.9},
+              {"right_hip", 0.9}}}}},
+          {"hands",
+           {{{"side", "left"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.7},
+             {"landmarks", {{"0", {0.0, 0.0, 0.0}}, {"5", {0.01, 0.02, 0.03}}}}}}},
+          {"error", nullptr}};
+}
+
+}  // namespace
+
+// No device layer: a pixel2d RESULT has no depth -> no_body, counted and logged.
+TEST_F(IpcFaults, Pixel2DWithoutDepthIsNoBody) {
+  const std::string tpl = write_templates("nodepth", {pixel2d_result()});
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, tpl); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 10u);
+  for (const auto& f : frames) EXPECT_TRUE(f.no_body);
+  EXPECT_GE(s.stats().no_depth, frames.size());
+  EXPECT_GE(log_.count(LogLevel::Warn, "needs its depth image (device layer, P6)"), 1);
+  EXPECT_EQ(losses_.size(), 0u);
+}
+
+// With depth submitted alongside each frame and a deprojector: the assembler
+// lifts the pixels, adds neck/torso and merges the hand onto the lifted wrist.
+TEST_F(IpcFaults, Pixel2DWithDepthIsLiftedAndAssembled) {
+  const std::string tpl = write_templates("depth", {pixel2d_result()});
+  auto& s = make({}, [&](IpcSourceConfig& c) {
+    c.sidecar_cmd = sidecar_cmd({}, tpl);
+    c.capture_fps = 0.0;  // frames submitted below, with depth
+    c.deproject = itu::pinhole_deprojector({10.0, 10.0, 3.5, 2.5});
+    c.depth_scale = 0.001;
+  });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  std::vector<itu::FrameItem> frames;
+  const double end = now_s() + 1.5;
+  while (now_s() < end && frames.size() < 15) {
+    auto d = std::make_shared<itu::DepthImage>();
+    d->width = 8;
+    d->height = 6;
+    d->data.assign(48, 1500);  // 1.5 m everywhere
+    ASSERT_TRUE(s.submit_frame(8, 6, std::vector<std::uint8_t>(8 * 6 * 3, 128), 0, d));
+    if (auto f = s.next_frame(0.05)) frames.push_back(std::move(*f));
+  }
+  ASSERT_GE(frames.size(), 5u) << "delivered " << s.stats().delivered;
+  for (const auto& f : frames) {
+    ASSERT_FALSE(f.no_body);
+    const auto& kp = f.frame.keypoints;
+    // head (4.0, 0.6) -> pixel (4, 1) -> ((4-3.5)/10*1.5, (1-2.5)/10*1.5, 1.5)
+    EXPECT_TRUE(kp.at("head").isApprox(Eigen::Vector3d(0.075, -0.225, 1.5), 1e-12));
+    EXPECT_EQ(f.frame.confidence.at("head"), 0.9);
+    ASSERT_EQ(kp.count("neck"), 1u);
+    ASSERT_EQ(kp.count("torso"), 1u);
+    ASSERT_EQ(kp.count("left_hand_index_mcp"), 1u);
+    EXPECT_TRUE(kp.at("left_hand_index_mcp")
+                    .isApprox(kp.at("left_wrist") + Eigen::Vector3d(0.01, 0.02, 0.03), 1e-12));
+    EXPECT_EQ(f.frame.confidence.at("left_hand_index_mcp"), 0.7);
+  }
+  EXPECT_EQ(s.stats().no_depth, 0u);
+  EXPECT_EQ(losses_.size(), 0u);
+}
+
+// world3d_hip: copied (already gated by the sidecar), neck/torso synthesised.
+TEST_F(IpcFaults, World3DHipIsAssembled) {
+  nlohmann::json r = pixel2d_result();
+  r["body"]["kind"] = "world3d_hip";
+  r["body"]["keypoints"] = {{"left_shoulder", {-0.2, -0.4, 0.0}}, {"right_shoulder", {0.2, -0.4, 0.1}},
+                            {"left_hip", {-0.1, 0.0, 0.0}},       {"right_hip", {0.1, 0.0, 0.0}},
+                            {"head", {0.0, -0.6, 0.0}}};
+  const std::string tpl = write_templates("world", {r});
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, tpl); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect(0.6);
+  ASSERT_GE(frames.size(), 5u);
+  for (const auto& f : frames) {
+    ASSERT_FALSE(f.no_body);
+    EXPECT_TRUE(f.frame.keypoints.at("neck").isApprox(Eigen::Vector3d(0.0, -0.4, 0.05), 1e-15));
+    EXPECT_EQ(f.frame.keypoints.count("torso"), 1u);
+    EXPECT_EQ(f.frame.keypoints.count("left_hand_wrist"), 0u);  // no body wrist: not merged
+  }
+}
+
 // ---- through AppRunner (E-stop wiring, cmd stage, operator reset) ----------
 
 class IpcApp : public IpcFaults {

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -331,7 +332,13 @@ void ControlPipeline::on_new_session(bool require_recalibration) {
 
 std::optional<double> ControlPipeline::next_source_deadline(double now) const {
   for (const double limit : {cfg_.source_timeout_s, cfg_.source_estop_s}) {
-    const double deadline = last_usable_t_ + limit;
+    // The first time at which on_source_timeout's `now - last_usable_t_ >= limit`
+    // holds. In floating point that can be 1-2 ulp after last_usable_t_ + limit;
+    // waking at the plain sum would then miss the threshold and the next wake-up
+    // would only come one cycle later (found by FaultSafety.*: E-stop 33 ms late).
+    double deadline = last_usable_t_ + limit;
+    while (deadline - last_usable_t_ < limit)
+      deadline = std::nextafter(deadline, std::numeric_limits<double>::infinity());
     if (deadline > now) return deadline;
   }
   return std::nullopt;

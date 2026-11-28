@@ -101,6 +101,14 @@ struct AppConfig {
   bool recalibrate_on_new_session = false;
   // End the run when the source reports Stopped and no frame is left (replay EOF).
   bool stop_at_end_of_source = true;
+  // Tests only (P5.3 lockstep fault tests). Clock for the SafetyLayer and the
+  // control loop's `now`; empty = perf_now_seconds (the base the interpolating
+  // publishers stamp against; production always leaves it empty).
+  std::function<double()> clock;
+  // Tests only: start() spawns neither the control thread nor the safety
+  // watchdog thread; the caller drives step() (one control wake-up) and
+  // safety().watchdog_tick() itself, on a virtual clock.
+  bool manual_step = false;
 };
 
 // Test instrumentation; leave empty in production. Runs on the control thread.
@@ -161,6 +169,12 @@ class AppRunner {
   // Full ordered shutdown (see the file comment). Idempotent. Must not be
   // called from the control thread (or a hook).
   void stop();
+  // AppConfig::manual_step only: one control wake-up exactly as the control
+  // thread runs it (frame wait via source.next_frame(timeout), events, D8,
+  // session change, on_frame). false when the loop would end (end of source,
+  // stop requested). Exceptions propagate to the caller. Throws
+  // std::logic_error without manual_step or outside start()..stop().
+  bool step();
 
   // start(), then wait until the loop ends, *external_stop becomes true
   // (signal handler flag, polled every 10 ms) or duration_s elapses; then stop().
@@ -180,6 +194,7 @@ class AppRunner {
  private:
   void control_main();
   void control_loop();
+  bool wakeup();  // one control-loop iteration; false = the loop ends
   void apply_event(const OperatorEvent& e);
   void finish(StopReason reason, std::string error = {});
 
@@ -187,6 +202,7 @@ class AppRunner {
   // the destructor stops every thread first and never relies on it.
   AppConfig config_;
   AppHooks hooks_;
+  std::function<double()> clock_;     // AppConfig::clock or perf_now_seconds
   std::optional<Eigen::Vector3d> gravity_cfg_;
   std::unique_ptr<Publisher> publisher_;
   std::unique_ptr<ScriptedHotkey> hotkey_;

@@ -950,6 +950,175 @@ def gen_depth_lift() -> dict:
     }
 
 
+def gen_assembler() -> dict:
+    """SkeletonAssembler parity (P5.5): the Python post-backend chain on seeded
+    synthetic 2D keypoints + depth, no device.
+
+    Body: RTMPoseBodyBackend.detect() with a stand-in for the rtmlib model
+    (`_body`), so the real gating / rounding / depth lift / temporal median /
+    segment gate / bone stabilizer / neck+torso code runs (detect() = lift() of
+    detect_2d(); detect() is the stable entry point across the detect_2d split).
+    The C++ side gets what the sidecar sends for pixel2d: raw subpixel px + raw
+    score of the COCO joints the backend forwards. Hands:
+    RealSenseTracker._inject_hand_keypoints on a tracker built without a device
+    (stand-in hand backend), called exactly as _process_one calls it. Also
+    median_depth_3x3 directly (tracker.body_backend._median_depth_3x3, the
+    legacy / MediaPipe path). Deprojector: undistorted pinhole, float64."""
+    from tracker.body_backend import _median_depth_3x3
+    from tracker.hand_backend import HandDetection
+    from tracker.realsense_tracker import RealSenseTracker
+    from tracker.rtmpose_body_backend import RTMPoseBodyBackend
+
+    rng = np.random.default_rng(20261130)
+    H, W = 48, 64
+    K = {"fx": 60.0, "fy": 61.0, "cx": 31.5, "cy": 23.25}
+    scale, dmax, min_vis = 0.001, 4.0, 0.5
+
+    def deproject(px: float, py: float, d: float):
+        return ((px - K["cx"]) / K["fx"] * d, (py - K["cy"]) / K["fy"] * d, d)
+
+    # COCO-17 base pixels of the forwarded joints; the others are filler.
+    base = {0: (32.0, 6.0), 5: (24.0, 14.0), 6: (40.0, 14.0), 7: (18.0, 22.0),
+            8: (46.0, 22.0), 9: (14.0, 30.0), 10: (50.0, 30.0), 11: (27.0, 34.0),
+            12: (37.0, 34.0)}
+
+    def make_depth(i: int, kind: str):
+        img = 3500 + rng.integers(-40, 41, size=(H, W))
+        body = np.zeros((H, W), dtype=bool)
+        body[3:40, 10:55] = True
+        img[body] = 1500 + 6 * i + rng.integers(-12, 13, size=int(body.sum()))
+        img[rng.random((H, W)) < 0.05] = 0      # holes
+        img[rng.random((H, W)) < 0.02] = 4500   # beyond depth_max
+        if kind == "spike":                       # near object at the right wrist
+            img[27:34, 47:54] = 600
+        if kind == "hole_lw":                     # no depth around the left wrist
+            img[26:35, 10:19] = 0
+        return img.astype(np.uint16)
+
+    def frame_2d(i: int):
+        kpts = np.zeros((17, 2))
+        scrs = rng.uniform(0.6, 0.99, size=17)
+        for idx in range(17):
+            u, v = base.get(idx, (5.0 + idx, 44.0))
+            sign = 1.0 if idx % 2 else -1.0
+            kpts[idx] = (u + 0.04 * i * sign + rng.normal(0, 0.3), v + 0.05 * i + rng.normal(0, 0.3))
+        if i % 7 == 3:
+            scrs[7] = 0.3                     # left elbow below min_visibility
+        if i == 5:
+            kpts[0] = (-0.6, 3.0)             # rounds to -1: outside
+        if i == 6:
+            kpts[10] = (63.5, 30.0)           # round(63.5) = 64 (half to even): outside
+        if i == 8:
+            kpts[9] = (14.5, 30.5)            # ties -> (14, 30)
+            kpts[8] = (45.5, 21.5)            # ties -> (46, 22)
+        if i == 9:
+            scrs[5] = 0.5                     # == min_visibility: kept
+        if i == 10:
+            scrs[9] = 0.1                     # left wrist rejected -> its hand is skipped
+        return kpts, scrs
+
+    class _FakeBody:  # rtmlib Body stand-in: (keypoints[N,17,2], scores[N,17])
+        def __init__(self) -> None:
+            self.next = None
+
+        def __call__(self, bgr):
+            k, s = self.next
+            return k[None, ...], s[None, ...]
+
+    class _FakeHands:  # HandBackend stand-in
+        def __init__(self) -> None:
+            self.dets: list = []
+
+        def detect(self, rgb, ts, wrist_xy):
+            return self.dets
+
+    def hand_dets(i: int) -> list:
+        out = []
+        for side in ("left", "right"):
+            if (i + (side == "right")) % 3 == 0:
+                continue  # no hand for this side
+            lm = {0: np.zeros(3)}
+            for idx in (5, 9, 17, 8):  # 8 (index tip) is not merged
+                lm[idx] = rng.normal(0, 0.04, 3)
+            out.append(HandDetection(side=side, landmarks=lm,
+                                     confidence=float(rng.uniform(0.5, 1.0))))
+        if i % 5 == 4 and out:  # a second detection for the same side overwrites
+            d = out[0]
+            out.append(HandDetection(side=d.side,
+                                     landmarks={0: np.zeros(3), 5: rng.normal(0, 0.04, 3)},
+                                     confidence=0.42))
+        return out
+
+    names = RTMPoseBodyBackend._COCO_TO_NAME
+    # One depth image per frame index, shared by all cases (None = no depth).
+    images = [None if i == 15 else make_depth(i, {12: "spike", 17: "hole_lw"}.get(i, ""))
+              for i in range(24)]
+
+    def run(depth_lift, n: int) -> list:
+        be = RTMPoseBodyBackend(device="cpu", min_visibility=min_vis, depth_max_m=dmax,
+                                depth_lift=depth_lift)
+        be.set_deprojector(deproject, scale)
+        be._body = _FakeBody()
+        hands = _FakeHands()
+        trk = RealSenseTracker(color_resolution=(W, H), depth_resolution=(W, H),
+                               body_backend=be, hand_backend=hands)
+        rgb = np.zeros((H, W, 3), dtype=np.uint8)
+        frames = []
+        for i in range(n):
+            depth = images[i]
+            kpts, scrs = frame_2d(i)
+            be._body.next = (kpts, scrs)
+            hands.dets = hand_dets(i)
+            det = be.detect(rgb, 1000 + 33 * i, depth)
+            # RealSenseTracker._process_one, after body detection:
+            keypoints = dict(det.keypoints)
+            confidence = dict(det.confidence)
+            if det.wrist_image_xy:
+                trk._inject_hand_keypoints(rgb, 1000 + 33 * i, det.wrist_image_xy,
+                                           keypoints, confidence)
+            frames.append({
+                "depth": None if depth is None else i,
+                "body": {names[j]: [float(kpts[j, 0]), float(kpts[j, 1])] for j in names},
+                "score": {names[j]: float(scrs[j]) for j in names},
+                "hands": [{"side": d.side, "confidence": float(d.confidence),
+                           "landmarks": {str(k): _v(v) for k, v in d.landmarks.items()}}
+                          for d in hands.dets],
+                "expected": {"keypoints": {k: _v(v) for k, v in keypoints.items()},
+                             "confidence": {k: float(v) for k, v in confidence.items()}},
+            })
+        return frames
+
+    custom = {"window": 5, "foreground_percentile": 30.0, "max_jump_m": 0.2,
+              "max_stale_frames": 2, "temporal_median": {"window": 4},
+              "segment_gate": {"history": 12, "ratio_tol": 0.3, "confirm_frames": 2,
+                               "min_history": 4},
+              "bone_history": 10, "bone_ratio_min": 0.8, "bone_ratio_max": 1.25}
+    legacy = {"enabled": False, "temporal_median": {"enabled": False},  # == MediaPipe
+              "segment_gate": {"enabled": False}, "bone_stabilize": False}
+    cases = [
+        {"name": "rtmpose_default", "depth_lift": None, "frames": run(None, 24)},
+        {"name": "rtmpose_custom", "depth_lift": custom, "frames": run(custom, 20)},
+        {"name": "legacy_3x3", "depth_lift": legacy, "frames": run(legacy, 20)},
+    ]
+
+    med_img = make_depth(0, "")
+    med_img[0:3, 0:3] = 0                                                    # no valid depth
+    med_img[10:13, 20:23] = [[0, 1000, 0], [1001, 0, 1004], [0, 0, 1010]]   # even count
+    pts = [(0, 0), (1, 1), (W - 1, H - 1), (0, H - 1), (21, 11), (W - 1, 0)]
+    pts += [(int(rng.integers(0, W)), int(rng.integers(0, H))) for _ in range(30)]
+    med = [{"px": px, "py": py, "expected": _median_depth_3x3(med_img, px, py)} for px, py in pts]
+
+    return {
+        "height": H, "width": W, "intrinsics": K, "depth_scale": scale,
+        "depth_max_m": dmax, "min_visibility": min_vis,
+        # Row-major uint16 images, 4 hex digits per pixel.
+        "images": [None if im is None else "".join(f"{int(x):04x}" for x in im.ravel())
+                   for im in images],
+        "median_image": "".join(f"{int(x):04x}" for x in med_img.ravel()), "median": med,
+        "cases": cases,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Generation, manifest, --check
 # ---------------------------------------------------------------------------
@@ -967,6 +1136,7 @@ def generate_all() -> dict:
         "retarget.json": gen_retarget(),
         "calibration.json": gen_calibration(),
         "depth_lift.json": gen_depth_lift(),
+        "assembler.json": gen_assembler(),
         "publisher.json": gen_publisher(),
         "safety.json": gen_safety(),
         # Needs `mujoco` (same version as the C++ MuJoCo SDK). Golden data is

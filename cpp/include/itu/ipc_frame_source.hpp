@@ -46,15 +46,25 @@
 // discarded. A RESULT for a frame_id never sent in this session is a protocol
 // error.
 //
-// RESULT -> FrameItem (P5.2 bridge; KeypointFrame/SkeletonAssembler are P5.5):
-//   ok + body.kind camera3d_model -> SkeletonFrame{timestamp = capture time,
-//     keypoints 1:1 (null -> NaN), confidence (null/missing -> 0)}, sanitised at
-//     this trust boundary (camera3d_body_to_frame): a keypoint with a
-//     non-finite coordinate, or a finite one with |x|,|y|,|z| >
-//     max_keypoint_abs_m (coordinates -> NaN), gets confidence 0; a non-finite
-//     confidence -> 0; a finite one is clamped to [0, 1] (so one absurd value
-//     cannot mask zeroed keypoints in mean_confidence). Each kind logged <= 1/s.
-//   ok + pixel2d / world3d_hip -> no_body (needs the P5.5 assembler; logged <= 1/s).
+// RESULT -> FrameItem (P5.5): ok -> KeypointFrame (result_to_keypoint_frame,
+//   sanitised at this trust boundary, see below; timestamp = our capture time)
+//   -> SkeletonAssembler (one per session, built at HELLO from
+//   AssemblerConfig::from_yaml(assembler_cfg, HELLO body_backend), so a
+//   respawned sidecar starts with fresh lift/filter state like a fresh Python
+//   backend) -> SkeletonFrame: synthetic neck/torso, hands merged onto the body
+//   wrist; pixel2d additionally depth-lifted.
+//   pixel2d needs the depth image of that frame_id (submit_frame(..., depth))
+//   and a deprojector (IpcSourceConfig::deproject). There is no device layer
+//   yet (P6): without either the frame is no_body (stats no_depth, logged <= 1/s).
+//   Sanitising (each kind logged <= 1/s): a 3D keypoint with a non-finite
+//   coordinate, or a finite one with |x|,|y|,|z| > max_keypoint_abs_m
+//   (coordinates -> NaN), gets confidence 0; a pixel2d keypoint with a
+//   non-finite u/v gets confidence 0; a non-finite confidence -> 0; a finite one
+//   is clamped to [0, 1] (so one absurd value cannot mask zeroed keypoints in
+//   mean_confidence; NOTE: RTMPose scores can exceed 1, Python keeps them — a
+//   deliberate divergence of the bridge, not of the assembler); a hand with a
+//   non-finite / out-of-range landmark, a non-finite confidence or an unknown
+//   side is dropped (its confidence clamped to [0, 1] otherwise).
 //   no_body, error -> no_body (error logged <= 1/s). dropped -> credit only.
 //
 // Threads: supervisor (spawn, accept, rx, heartbeat tx, watchdog, process
@@ -68,6 +78,7 @@
 #include "itu/event_fifo.hpp"
 #include "itu/frame_source.hpp"
 #include "itu/latest_slot.hpp"
+#include "itu/skeleton_assembler.hpp"
 
 #include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
@@ -107,6 +118,21 @@ struct IpcSourceConfig {
   // A finite keypoint coordinate beyond this (camera frame, metres) is treated
   // as non-finite (confidence 0). Config ipc.max_keypoint_abs_m.
   double max_keypoint_abs_m = 10.0;
+  // SkeletonAssembler config source: the full app config (tracker.pose /
+  // tracker.realsense, AssemblerConfig::from_yaml); null = built-in defaults.
+  YAML::Node assembler_cfg;
+  // pixel2d depth lift: pixel + depth -> camera-frame point, and the raw depth
+  // unit. Set by the device layer (P6: the RealSense intrinsics); empty = no
+  // pixel2d support (frames become no_body).
+  Deprojector deproject;
+  double depth_scale = 0.001;
+};
+
+// Depth image aligned to a submitted color frame (row-major, raw units).
+struct DepthImage {
+  int width = 0, height = 0;
+  std::vector<std::uint16_t> data;
+  DepthImageView view() const { return DepthImageView{data.data(), height, width}; }
 };
 
 // What camera3d_body_to_frame changed (counts per keypoint).
@@ -114,6 +140,7 @@ struct BodySanitizeStats {
   std::uint64_t nonfinite = 0;     // non-finite coordinate or confidence -> conf 0
   std::uint64_t out_of_range = 0;  // finite coordinate beyond max_abs_m -> NaN, conf 0
   std::uint64_t conf_clamped = 0;  // finite confidence outside [0, 1] -> clamped
+  std::uint64_t dropped_hands = 0; // result_to_keypoint_frame: hands dropped
   std::string first_nonfinite, first_out_of_range, first_conf_clamped;  // names, for logs
 };
 
@@ -123,6 +150,14 @@ struct BodySanitizeStats {
 // protocol error).
 BodySanitizeStats camera3d_body_to_frame(const nlohmann::json& body, double max_abs_m,
                                          SkeletonFrame& out);
+
+// RESULT with status "ok" (schema-checked) -> out.body_kind / body / body_conf /
+// wrist_image_xy / hands, sanitised as described in the file comment (3D
+// kinds via camera3d_body_to_frame). frame_id / capture_ts / image size are the
+// caller's. Throws std::invalid_argument for an unknown body kind and what
+// nlohmann::json throws for a malformed payload (callers: protocol error).
+BodySanitizeStats result_to_keypoint_frame(const nlohmann::json& result, double max_abs_m,
+                                           KeypointFrame& out);
 
 // Defaults above, overridden by config keys ipc.{ready_timeout_s,
 // heartbeat_timeout_s, heartbeat_ms, max_in_flight, max_result_age_s,
@@ -144,7 +179,9 @@ struct IpcStats {
   std::uint64_t nonfinite_keypoints = 0;
   std::uint64_t out_of_range_keypoints = 0;  // |coord| > max_keypoint_abs_m
   std::uint64_t clamped_confidences = 0;     // confidence outside [0, 1]
-  std::uint64_t unsupported_kind = 0;
+  std::uint64_t unsupported_kind = 0;  // assembler refused the frame (e.g. size mismatch)
+  std::uint64_t no_depth = 0;         // pixel2d without depth / deprojector -> no_body
+  std::uint64_t dropped_hands = 0;    // hands dropped by the sanitiser
   std::uint64_t rejected_hellos = 0;  // bad token / major / malformed HELLO
   std::uint64_t heartbeats_rx = 0;
   std::size_t in_flight = 0;
@@ -174,7 +211,10 @@ class IpcFrameSource : public FrameSource {
   // Capture side (camera thread; synthetic capture uses it too): queue the newest
   // RGB8 frame (drop-oldest). The frame_id is assigned here (increasing across
   // sessions). false after stop().
-  bool submit_frame(int w, int h, std::vector<std::uint8_t> rgb, std::size_t stride = 0);
+  // depth: the depth image aligned to this frame (device layer, P6), needed for
+  // pixel2d results; kept for the 8 most recent sent frames.
+  bool submit_frame(int w, int h, std::vector<std::uint8_t> rgb, std::size_t stride = 0,
+                    std::shared_ptr<const DepthImage> depth = nullptr);
   // Operator events (hotkey thread; tests). Lossless; overflow -> on_event_overflow.
   bool push_event(OperatorEvent e) { return events_.push(std::move(e)); }
 
@@ -195,6 +235,13 @@ class IpcFrameSource : public FrameSource {
     int w = 0, h = 0;
     std::size_t stride = 0;
     std::vector<std::uint8_t> pixels;
+    std::shared_ptr<const DepthImage> depth;
+  };
+  struct SentFrame {
+    std::uint64_t frame_id = 0;
+    double capture_t = 0.0;
+    int w = 0, h = 0;
+    std::shared_ptr<const DepthImage> depth;  // released after kDepthKeep newer sends
   };
   struct Session;  // sockets + process of one session (ipc_frame_source.cpp)
 
@@ -228,7 +275,7 @@ class IpcFrameSource : public FrameSource {
   std::shared_ptr<Session> session_;          // non-null while a connection is up
   bool session_ready_ = false;
   std::map<std::uint64_t, double> in_flight_; // frame_id -> capture time
-  std::deque<std::pair<std::uint64_t, double>> sent_log_;  // recent sends (late results)
+  std::deque<SentFrame> sent_log_;            // recent sends (late results, depth lookup)
   std::uint64_t last_sent_id_ = 0, last_delivered_id_ = 0;
   // Supervisor thread only: published (Lost / Stopped) once the process is gone.
   bool lost_pending_ = false, config_failed_ = false;

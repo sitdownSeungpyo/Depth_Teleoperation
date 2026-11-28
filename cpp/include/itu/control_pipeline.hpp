@@ -122,6 +122,8 @@ class ControlPipeline {
   std::optional<StepResult> on_source_timeout(double now);
   // Absolute time of the next D8 threshold after `now` (timeout, then E-stop),
   // nullopt once both have passed (live loops cap their frame wait with it).
+  // It is the earliest time on_source_timeout() fires for that threshold (may
+  // be a few ulp after last_usable + limit), so a wake-up there never misses it.
   std::optional<double> next_source_deadline(double now) const;
 
   // A new source session (IPC sidecar respawn) starts: reset the keypoint

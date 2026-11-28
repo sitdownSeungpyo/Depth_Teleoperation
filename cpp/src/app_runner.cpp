@@ -36,6 +36,7 @@ bool is_sim_publisher(const std::string& kind) {
 AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
                      const SourceFactory& source, AppHooks hooks)
     : config_(std::move(config)), hooks_(std::move(hooks)), publisher_(std::move(publisher)) {
+  clock_ = config_.clock ? config_.clock : std::function<double()>([] { return perf_now_seconds(); });
   if (!publisher_) throw std::invalid_argument("AppRunner: publisher is null");
   if (!source) throw std::invalid_argument("AppRunner: source factory is empty");
   const double loop_dt = default_loop_dt(config_.cfg);
@@ -54,7 +55,9 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   }
   SafetyConfig scfg =
       build_safety_config(config_.cfg, loop_dt, with_hotkey, config_.publisher_kind);
-  scfg.watchdog_thread = true;  // live mode: the watchdog runs on its own thread (§5.4)
+  // Live mode: the watchdog runs on its own thread (§5.4). manual_step (tests):
+  // the caller ticks it on its virtual clock.
+  scfg.watchdog_thread = !config_.manual_step;
   if (with_hotkey) {
     hotkey_ = std::make_unique<ScriptedHotkey>(scfg.deadman_key, scfg.estop_key);
     if (!sim && config_.allow_scripted_operator)
@@ -76,7 +79,7 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   gravity_cfg_ = config_gravity_up(config_.cfg);
   // Safety clock = default monotonic perf counter, the same base the
   // interpolating publishers use for command timestamps (perf_now_seconds).
-  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hotkey_.get());
+  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hotkey_.get(), config_.clock);
   // The source is destroyed before safety_ (reverse declaration order) and
   // stopped before it in stop(), so this callback never outlives safety_.
   source_ = source([this] { safety_->trigger_estop("event overflow"); });
@@ -116,8 +119,8 @@ void AppRunner::start() {
     source_started_ = true;
     safety_->start();
     safety_started_ = true;
-    pipeline_->start(perf_now_seconds());
-    control_ = std::thread([this] { control_main(); });
+    pipeline_->start(clock_());
+    if (!config_.manual_step) control_ = std::thread([this] { control_main(); });
   } catch (...) {
     // Unwind what was started, in the §5.6 order.
     stop_flag_.store(true);
@@ -327,48 +330,60 @@ void AppRunner::apply_event(const OperatorEvent& e) {
 }
 
 void AppRunner::control_loop() {
-  const double cycle_dt = pipeline_->cycle_dt();
-  while (!stop_flag_.load()) {
-    // Wake at least every cycle, and exactly at the next D8 threshold.
-    double timeout = cycle_dt;
-    const double t_wait = perf_now_seconds();
-    if (const auto deadline = pipeline_->next_source_deadline(t_wait))
-      timeout = std::min(timeout, std::max(*deadline - t_wait, 0.0));
-    std::optional<FrameItem> item = source_->next_frame(timeout);
-    if (stop_flag_.load()) break;  // shutdown: no further pipeline/safety calls
-    ++wakeups_;
-    if (!item && config_.stop_at_end_of_source && source_->state() == SourceState::Stopped) {
-      item = source_->next_frame(0.0);  // the last frame may land after the timeout
-      if (!item) {
-        // Trailing events (e.g. an estop after the last frame) were pushed
-        // before Stopped: apply them before ending (lockstep parity).
-        for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
-        finish(StopReason::EndOfSource);
-        return;
-      }
-    }
-    for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
-    const double now = perf_now_seconds();
-    if (pipeline_->on_source_timeout(now)) ++timeouts_;
-    if (!item) continue;
-    // A new source session never inherits the previous one's smoother/filter
-    // state. Checked before every frame (a frame of session N+1 can only arrive
-    // after session_id() became N+1).
-    if (const std::uint64_t sid = source_->session_id(); sid != seen_session_) {
-      if (seen_session_ != 0) pipeline_->on_new_session(config_.recalibrate_on_new_session);
-      seen_session_ = sid;
-    }
-    std::optional<SkeletonFrame> frame;
-    if (!item->no_body) frame = std::move(item->frame);
-    const auto& g = item->gravity_up ? item->gravity_up : gravity_cfg_;
-    const StepResult res = pipeline_->on_frame(frame, now, g);
-    ++frames_;
-    if (res.stage == StepResult::Stage::Cmd) {
-      ++cmds_;
-      safety_->watchdog_tick();  // app/main.py parity (after a forwarded command)
-    }
-    if (hooks_.after_frame) hooks_.after_frame(res);
+  while (!stop_flag_.load())
+    if (!wakeup()) return;
+}
+
+bool AppRunner::step() {
+  if (!config_.manual_step) throw std::logic_error("AppRunner::step needs AppConfig::manual_step");
+  {
+    std::lock_guard<std::mutex> lk(lifecycle_mtx_);
+    if (!started_ || stopped_) throw std::logic_error("AppRunner::step outside start()..stop()");
   }
+  return wakeup();
+}
+
+bool AppRunner::wakeup() {
+  // Wake at least every cycle, and exactly at the next D8 threshold.
+  double timeout = pipeline_->cycle_dt();
+  const double t_wait = clock_();
+  if (const auto deadline = pipeline_->next_source_deadline(t_wait))
+    timeout = std::min(timeout, std::max(*deadline - t_wait, 0.0));
+  std::optional<FrameItem> item = source_->next_frame(timeout);
+  if (stop_flag_.load()) return false;  // shutdown: no further pipeline/safety calls
+  ++wakeups_;
+  if (!item && config_.stop_at_end_of_source && source_->state() == SourceState::Stopped) {
+    item = source_->next_frame(0.0);  // the last frame may land after the timeout
+    if (!item) {
+      // Trailing events (e.g. an estop after the last frame) were pushed
+      // before Stopped: apply them before ending (lockstep parity).
+      for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
+      finish(StopReason::EndOfSource);
+      return false;
+    }
+  }
+  for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
+  const double now = clock_();
+  if (pipeline_->on_source_timeout(now)) ++timeouts_;
+  if (!item) return true;
+  // A new source session never inherits the previous one's smoother/filter
+  // state. Checked before every frame (a frame of session N+1 can only arrive
+  // after session_id() became N+1).
+  if (const std::uint64_t sid = source_->session_id(); sid != seen_session_) {
+    if (seen_session_ != 0) pipeline_->on_new_session(config_.recalibrate_on_new_session);
+    seen_session_ = sid;
+  }
+  std::optional<SkeletonFrame> frame;
+  if (!item->no_body) frame = std::move(item->frame);
+  const auto& g = item->gravity_up ? item->gravity_up : gravity_cfg_;
+  const StepResult res = pipeline_->on_frame(frame, now, g);
+  ++frames_;
+  if (res.stage == StepResult::Stage::Cmd) {
+    ++cmds_;
+    safety_->watchdog_tick();  // app/main.py parity (after a forwarded command)
+  }
+  if (hooks_.after_frame) hooks_.after_frame(res);
+  return true;
 }
 
 }  // namespace itu

@@ -72,8 +72,9 @@ mock tracker), and the Dynamixel SDK / PyBullet / MuJoCo-viewer publishers (§3)
 2. **Device layer**: librealsense2 capture (color/depth/IMU + deproject) + OpenCV
    viz. Wraps a `cv::Mat` depth into `DepthImageView` (already defined).
 3. **Python sidecar + IPC**: designed in `docs/APP_LOOP_AND_IPC.md` §4 (localhost
-   TCP v1; codec P5.1; `IpcFrameSource` + fake sidecar P5.2, §8.6). Next: P5.3 fault →
-   safety lockstep tests, P5.4 real backends, P5.5 `SkeletonAssembler`.
+   TCP v1; codec P5.1; `IpcFrameSource` + fake sidecar P5.2, §8.6; fault → safety
+   lockstep tests P5.3, §8.7; `SkeletonAssembler` P5.5, §8.8). Next: P5.4 real
+   backends, P5.6 raw-record E2E (needs the device layer for depth).
 4. **App main loop**: Mode A lockstep done (P4.4, §8). Next: P4.5 threaded
    `AppRunner` (`--realtime`, shutdown order, soak/stall tests); Mode N (numik +
    safety) after P5.
@@ -490,17 +491,11 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   running, so a reset more than `source_estop_s` after the last usable frame is
   re-latched ("source lost") on the next wake-up until frames flow again; the
   respawn tests use a large `source_estop_s`.
-- RESULT → `FrameItem` (P5.2 bridge until the P5.5 assembler): `ok` + `camera3d_model`
-  → `SkeletonFrame` keypoints 1:1 (null → NaN), sanitised at this trust boundary
-  (`camera3d_body_to_frame`, review N1): a non-finite coordinate, or a finite one with
-  |x|,|y|,|z| > `ipc.max_keypoint_abs_m` (default 10 m; coordinates → NaN), gives
-  confidence 0; a non-finite confidence → 0, a finite one is clamped to [0, 1] (one
-  absurd confidence could otherwise mask zeroed keypoints in `mean_confidence` and keep
-  the tracking-loss ramp from starting). Each kind logged ≤ 1/s; timestamp = our
-  capture time of that frame_id; `pixel2d` /
-  `world3d_hip` → `no_body` (logged ≤ 1/s); `no_body` / `error` → `no_body`; `dropped`
-  → credit only. The fake sends the replay's keypoints as they are (incl. neck/torso),
-  so the §4.5 "no synthetic neck/torso" rule is only enforced from P5.5.
+- RESULT → `FrameItem`: since P5.5 every `ok` RESULT goes through
+  `result_to_keypoint_frame` (trust-boundary sanitising, §8.8) and the per-session
+  `SkeletonAssembler`; `no_body` / `error` → `no_body`; `dropped` → credit only.
+  Timestamp = our capture time of that frame_id. (P5.2 mapped only `camera3d_model`
+  1:1 via `camera3d_body_to_frame`, which the 3D kinds still use for sanitising.)
 - Config (all optional; none are in `config/*.yaml` yet): `ipc.ready_timeout_s` (60),
   `ipc.heartbeat_timeout_s` (1.0), `ipc.heartbeat_ms` (200), `ipc.max_in_flight` (2),
   `ipc.max_result_age_s` (0.100, provisional until P5.7), `ipc.max_keypoint_abs_m`
@@ -537,3 +532,99 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
 - Host-only verification (dev PC, no robot/camera/GPU): the fault tests ran ×10
   (`--gtest_repeat=10`) green. The 5 s flood replaces the §7 "10 s flood" to keep ctest
   time down.
+
+### 8.7 Fault → safety in lockstep (P5.3)
+
+- `tests/test_fault_safety.cpp` (`FaultSafety.*`): the real `AppRunner` control loop
+  driven on a `VirtualClock` — `AppConfig::manual_step` (no control thread, no
+  safety watchdog thread; `AppRunner::step()` = one control wake-up, the same
+  `wakeup()` the thread runs; the test ticks `safety().watchdog_tick()` after each)
+  and `AppConfig::clock` (SafetyLayer + loop `now`; empty = perf counter, production
+  unchanged). `SimIpcSource` (test-only `FrameSource`) plays an IPC timeline: 30 fps
+  captures, RESULT arrival = capture + latency(capture) (in order), the
+  `IpcFrameSource` stale rule (> `max_result_age_s` 0.1 s → discarded), session loss
+  (handler → E-stop, then `Lost`), `request_respawn` → READY after 0.3 s (session + 1),
+  scripted operator events. No processes, fully deterministic. Assertions on the
+  `CapturePublisher` history + per-wake-up `SafetyLayer::debug_state()`:
+  - `StaleResultsRampThenEstop`: results 250 ms late from capture 3.0 s → conf-0 from
+    t + 66.7 ms (t = last usable frame; ±1 µs), ramp from conf-0 + 0.5 s (≤ 1 wake-up),
+    E-stop("source lost") at t + 3.0 s (±1 µs); output converges on the held pose in
+    grace, moves monotonically to `safe_pose` during the ramp, frozen after the E-stop.
+  - `StaleRecoveryBeforeEstopResumesSlewLimited`: stale 3.0–4.5 s → ramp, then fresh
+    again (the first fresh RESULT waits behind the late backlog) → auto resume, no
+    E-stop; the tracked target is > v·dt away and the limiter is binding.
+  - `CrashEstopsAtOnceResetRespawnNeedsDeadman`: crash at 3.0 s → E-stop at 3.0 s;
+    reset with deadman held → refused, respawn requested anyway (§4.13), session 2
+    READY still E-stopped; release + reset → cleared, no second respawn; frames flow
+    but nothing moves until the deadman press at 5.5 s; one "new source session:
+    smoother/filter reset" log; resume slew-bounded from the held pose.
+  - Every test: `|Δq| ≤ max_output_velocity · min(dt, cycle_dt · watchdog_factor)` over
+    every consecutive pair of the history.
+- **Bug found and fixed** (C++ live loop only): `ControlPipeline::next_source_deadline`
+  returned `last_usable + limit`, but `on_source_timeout` tests `now − last_usable ≥
+  limit`; in floating point that can be false at exactly that time, so the wake-up at
+  the deadline missed it and the next came one cycle later — the D8 E-stop fired
+  33 ms late (3.033 s). The deadline is now the first double for which the predicate
+  holds (`nextafter` loop). `on_source_timeout` itself is unchanged (Python parity;
+  the lockstep E2E path does not use the deadline).
+- Spec wording vs behaviour: §7 P5.3 (b) says "release, reset → respawn"; the
+  implemented (and §4.13-documented) rule requests the respawn already on the refused
+  reset, and the second reset only clears the latch. The test pins the documented rule.
+
+### 8.8 SkeletonAssembler (P5.5)
+
+- `include/itu/keypoint_frame.hpp`: `BodyKind {Pixel2D, World3DHip, Camera3DModel}`,
+  `HandSide`, `HandObservation {side, landmarks: MediaPipe index → wrist-relative m,
+  confidence}`, `KeypointFrame {frame_id, capture_ts, body_kind, body, body_conf,
+  image_w/h, wrist_image_xy[2], hands}`.
+- `include/itu/skeleton_assembler.hpp`, `src/skeleton_assembler.cpp` (itu_core):
+  - `pixel2d` = `RTMPoseBodyBackend.lift`: score < min_visibility / no depth / no
+    deprojector / `round()` (banker's) outside the image → [0,0,0], conf 0; depth =
+    `RobustDepthLifter` or (lift disabled) `median_depth_3x3 · depth_scale` in (0,
+    depth_max]; `deproject(px, py, d)`; then temporal median → segment gate → bone
+    stabilizer. All disabled (`AssemblerConfig::mediapipe()`) = MediaPipe's non-world
+    path. `median_depth_3x3` is the new port (`_median_depth_3x3`; np.median
+    even-count mean).
+  - `world3d_hip`: copied (the sidecar already gated it). `camera3d_model` (HMR2):
+    copied, the model neck kept (synthesised only when absent).
+  - neck = mid-shoulders (conf min), torso = mid(neck, mid-hip) (conf min); a sent
+    neck/torso is ignored (§4.5; HMR2 neck excepted). Hand merge as
+    `_inject_hand_keypoints` (skip if `{side}_wrist` absent or ‖wrist‖ < 1e-6;
+    landmarks 0/5/9/17; a later hand of the same side overwrites).
+  - `AssemblerConfig::from_yaml(cfg, body_backend)`: `tracker.pose.min_visibility`,
+    `tracker.realsense.{depth_max_m, depth_lift}` with Python dict semantics
+    (present-but-null key → falsy, `int()` truncation); backend "rtmpose" → robust
+    path, anything else → MediaPipe path; empty → `tracker.realsense.body_backend`.
+  - `Deprojector` = `std::function(px, py, depth_m)`; `pinhole_deprojector` is the
+    `rs2_deproject_pixel_to_point` formula for `RS2_DISTORTION_NONE` in double
+    (librealsense computes in float32 — the device layer should inject the real one).
+- Golden: `gen_golden.py::gen_assembler` → `assembler.json` (≈ 690 KB; depth images as
+  hex strings). It runs the real `RTMPoseBodyBackend.detect()` with a stand-in rtmlib
+  model (`_body`) and a `RealSenseTracker` built without a device (stand-in hand
+  backend) calling `_inject_hand_keypoints` as `_process_one` does — no Python edits.
+  Cases: default depth_lift, custom params, legacy 3x3 (= MediaPipe); low scores,
+  out-of-image and .5-tie pixels, depth spike, depth hole, a no-depth frame, a rejected
+  wrist (hand skipped), a duplicate same-side hand, the non-merged landmark 8; plus 36
+  direct `median_depth_3x3` cases. `test_assembler` (`Assembler.*`) matches at 1e-9
+  (median exact), plus unit tests for the 3D kinds, rejection paths and config rules.
+  `detect()` was used instead of `lift()` so the generator works before and after the
+  `detect_2d` split (detect = lift ∘ detect_2d, pinned unchanged by P5.4).
+- IPC wiring (`IpcFrameSource`): one assembler per session, built at HELLO
+  (`AssemblerConfig::from_yaml(IpcSourceConfig::assembler_cfg, HELLO body_backend)`;
+  `ipc_source_config_from_yaml` stores the whole config), so a respawn starts with
+  fresh lift/filter state like a fresh Python backend. `result_to_keypoint_frame`
+  sanitises: 3D kinds as before (non-finite / > `max_keypoint_abs_m` → NaN, conf 0);
+  pixel2d non-finite u/v → conf 0; confidences clamped to [0, 1] (**divergence**:
+  Python keeps RTMPose scores > 1 — revisit with P5.6 data); a hand with a
+  non-finite / out-of-range landmark or confidence is dropped (`stats.dropped_hands`).
+  Depth hook for the device layer (P6): `submit_frame(w, h, rgb, stride,
+  std::shared_ptr<const DepthImage>)` (kept for the 8 newest sent frames, looked up by
+  frame_id) + `IpcSourceConfig::deproject` / `depth_scale`. **Today nothing supplies
+  depth** (synthetic RGB capture only): a pixel2d RESULT → `no_body`, `stats.no_depth`,
+  warning ≤ 1/s "pixel2d body in frame N needs its depth image (device layer, P6)".
+  An assembler refusal (depth size ≠ sent frame) → `no_body`, `stats.unsupported_kind`.
+  Tests: `IpcSanitize.Pixel2DAndHandsAreSanitisedIntoAKeypointFrame`,
+  `IpcFaults.Pixel2DWithoutDepthIsNoBody`, `IpcFaults.Pixel2DWithDepthIsLiftedAndAssembled`
+  (fake sidecar with RESULT templates + submitted depth), `IpcFaults.World3DHipIsAssembled`.
+  `camera3d_model` from the fake now gets its torso recomputed (P5.2 passed the
+  replay's torso through).

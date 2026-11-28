@@ -12,6 +12,10 @@
       "sha256": "0a4d8d92f3bf02337b4e76830965d350d3b50c503ab9a48c0aa81fd786706749",
       "bytes": 5862
     },
+    "assembler.json": {
+      "sha256": "c218bf1717dea7a6f91cdf9bf6436b0ae0825dc0922e818f22e25bf39dd89d32",
+      "bytes": 686159
+    },
     "calibration.json": {
       "sha256": "2d6d00de6b029d9bb9e196939240112a7fc80a4b044b6ff3d24f44a9f47fae2f",
       "bytes": 41019

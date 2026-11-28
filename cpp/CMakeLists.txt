@@ -42,6 +42,7 @@ add_library(itu_core
   src/gravity.cpp
   src/aligner.cpp
   src/depth_lift.cpp
+  src/skeleton_assembler.cpp
   src/retarget.cpp
   src/safety.cpp
   src/log.cpp
