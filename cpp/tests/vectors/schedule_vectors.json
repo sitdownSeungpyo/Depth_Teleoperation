@@ -1,0 +1,131 @@
+{
+  "schema": "itu-lockstep-schedule",
+  "version": 1,
+  "notes": "Hand-written by P4.3 (C++). P4.2 generates cpp/tools/e2e/schedule_vectors.json with the same schema. lines = replay JSONL objects in file order. trace = expected driver calls with a step that does nothing. Times are binary-exact. estopped_at_start latches E-stop before run() so reset_estop results are meaningful.",
+  "cases": [
+    {
+      "name": "tie_tick_before_frame",
+      "cycle_dt": 0.25, "proc_delay": 0.0, "estopped_at_start": false,
+      "lines": [
+        {"timestamp": 100.0, "keypoints": {}, "confidence": {}},
+        {"timestamp": 100.25, "keypoints": {}, "confidence": {}},
+        {"timestamp": 100.75, "keypoints": {}, "confidence": {}}
+      ],
+      "trace": [
+        {"call": "on_frame", "i": 0, "t": 0.0, "t_item": 0.0},
+        {"call": "watchdog_tick", "t": 0.0},
+        {"call": "item_done", "i": 0, "t": 0.0},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "on_source_timeout", "t": 0.25},
+        {"call": "on_frame", "i": 1, "t": 0.25, "t_item": 0.25},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "item_done", "i": 1, "t": 0.25},
+        {"call": "watchdog_tick", "t": 0.5},
+        {"call": "on_source_timeout", "t": 0.5},
+        {"call": "watchdog_tick", "t": 0.75},
+        {"call": "on_source_timeout", "t": 0.75},
+        {"call": "on_frame", "i": 2, "t": 0.75, "t_item": 0.75},
+        {"call": "watchdog_tick", "t": 0.75},
+        {"call": "item_done", "i": 2, "t": 0.75}
+      ]
+    },
+    {
+      "name": "event_before_frame_on_tie_reset_refused_while_held",
+      "cycle_dt": 0.25, "proc_delay": 0.0, "estopped_at_start": true,
+      "lines": [
+        {"itu_replay": 1, "kind": "skeleton3d", "source": "hand-written"},
+        {"timestamp": 5.0, "frame_id": 10, "keypoints": {}, "confidence": {}},
+        {"timestamp": 5.5, "frame_id": 11, "keypoints": {}, "confidence": {}},
+        {"event": "deadman", "pressed": true, "t": 5.5},
+        {"event": "reset", "pressed": true, "t": 5.5},
+        {"event": "reset", "pressed": false, "t": 5.25}
+      ],
+      "trace": [
+        {"call": "on_frame", "i": 0, "t": 0.0, "t_item": 0.0},
+        {"call": "watchdog_tick", "t": 0.0},
+        {"call": "item_done", "i": 0, "t": 0.0},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "on_source_timeout", "t": 0.25},
+        {"call": "event", "i": 1, "t": 0.25, "key": "reset", "pressed": false},
+        {"call": "item_done", "i": 1, "t": 0.25},
+        {"call": "watchdog_tick", "t": 0.5},
+        {"call": "on_source_timeout", "t": 0.5},
+        {"call": "event", "i": 2, "t": 0.5, "key": "deadman", "pressed": true},
+        {"call": "item_done", "i": 2, "t": 0.5},
+        {"call": "event", "i": 3, "t": 0.5, "key": "reset", "pressed": true},
+        {"call": "reset_estop", "i": 3, "t": 0.5, "result": false},
+        {"call": "item_done", "i": 3, "t": 0.5},
+        {"call": "on_frame", "i": 4, "t": 0.5, "t_item": 0.5},
+        {"call": "watchdog_tick", "t": 0.5},
+        {"call": "item_done", "i": 4, "t": 0.5}
+      ]
+    },
+    {
+      "name": "reset_accepted_after_release",
+      "cycle_dt": 0.25, "proc_delay": 0.0, "estopped_at_start": true,
+      "lines": [
+        {"timestamp": 0.0, "keypoints": {}, "confidence": {}},
+        {"event": "reset", "pressed": true, "t": 0.125},
+        {"event": "reset", "pressed": true, "t": 0.125}
+      ],
+      "trace": [
+        {"call": "on_frame", "i": 0, "t": 0.0, "t_item": 0.0},
+        {"call": "watchdog_tick", "t": 0.0},
+        {"call": "item_done", "i": 0, "t": 0.0},
+        {"call": "event", "i": 1, "t": 0.125, "key": "reset", "pressed": true},
+        {"call": "reset_estop", "i": 1, "t": 0.125, "result": true},
+        {"call": "item_done", "i": 1, "t": 0.125},
+        {"call": "event", "i": 2, "t": 0.125, "key": "reset", "pressed": true},
+        {"call": "item_done", "i": 2, "t": 0.125}
+      ]
+    },
+    {
+      "name": "gap_and_proc_delay",
+      "cycle_dt": 0.25, "proc_delay": 0.125, "estopped_at_start": false,
+      "lines": [
+        {"timestamp": 0.0, "keypoints": {}, "confidence": {}},
+        {"event": "gap", "t": 0.25, "duration_s": 0.5},
+        {"timestamp": 1.0, "keypoints": {}, "confidence": {}}
+      ],
+      "trace": [
+        {"call": "on_frame", "i": 0, "t": 0.125, "t_item": 0.0},
+        {"call": "watchdog_tick", "t": 0.125},
+        {"call": "item_done", "i": 0, "t": 0.125},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "on_source_timeout", "t": 0.25},
+        {"call": "item_done", "i": 1, "t": 0.25},
+        {"call": "watchdog_tick", "t": 0.5},
+        {"call": "on_source_timeout", "t": 0.5},
+        {"call": "watchdog_tick", "t": 0.75},
+        {"call": "on_source_timeout", "t": 0.75},
+        {"call": "watchdog_tick", "t": 1.0},
+        {"call": "on_source_timeout", "t": 1.0},
+        {"call": "on_frame", "i": 2, "t": 1.125, "t_item": 1.0},
+        {"call": "watchdog_tick", "t": 1.125},
+        {"call": "item_done", "i": 2, "t": 1.125}
+      ]
+    },
+    {
+      "name": "event_before_first_frame_and_nonmonotonic_frame",
+      "cycle_dt": 0.25, "proc_delay": 0.0, "estopped_at_start": false,
+      "lines": [
+        {"timestamp": 2.0, "keypoints": {}, "confidence": {}},
+        {"timestamp": 1.5, "keypoints": {}, "confidence": {}},
+        {"timestamp": 2.25, "keypoints": {}, "confidence": {}},
+        {"event": "deadman", "pressed": true, "t": 1.75}
+      ],
+      "trace": [
+        {"call": "event", "i": 0, "t": -0.25, "key": "deadman", "pressed": true},
+        {"call": "item_done", "i": 0, "t": -0.25},
+        {"call": "on_frame", "i": 1, "t": 0.0, "t_item": 0.0},
+        {"call": "watchdog_tick", "t": 0.0},
+        {"call": "item_done", "i": 1, "t": 0.0},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "on_source_timeout", "t": 0.25},
+        {"call": "on_frame", "i": 2, "t": 0.25, "t_item": 0.25},
+        {"call": "watchdog_tick", "t": 0.25},
+        {"call": "item_done", "i": 2, "t": 0.25}
+      ]
+    }
+  ]
+}

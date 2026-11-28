@@ -124,6 +124,16 @@ void SafetyLayer::trigger_estop(const std::string& reason) {
   }
 }
 
+SafetyLayer::DebugState SafetyLayer::debug_state() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  DebugState d;
+  d.estopped = estopped_.load();
+  d.ramping = loss_.ramping;
+  d.loss_started_at = loss_.started_at;
+  d.armed = armed_;
+  return d;
+}
+
 bool SafetyLayer::reset_estop() {
   {
     std::lock_guard<std::mutex> lk(mtx_);

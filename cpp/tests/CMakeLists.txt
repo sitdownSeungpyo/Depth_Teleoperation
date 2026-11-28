@@ -26,6 +26,21 @@ target_compile_definitions(itu_tests PRIVATE
   GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/data"
   GOLDEN_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
+if(ITU_BUILD_APPS)
+  target_sources(itu_tests PRIVATE
+    test_latest_slot.cpp
+    test_event_fifo.cpp
+    test_replay.cpp
+    test_lockstep_driver.cpp
+  )
+  target_link_libraries(itu_tests PRIVATE itu_app)
+  # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
+  # the hand-written vectors in tests/vectors/ (same schema; tests/data/ is gitignored).
+  target_compile_definitions(itu_tests PRIVATE
+    ITU_TEST_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors"
+    ITU_E2E_TOOLS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tools/e2e")
+endif()
+
 if(ITU_BUILD_NUMIK)
   target_sources(itu_tests PRIVATE test_numik.cpp)
   target_link_libraries(itu_tests PRIVATE itu_numik)

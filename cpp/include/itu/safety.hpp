@@ -64,8 +64,9 @@ inline constexpr double kFeedbackLogIntervalS = 5.0;
 
 // Wraps a Publisher; can override or hold commands at any time.
 //
-// Per update(): E-stop hotkey -> E-stop hold -> deadman hold -> non-finite hold
-// -> tracking-loss ramp -> output slew limiter -> publisher->set_target.
+// Per update(): E-stop hotkey -> non-finite hold (no liveness refresh) ->
+// E-stop / deadman hold -> tracking-loss ramp -> output slew limiter ->
+// publisher->set_target.
 //
 // Threading: mtx_ guards all mutable state and is held across
 // publisher->set_target(), and the E-stop latch is taken under the same mutex,
@@ -108,6 +109,16 @@ class SafetyLayer {
   void watchdog_tick();
   void note_alive();
 
+  // Read-only snapshot for E2E records and tests (mirrors Python
+  // SafetyLayer.debug_state(): keys estopped, ramping, loss_started_at, armed).
+  struct DebugState {
+    bool estopped = false;
+    bool ramping = false;                   // tracking-loss ramp to safe_pose active
+    std::optional<double> loss_started_at;  // clock time conf first dropped (Python None)
+    bool armed = false;                     // watchdog armed by update()/note_alive()
+  };
+  DebugState debug_state() const;
+
  private:
   struct LossState {
     std::optional<double> started_at;
@@ -134,7 +145,7 @@ class SafetyLayer {
   HotkeyBackend* hotkey_;
   std::function<double()> clock_;
 
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   std::atomic<bool> estopped_{false};
   double last_update_ = 0.0;
   bool armed_ = false;

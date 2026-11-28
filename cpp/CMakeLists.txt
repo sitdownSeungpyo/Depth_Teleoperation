@@ -23,6 +23,7 @@ option(ITU_BUILD_NUMIK     "Numerical IK (requires MuJoCo)"          OFF)
 option(ITU_BUILD_DEVICE    "RealSense capture + OpenCV viz"          OFF)
 option(ITU_BUILD_RTMPOSE   "RTMPose ONNXRuntime backend"            OFF)
 option(ITU_BUILD_DYNAMIXEL "Dynamixel publisher"                     OFF)
+option(ITU_BUILD_APPS      "App loop: replay source, lockstep driver (base deps only)" ON)
 option(ITU_BUILD_TESTS     "Build unit + golden tests"               ON)
 
 find_package(Eigen3 CONFIG REQUIRED)
@@ -53,6 +54,7 @@ add_library(itu_publisher
   src/interpolating_publisher.cpp
   src/mock_publisher.cpp
   src/udp_publisher.cpp
+  src/capture_publisher.cpp
 )
 target_include_directories(itu_publisher PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(itu_publisher PUBLIC itu_core)
@@ -78,6 +80,17 @@ if(ITU_BUILD_NUMIK)
   add_library(itu_numik src/numik.cpp src/robot_model.cpp src/mujoco_publisher.cpp)
   target_include_directories(itu_numik PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_numik PUBLIC itu_core itu_publisher Eigen3::Eigen mujoco_imported)
+endif()
+
+# ---- app library: frame sources, replay, lockstep schedule (APP_LOOP_AND_IPC.md §5) ----
+if(ITU_BUILD_APPS)
+  find_package(nlohmann_json CONFIG REQUIRED)
+  add_library(itu_app
+    src/replay_source.cpp
+    src/lockstep_driver.cpp
+  )
+  target_include_directories(itu_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(itu_app PUBLIC itu_core itu_publisher PRIVATE nlohmann_json::nlohmann_json)
 endif()
 
 if(ITU_BUILD_TESTS)

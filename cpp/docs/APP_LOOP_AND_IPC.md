@@ -140,8 +140,12 @@ pass the same parser test vectors):
 | `itu_replay` > 1 | reject (error, exit 2) |
 | Unknown keys | ignored (forward compatibility) |
 | Non-finite numbers | JSON has no NaN. Python `json.dumps` writes `NaN`, which is invalid JSON. Writers must encode non-finite values as `null`, and readers map `null` to NaN for coordinates and 0.0 for confidence. Test fixtures use `null` to exercise the safety non-finite path. |
-| `timestamp` not increasing | reject the frame and count it (`replay.nonmonotonic`). Do not reorder. |
-| Events and frames | merged in `t` / `timestamp` order. If the times are equal, the event goes first. |
+| `timestamp` not increasing | reject the frame and count it (`replay.nonmonotonic`). Do not reorder. "Increasing" is strict: a timestamp equal to the previous accepted frame's is rejected too. |
+| Events and frames | merged in `t` / `timestamp` order. If the times are equal, the event goes first (a `gap` counts as an event; events with equal `t` keep their file order). |
+| Time base (clarified in P4.3) | event/gap `t` uses the **same raw base** as frame `timestamp`. Every item (frame, event, gap) is rebased by `first_ts` = the timestamp of the **first accepted frame**, so §3.3's `t_item` is `raw − first_ts` for all kinds. With no accepted frame, the file is rejected ("no frames"). |
+| Default `frame_id` (clarified in P4.3) | when a frame has no `frame_id`, it gets its 0-based index among the file's **frame lines only**. Header and event/gap lines do not use up ids, so inserting events into a recording does not renumber its frames. Every line that is a JSON object and not a header or an event counts as a frame line, including frames rejected later (nonmonotonic, bad fields). A rejection therefore does not shift the ids of the frames after it. Blank lines and lines that are not valid JSON do not count. |
+| Header line | recognised only on the first non-blank line. `itu_replay` must be an integer ≥ 1. A non-integer or a value < 1 is rejected as a bad header, a value > 1 as unsupported. `kind`, if present, must be `"skeleton3d"`. An `itu_replay` key on any later line makes that line malformed. |
+| Non-finite in `gravity_up` | `null` components map to NaN (same rule as coordinates). A whole `"gravity_up": null` means absent. |
 
 `kind` is reserved for later: `"keypoint_raw"` = recorded sidecar RESULT messages plus
 depth blobs, for the 2D-lift E2E (§4.11, P5.6). P4 implements `skeleton3d` only.
