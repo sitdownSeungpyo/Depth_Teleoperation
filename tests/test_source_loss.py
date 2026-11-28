@@ -226,6 +226,44 @@ def test_main_run_tracker_exception_estops_and_raises(
     assert estops == ["source lost (tracker error)"]
 
 
+def test_main_run_control_exception_latches_estop_raises_and_stops(
+    monkeypatch: pytest.MonkeyPatch, tpose_jsonl: Path
+) -> None:
+    calls = {"n": 0}
+    real_on_frame = TeleopStep.on_frame
+
+    def flaky_on_frame(self: TeleopStep, *a: Any, **kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 5:
+            raise np.linalg.LinAlgError("singular")
+        return real_on_frame(self, *a, **kw)
+
+    events: list[str] = []
+    safeties: list[SafetyLayer] = []
+
+    class RecordingSafety(SafetyLayer):
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            super().__init__(*a, **kw)
+            safeties.append(self)
+
+        def trigger_estop(self, reason: str = "manual") -> None:
+            events.append(f"estop:{reason}")
+            super().trigger_estop(reason)
+
+        def stop(self) -> None:
+            events.append("stop")
+            super().stop()
+
+    monkeypatch.setattr(TeleopStep, "on_frame", flaky_on_frame)
+    monkeypatch.setattr(app_main, "_build_tracker", lambda cfg, kind, replay: MockTracker(tpose_jsonl, loop=False))
+    monkeypatch.setattr(app_main, "SafetyLayer", RecordingSafety)
+    with pytest.raises(np.linalg.LinAlgError):
+        app_main.run(CONFIG, "mock", "mock", replay=tpose_jsonl, duration_s=5.0)
+    assert len(safeties) == 1 and safeties[0].estopped
+    assert events == ["estop:control error: LinAlgError", "stop"], events  # latch before stop
+    assert not any(t.name == "tracker-pump" and t.is_alive() for t in threading.enumerate())
+
+
 # ------------------------------------------------ non-finite keypoints (NaN)
 def _tpose_frames() -> list[Any]:
     m = MockTracker(REPO_ROOT / "tests" / "fixtures" / "tpose.jsonl", loop=False)

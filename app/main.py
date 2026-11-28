@@ -387,6 +387,14 @@ def run(
                     r_sr, l_sr, r_sr - l_sr,
                     r_elb, l_elb, r_elb - l_elb,
                 )
+    except Exception as exc:
+        # Any unexpected control-loop failure must latch the E-stop (log + on_estop
+        # hook) before the finally block stops the stack. The tracker-error path
+        # above already latched, so don't overwrite its reason.
+        log.exception("control loop failed")
+        if not safety.estopped:
+            safety.trigger_estop(f"control error: {type(exc).__name__}")
+        raise
     finally:
         pump_stop.set()
         safety.stop()
