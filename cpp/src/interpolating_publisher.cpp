@@ -20,14 +20,6 @@ double perf_now_seconds() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-namespace {
-void raise_windows_timer_resolution() {
-#ifdef _WIN32
-  timeBeginPeriod(1);  // best-effort: 1 ms scheduler tick for tighter sleeps
-#endif
-}
-}  // namespace
-
 InterpolatingPublisherBase::InterpolatingPublisherBase(int rate_hz)
     : dt_(1.0 / rate_hz), rate_hz_(rate_hz) {}
 
@@ -35,23 +27,46 @@ InterpolatingPublisherBase::~InterpolatingPublisherBase() { stop_internal(); }
 
 void InterpolatingPublisherBase::start() {
   if (running_) return;
-  raise_windows_timer_resolution();
+#ifdef _WIN32
+  // Best-effort 1 ms scheduler tick for tighter sleeps; balanced by
+  // timeEndPeriod(1) in stop_internal() (also reached from the destructor).
+  if (!timer_period_) timer_period_ = timeBeginPeriod(1) == TIMERR_NOERROR;
+#endif
   stop_ = false;
   faulted_ = false;
-  thread_ = std::thread(&InterpolatingPublisherBase::loop, this);
+  try {
+    thread_ = std::thread(&InterpolatingPublisherBase::loop, this);
+  } catch (...) {
+    release_timer_period();
+    throw;
+  }
   running_ = true;
+}
+
+void InterpolatingPublisherBase::release_timer_period() {
+#ifdef _WIN32
+  if (timer_period_) timeEndPeriod(1);
+#endif
+  timer_period_ = false;
 }
 
 void InterpolatingPublisherBase::stop_internal() {
   stop_ = true;
   if (thread_.joinable()) thread_.join();
   running_ = false;
+  release_timer_period();
 }
 
 void InterpolatingPublisherBase::stop() { stop_internal(); }
 
 void InterpolatingPublisherBase::set_target(const JointCommand& command) {
   std::lock_guard<std::mutex> lk(mtx_);
+  // Re-arm the stale warning only for a NEW setpoint: SafetyLayer's hold
+  // re-sends the same command (same timestamp and positions) every cycle, which
+  // must not log "input is stale" ~30x/s. (Python publisher/base.py re-arms on
+  // every set_target and does log on every hold; C++-only divergence, log-only.)
+  const bool same = next_.has_value() && next_->timestamp == command.timestamp &&
+                    next_->positions == command.positions;
   if (!next_.has_value()) {
     prev_ = command;
     prev_is_next_ = true;
@@ -60,7 +75,7 @@ void InterpolatingPublisherBase::set_target(const JointCommand& command) {
     prev_is_next_ = false;
   }
   next_ = command;
-  stale_warned_ = false;
+  if (!same) stale_warned_ = false;
 }
 
 std::optional<JointCommand> InterpolatingPublisherBase::current() {

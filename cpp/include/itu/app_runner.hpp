@@ -23,6 +23,17 @@
 // request_respawn() (IPC, §4.9); an estop press latches
 // E-stop("estop hotkey") immediately (SafetyLayer::update would also latch it
 // on its next call — this just does not wait for one).
+// Scripted operator events on a NON-sim publisher (is_sim_publisher false):
+// every event in this app comes from the source (replay file / --deadman-script),
+// not from a human, so deadman and reset events are REJECTED (not applied,
+// counted in AppStats::rejected_events, one warning) unless
+// AppConfig::allow_scripted_operator is set (bench only, loud warning). estop
+// presses are always applied (fail-safe direction). Even with the flag, a
+// scripted reset on a non-sim publisher only clears an E-stop latched with the
+// reason "estop hotkey" (SafetyLayer::reset_estop_if_reason); fault latches
+// (watchdog, source lost, control error, sidecar session lost, ...) need a
+// real operator, which C++ does not have yet. Sim publishers keep the
+// unrestricted scripted behaviour (E2E parity with app/main.py).
 // Session loss (FrameSource::set_session_loss_handler, IPC sources) latches
 // E-stop("sidecar session lost: <reason>") at once, from the source's thread.
 //
@@ -78,6 +89,10 @@ struct AppConfig {
   // Explicit opt-out (itu_replay --allow-no-deadman): commands flow to a
   // NON-sim publisher without a deadman. Bench use only; logged loudly.
   bool allow_no_deadman = false;
+  // Explicit opt-in (itu_replay --allow-scripted-operator): apply scripted
+  // deadman/reset events to a NON-sim publisher. Bench only; logged loudly.
+  // Scripted resets still never clear a fault latch (see the file comment).
+  bool allow_scripted_operator = false;
   // End the run when the source reports Stopped and no frame is left (replay EOF).
   bool stop_at_end_of_source = true;
 };
@@ -104,6 +119,7 @@ struct AppStats {
   std::uint64_t cmds = 0;             // stage Cmd
   std::uint64_t events = 0;           // operator events drained and applied
   std::uint64_t source_timeouts = 0;  // wake-ups where the D8 rule fired
+  std::uint64_t rejected_events = 0;  // scripted deadman/reset rejected (non-sim, no opt-in)
 };
 
 struct AppRunResult {
@@ -173,7 +189,11 @@ class AppRunner {
   std::unique_ptr<ControlPipeline> pipeline_;
 
   std::atomic<bool> stop_flag_{false};
-  std::atomic<std::uint64_t> wakeups_{0}, frames_{0}, cmds_{0}, events_{0}, timeouts_{0};
+  std::atomic<std::uint64_t> wakeups_{0}, frames_{0}, cmds_{0}, events_{0}, timeouts_{0},
+      rejected_{0};
+  bool sim_ = false;                  // is_sim_publisher(publisher_kind)
+  bool scripted_operator_ok_ = false; // sim_ || allow_scripted_operator
+  bool rejected_warned_ = false;      // control thread only
 
   mutable std::mutex state_mtx_;
   std::condition_variable finished_cv_;

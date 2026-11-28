@@ -51,6 +51,7 @@ class InterpolatingPublisherBase : public Publisher {
 
  private:
   void loop();
+  void release_timer_period();  // timeEndPeriod(1) iff start() raised it
 
   double dt_;
   int rate_hz_;
@@ -64,6 +65,7 @@ class InterpolatingPublisherBase : public Publisher {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> faulted_{false};
+  bool timer_period_ = false;  // Windows: timeBeginPeriod(1) held (start/stop thread)
 };
 
 }  // namespace itu

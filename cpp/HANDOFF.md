@@ -319,7 +319,9 @@ they land (the assembler runs on the IPC rx thread).
   sink is the caller's and must outlive the runner. A failed `start()` unwinds what it
   started. An exception in the control loop → log Error →
   `trigger_estop("control error: <what>")` → `StopReason::ControlError`, ordered shutdown.
-- Windows timing: `start()` calls `timeBeginPeriod(1)` (balanced in `stop()`), so cv
+- Windows timing: `start()` calls `timeBeginPeriod(1)` (balanced in `stop()`; the
+  interpolating publishers' own `timeBeginPeriod(1)` in `start()` is likewise balanced in
+  `stop()` / the destructor), so cv
   waits / sleeps resolve to ~1 ms instead of 15.6 ms. The timing tests rely on it.
 - `ReplaySource(..., Realtime, on_overflow, loop=true)` repeats the file, shifting every
   item by `k × loop_period()` (soak runs).
@@ -335,6 +337,7 @@ they land (the assembler runs on the IPC rx thread).
   | `--loop` | repeat the replay (soak) |
   | `--deadman-script` | (both modes) deadman required, scripted by replay events |
   | `--allow-no-deadman` | NON-sim publishers only: let commands flow without a deadman. Bench only; loud warning |
+  | `--allow-scripted-operator` | NON-sim publishers only: apply the replay's / `--deadman-script`'s deadman + reset events. Bench only; loud warning |
   | `--log-level L` | (both modes) DEBUG / INFO / WARNING / ERROR |
 
   Deadman rule: replay with deadman/estop/reset events or `--deadman-script` → deadman
@@ -352,7 +355,26 @@ they land (the assembler runs on the IPC rx thread).
   session types; handled identically when they arrive. The handler is installed before
   any loading.
 - Summary line on stdout: `realtime: stop=… frames=… cmds=… events=… dropped=…
-  source_timeouts=… wakeups=… estopped=… deadman=required|off`.
+  source_timeouts=… wakeups=… estopped=… deadman=required|off rejected_events=…`.
+- Scripted operator events (hardware-safety review N1): every operator event in C++
+  comes from the source (replay file, `--deadman-script`), i.e. a file — not a human —
+  would hold the deadman, and its `reset` (repeated every `--loop` pass) would re-arm
+  latched faults. So for a NON-sim publisher (`is_sim_publisher` false) `AppRunner`
+  rejects scripted `deadman` / `reset` events (not applied, counted in
+  `AppStats::rejected_events`, one warning) unless `AppConfig::allow_scripted_operator`
+  (`--allow-scripted-operator`, bench only, loud warning). `estop` presses are always
+  applied (fail-safe direction). Even with the flag, a scripted reset on a non-sim
+  publisher clears only an E-stop latched as `"estop hotkey"`
+  (`SafetyLayer::reset_estop_if_reason`, checked and cleared under one lock); fault
+  latches (`watchdog`, `source lost`, `control error: …`, `sidecar session lost: …`,
+  `publisher fault`, `event overflow`) need a real operator. **There is no human hotkey
+  backend in C++ yet, so a non-sim publisher can currently be driven only with
+  `--allow-scripted-operator` (or `--allow-no-deadman` for a replay without events).**
+  Sim publishers keep the unrestricted scripted behaviour (E2E parity). Python
+  divergence: `SafetyLayer::estop_reason()` / `reset_estop_if_reason()` are C++-only
+  (Python `core/safety.py` has no reason accessor and does not need one: its operator
+  input is a real keyboard). Tests: `Safety.ResetIfReasonOnlyClearsMatchingLatch`,
+  `AppRunnerScripted.*`.
 - Exit codes:
 
   | Code | Meaning |
@@ -388,9 +410,15 @@ inja-release\itu_replay.exe --realtime --publisher mock --loop --duration 60 `
 
   Result at P4.5: `stop=duration frames=1801 cmds=1772 events=0 dropped=0
   source_timeouts=0 wakeups=1945 estopped=false`, exit 0, wall 60.10 s.
-- Known noise (pre-existing, not P4.5): while E-stopped / deadman released, SafetyLayer
-  re-sends the held command with its original timestamp, so the interpolating publisher
-  logs "publisher input is stale" on every hold (output correctly holds the pose).
+- Stale-input log (review N3, fixed): while E-stopped / deadman released, SafetyLayer
+  re-sends the held command with its original timestamp. `set_target` now re-arms the
+  "publisher input is stale" warning only when the setpoint changed (timestamp or
+  positions), so a hold logs once per hold episode instead of ~30/s. Python
+  `publisher/base.py` still re-arms on every `set_target` (logs on every hold) —
+  log-only divergence, Python unchanged. Test: `Publisher.StaleInputWarnsOncePerSetpoint`.
+- `itu_replay`'s `g_stop` (`StopSignal`) is intentionally leaked (`*new`, never
+  destroyed): the console handler thread may still use it after `main()` returns
+  (review N4).
 
 
 ### 8.6 Sidecar IPC: IpcFrameSource + fake sidecar (P5.2)

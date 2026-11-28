@@ -345,9 +345,23 @@ TEST(Publisher, StaleInputWarnsOncePerSetpoint) {
   mp.interpolate(1.0);
   mp.interpolate(2.0);
   EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale (>200ms)"), 1);
-  mp.set_target(b);  // new setpoint re-arms the warning (Python resets the flag)
-  mp.interpolate(3.0);
+  // SafetyLayer hold: the SAME setpoint re-sent every cycle does not re-arm it
+  // (C++ divergence: Python re-arms on every set_target and logs per hold).
+  for (int i = 0; i < 30; ++i) {
+    mp.set_target(b);
+    mp.interpolate(3.0 + i);
+  }
+  EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale"), 1);
+  JointCommand c = b;
+  c.positions = {{"j", 0.5}};  // same timestamp, new positions -> new setpoint
+  mp.set_target(c);
+  mp.interpolate(40.0);
   EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale"), 2);
+  JointCommand d = c;
+  d.timestamp = 0.02;  // new timestamp, same positions -> new setpoint
+  mp.set_target(d);
+  mp.interpolate(41.0);
+  EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale"), 3);
 }
 
 // Interleaved set_target / interpolate timing sequence: none yet, single

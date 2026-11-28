@@ -182,6 +182,32 @@ TEST(Safety, ResetRefusedWhileDeadmanHeldThenSlewsFromHold) {
   EXPECT_EQ(pub.estop_calls.load(), 2);  // new latch -> hook again
 }
 
+// C++-only (no Python counterpart): latch reason + reason-gated reset.
+TEST(Safety, ResetIfReasonOnlyClearsMatchingLatch) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  EXPECT_EQ(s.estop_reason(), "");
+  EXPECT_TRUE(s.reset_estop_if_reason("estop hotkey"));  // not latched: nothing to clear
+  s.trigger_estop("watchdog");
+  s.trigger_estop("estop hotkey");  // already latched: the first reason stays
+  EXPECT_EQ(s.estop_reason(), "watchdog");
+  EXPECT_FALSE(s.reset_estop_if_reason("estop hotkey"));
+  EXPECT_TRUE(s.estopped());
+  EXPECT_EQ(cap.count(LogLevel::Warn, "E-stop reset refused: latched by 'watchdog'"), 1);
+  EXPECT_TRUE(s.reset_estop());  // the unrestricted reset still clears it
+  EXPECT_EQ(s.estop_reason(), "");
+  s.trigger_estop("estop hotkey");
+  hot.press("space");
+  EXPECT_FALSE(s.reset_estop_if_reason("estop hotkey"));  // deadman gate still applies
+  hot.release("space");
+  EXPECT_TRUE(s.reset_estop_if_reason("estop hotkey"));
+  EXPECT_FALSE(s.estopped());
+  EXPECT_EQ(s.estop_reason(), "");
+}
+
 // --- B: fail-closed deadman --------------------------------------------------
 
 TEST(Safety, NoHotkeyFailClosedSendsNothing) {

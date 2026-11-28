@@ -12,7 +12,8 @@
 //
 //   itu_replay --realtime --config CFG --replay REPLAY.jsonl
 //       [--publisher mock|udp|mujoco] [--udp-host H] [--udp-port P]
-//       [--duration S] [--loop] [--deadman-script] [--allow-no-deadman] [--log-level L]
+//       [--duration S] [--loop] [--deadman-script] [--allow-no-deadman]
+//       [--allow-scripted-operator] [--log-level L]
 //
 //   The replay is paced on the wall clock (ReplaySource Realtime; --loop
 //   repeats it, for soaks), the watchdog runs on its own thread, and the run
@@ -27,6 +28,12 @@
 //   (mock, mujoco) run without a deadman (loud warning); a non-sim publisher
 //   (udp) still requires it — nothing moves — unless --allow-no-deadman is
 //   given (bench only; loud warning).
+//   Scripted operator events (replay deadman/reset, --deadman-script) are a
+//   file, not a human: for a non-sim publisher they are rejected (counted,
+//   rejected_events=N, one warning; estop presses still latch) unless
+//   --allow-scripted-operator is given (bench only; loud warning). Even then a
+//   scripted reset clears only an "estop hotkey" latch, never a fault
+//   (watchdog, source lost, control error, sidecar session lost, ...).
 //   --publisher udp needs an explicit --udp-host (the config default may be a
 //   robot address); --udp-port defaults to publisher.udp.port (else 9000).
 //   --publisher mujoco only when built with ITU_BUILD_NUMIK (model:
@@ -99,7 +106,8 @@ void usage(std::ostream& o) {
        "                  [--deadman-script] [--proc-delay S] [--log-level DEBUG|INFO|WARNING|ERROR]\n"
        "       itu_replay --realtime --config CFG --replay REPLAY.jsonl\n"
        "                  [--publisher mock|udp|mujoco] [--udp-host H] [--udp-port P]\n"
-       "                  [--duration S] [--loop] [--deadman-script] [--log-level L]\n"
+       "                  [--duration S] [--loop] [--deadman-script] [--allow-no-deadman]\n"
+       "                  [--allow-scripted-operator] [--log-level L]\n"
        "       itu_replay --realtime --source ipc --sidecar-cmd CMD [--sidecar-cwd DIR]\n"
        "                  --config CFG [--publisher ...] [--duration S] [--log-level L]\n";
 }
@@ -145,7 +153,11 @@ bool parse_int(const std::string& v, int& out) {
 
 // Set by the console/signal handler; AppRunner::run polls flag() every 10 ms.
 // main() marks the shutdown done once the runner is destroyed (console close).
-itu::StopSignal g_stop;
+// Intentionally leaked (never destroyed): the console handler runs on its own
+// thread and may still be inside g_stop (cv wait / mutex) after main() has
+// returned and static destructors run, so destroying it would be UB. Built
+// during static init, i.e. before main() installs the handler.
+itu::StopSignal& g_stop = *new itu::StopSignal;
 
 #ifdef _WIN32
 BOOL WINAPI on_console_ctrl(DWORD type) {
@@ -182,6 +194,7 @@ struct RealtimeArgs {
   std::optional<double> duration_s;
   bool loop = false;
   bool allow_no_deadman = false;
+  bool allow_scripted_operator = false;
   std::string source = "replay";  // replay | ipc
   std::string sidecar_cmd, sidecar_cwd;
 };
@@ -237,6 +250,7 @@ int run_realtime(const YAML::Node& cfg, itu::ReplayData data, const RealtimeArgs
   ac.publisher_kind = ra.publisher;
   ac.with_hotkey = has_events || deadman_script;  // the lockstep runner's rule
   ac.allow_no_deadman = ra.allow_no_deadman;  // non-sim publishers only (AppConfig)
+  ac.allow_scripted_operator = ra.allow_scripted_operator;  // non-sim only (AppConfig)
   ac.stop_at_end_of_source = true;
 
   std::unique_ptr<itu::Publisher> pub;
@@ -276,7 +290,8 @@ int run_realtime(const YAML::Node& cfg, itu::ReplayData data, const RealtimeArgs
             << " cmds=" << r.stats.cmds << " events=" << r.stats.events << " dropped=" << dropped
             << " source_timeouts=" << r.stats.source_timeouts << " wakeups=" << r.stats.wakeups
             << " estopped=" << (r.estopped ? "true" : "false")
-            << " deadman=" << (deadman ? "required" : "off") << std::endl;
+            << " deadman=" << (deadman ? "required" : "off")
+            << " rejected_events=" << r.stats.rejected_events << std::endl;
   if (r.reason == itu::StopReason::ControlError) {
     std::cerr << "error: control thread: " << r.error << "\n";
     return 3;
@@ -306,6 +321,7 @@ int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
   ac.publisher_kind = ra.publisher;
   ac.with_hotkey = false;  // no operator input here: sim -> no deadman, else required
   ac.allow_no_deadman = ra.allow_no_deadman;
+  ac.allow_scripted_operator = ra.allow_scripted_operator;
   ac.stop_at_end_of_source = true;  // Stopped = handshake rejected (config bug)
 
   std::unique_ptr<itu::Publisher> pub;
@@ -435,6 +451,9 @@ int main(int argc, char** argv) {
       realtime_only = true;
     } else if (a == "--allow-no-deadman") {
       ra.allow_no_deadman = true;
+      realtime_only = true;
+    } else if (a == "--allow-scripted-operator") {
+      ra.allow_scripted_operator = true;
       realtime_only = true;
     } else if (a == "-h" || a == "--help") {
       usage(std::cout);

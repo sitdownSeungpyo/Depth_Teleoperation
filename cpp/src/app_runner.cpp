@@ -41,19 +41,28 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   const double loop_dt = default_loop_dt(config_.cfg);
   const double cycle_dt = cycle_dt_from_cfg(config_.cfg, loop_dt);
   const bool sim = is_sim_publisher(config_.publisher_kind);
+  sim_ = sim;
+  scripted_operator_ok_ = sim || config_.allow_scripted_operator;
   bool with_hotkey = config_.with_hotkey;
   if (!with_hotkey && !sim && !config_.allow_no_deadman) {
     // Fail closed: a non-sim publisher never runs without a deadman by default.
     with_hotkey = true;
     log_message(LogLevel::Warn, "deadman required for publisher '" + config_.publisher_kind +
-                                    "' (not a sim): only source deadman events can enable "
-                                    "commands; pass --allow-no-deadman to override (bench only)");
+                                    "' (not a sim): nothing moves without a human deadman "
+                                    "(none in C++ yet); pass --allow-no-deadman to override "
+                                    "(bench only)");
   }
   SafetyConfig scfg =
       build_safety_config(config_.cfg, loop_dt, with_hotkey, config_.publisher_kind);
   scfg.watchdog_thread = true;  // live mode: the watchdog runs on its own thread (§5.4)
   if (with_hotkey) {
     hotkey_ = std::make_unique<ScriptedHotkey>(scfg.deadman_key, scfg.estop_key);
+    if (!sim && config_.allow_scripted_operator)
+      log_message(LogLevel::Warn,
+                  "!!! --allow-scripted-operator: SCRIPTED deadman/reset events drive NON-SIM "
+                  "publisher '" + config_.publisher_kind +
+                  "' (a file, not a human, holds the deadman). Bench only, never on a robot "
+                  "with people near it. Scripted resets still cannot clear fault E-stops. !!!");
   } else if (sim) {
     log_message(LogLevel::Warn,
                 "!!! DEADMAN DISABLED: running without a deadman switch "
@@ -227,6 +236,7 @@ AppStats AppRunner::stats() const {
   s.cmds = cmds_.load();
   s.events = events_.load();
   s.source_timeouts = timeouts_.load();
+  s.rejected_events = rejected_.load();
   return s;
 }
 
@@ -278,12 +288,30 @@ void AppRunner::control_main() {
 
 void AppRunner::apply_event(const OperatorEvent& e) {
   ++events_;
+  // Non-sim publisher without the opt-in: a scripted deadman/reset is not an
+  // operator. Reject it (estop presses below are always honoured).
+  if (hotkey_ && !scripted_operator_ok_ && (e.key == "deadman" || e.key == "reset")) {
+    ++rejected_;
+    if (!rejected_warned_) {
+      rejected_warned_ = true;
+      log_message(LogLevel::Warn,
+                  "scripted operator events rejected for NON-SIM publisher '" +
+                      config_.publisher_kind +
+                      "': deadman/reset from the replay are not a human (nothing moves; "
+                      "--allow-scripted-operator overrides, bench only)");
+    }
+    if (hooks_.after_event) hooks_.after_event(e);
+    return;
+  }
   // reset press edge -> reset_estop() (it logs, and refuses while the deadman is
   // held); if the source lost its session, the same edge requests a new one
   // (§4.9: operator-driven respawn only; the E-stop stays latched if refused).
+  // Non-sim: a scripted reset may only clear an "estop hotkey" latch; faults
+  // need a real operator (refused -> no respawn either).
   if (hotkey_ && hotkey_->apply(e)) {
-    safety_->reset_estop();
-    if (source_->state() == SourceState::Lost) source_->request_respawn();
+    const bool cleared =
+        sim_ ? safety_->reset_estop() : safety_->reset_estop_if_reason("estop hotkey");
+    if ((sim_ || cleared) && source_->state() == SourceState::Lost) source_->request_respawn();
   }
   if (e.key == "estop" && e.pressed) safety_->trigger_estop("estop hotkey");
   if (hooks_.after_event) hooks_.after_event(e);

@@ -516,6 +516,119 @@ TEST(AppRunnerDeadman, SimPublisherKeepsImplicitAllow) {
   EXPECT_EQ(r.no_deadman_override_warnings, 0);
 }
 
+// ---- Scripted operator events vs publisher kind ----------------------------
+
+namespace {
+
+struct ScriptedRun {
+  std::size_t emitted = 0;
+  std::uint64_t events = 0;
+  std::uint64_t rejected = 0;
+  bool estopped = false;
+  std::string estop_reason;
+  int rejected_warnings = 0;
+  int opt_in_warnings = 0;
+  int fault_reset_refusals = 0;
+};
+
+// The first 45 arm_circle frames (1.5 s at 30 fps, no --loop) plus `events`
+// (JSONL event lines; the parser orders them by t). pre_latch: E-stop reason
+// latched before start() (non-empty).
+ScriptedRun run_scripted(const std::string& kind, bool allow_scripted,
+                         const std::vector<std::string>& events,
+                         const std::string& pre_latch = {}) {
+  LogCapture log;
+  std::ifstream f(kRepo + "/tests/fixtures/arm_circle.jsonl", std::ios::binary);
+  std::stringstream ss;
+  std::string line;
+  for (int i = 0; i < 45 && std::getline(f, line); ++i) ss << line << '\n';
+  for (const auto& e : events) ss << e << '\n';
+  itu::ReplayData data = itu::parse_replay(ss);
+
+  const YAML::Node cfg = default_cfg();
+  itu::JointMap fb;
+  for (const auto& kv : cfg["safety"]["safe_pose"]) fb[kv.first.as<std::string>()] = 0.0;
+  auto pub = std::make_unique<FeedbackMockPublisher>(fb);
+  FeedbackMockPublisher* p = pub.get();
+  AppConfig ac;
+  ac.cfg = cfg;
+  ac.publisher_kind = kind;
+  ac.with_hotkey = true;  // the replay has operator events (itu_replay's rule)
+  ac.allow_scripted_operator = allow_scripted;
+  AppRunner runner(std::move(ac), std::move(pub), [&](std::function<void()> on_overflow) {
+    return std::make_unique<itu::ReplaySource>(std::move(data), itu::ReplaySource::Pacing::Realtime,
+                                               std::move(on_overflow), false);
+  });
+  if (!pre_latch.empty()) runner.safety().trigger_estop(pre_latch);
+  const itu::AppRunResult r = runner.run(nullptr, 10.0);
+  EXPECT_EQ(r.reason, StopReason::EndOfSource);
+  ScriptedRun out;
+  out.emitted = p->history().size();
+  out.events = r.stats.events;
+  out.rejected = r.stats.rejected_events;
+  out.estopped = r.estopped;
+  out.estop_reason = runner.safety().estop_reason();
+  out.rejected_warnings = log.count(LogLevel::Warn, "scripted operator events rejected");
+  out.opt_in_warnings = log.count(LogLevel::Warn, "--allow-scripted-operator: SCRIPTED");
+  out.fault_reset_refusals = log.count(LogLevel::Warn, "E-stop reset refused: latched by");
+  return out;
+}
+
+const std::string kDeadmanDown = R"({"event": "deadman", "pressed": true, "t": 0.0})";
+const std::string kResetDown = R"({"event": "reset", "pressed": true, "t": 0.5})";
+const std::string kResetUp = R"({"event": "reset", "pressed": false, "t": 0.6})";
+
+}  // namespace
+
+TEST(AppRunnerScripted, NonSimRejectsScriptedDeadmanAndResetWithoutOptIn) {
+  const ScriptedRun r = run_scripted("udp", false, {kDeadmanDown, kResetDown, kResetUp},
+                                     "estop hotkey");
+  EXPECT_EQ(r.events, 3u);
+  EXPECT_EQ(r.rejected, 3u);
+  EXPECT_EQ(r.rejected_warnings, 1);  // warned once, counted every time
+  EXPECT_EQ(r.emitted, 0u);           // the file never held the deadman
+  EXPECT_TRUE(r.estopped);            // and its reset did not clear the latch
+  EXPECT_EQ(r.opt_in_warnings, 0);
+}
+
+TEST(AppRunnerScripted, NonSimScriptedEstopIsAlwaysHonoured) {
+  const ScriptedRun r =
+      run_scripted("udp", false, {R"({"event": "estop", "pressed": true, "t": 0.3})"});
+  EXPECT_EQ(r.rejected, 0u);
+  EXPECT_TRUE(r.estopped);
+  EXPECT_EQ(r.estop_reason, "estop hotkey");
+}
+
+TEST(AppRunnerScripted, NonSimOptInAppliesScriptedDeadmanWithLoudWarning) {
+  const ScriptedRun r = run_scripted("udp", true, {kDeadmanDown});
+  EXPECT_EQ(r.rejected, 0u);
+  EXPECT_EQ(r.opt_in_warnings, 1);
+  EXPECT_GT(r.emitted, 0u);
+  EXPECT_FALSE(r.estopped);
+}
+
+TEST(AppRunnerScripted, NonSimOptInScriptedResetCannotClearFaultLatch) {
+  for (const char* fault : {"watchdog", "sidecar session lost: eof", "control error: x"}) {
+    const ScriptedRun r = run_scripted("udp", true, {kResetDown, kResetUp}, fault);
+    EXPECT_TRUE(r.estopped) << fault;
+    EXPECT_EQ(r.estop_reason, fault);
+    EXPECT_EQ(r.fault_reset_refusals, 1) << fault;
+  }
+}
+
+TEST(AppRunnerScripted, NonSimOptInScriptedResetClearsEstopHotkeyLatch) {
+  const ScriptedRun r = run_scripted("udp", true, {kResetDown, kResetUp}, "estop hotkey");
+  EXPECT_FALSE(r.estopped);
+  EXPECT_EQ(r.fault_reset_refusals, 0);
+}
+
+TEST(AppRunnerScripted, SimScriptedResetStillClearsAnyLatch) {
+  const ScriptedRun r = run_scripted("mock", false, {kResetDown, kResetUp}, "watchdog");
+  EXPECT_EQ(r.rejected, 0u);
+  EXPECT_FALSE(r.estopped);  // E2E parity with app/main.py (sim only)
+  EXPECT_EQ(r.fault_reset_refusals, 0);
+}
+
 // ---- StopSignal / console control handler logic ----------------------------
 
 TEST(StopSignal, RequestSetsTheFlag) {

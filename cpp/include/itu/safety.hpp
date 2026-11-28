@@ -102,6 +102,17 @@ class SafetyLayer {
   // release and re-press). Returns false when refused. Output then resumes
   // through the slew limiter from the held pose.
   bool reset_estop();
+  // As reset_estop(), but also refuses (returns false, logs a warning) unless
+  // the current latch reason equals `reason`; the check and the clear happen
+  // under one lock, so a latch with another reason racing in is never cleared.
+  // Not latched -> true (nothing to clear).
+  bool reset_estop_if_reason(const std::string& reason);
+  // Reason of the current latch (the first trigger_estop() since the last
+  // reset); empty when not latched.
+  // C++-only (Python SafetyLayer has no reason accessor; AppRunner needs it so a
+  // scripted reset cannot clear a fault latch on a non-sim publisher). Not
+  // part of the E2E parity surface.
+  std::string estop_reason() const;
 
   void update(const JointCommand& command, double mean_confidence = 1.0);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
@@ -139,6 +150,7 @@ class SafetyLayer {
   void log_nonfinite_locked(double now);
   void watchdog_loop();
   void stop_watchdog();
+  bool reset_estop_impl(const std::string* only_reason);
 
   Publisher* pub_;
   SafetyConfig cfg_;
@@ -147,6 +159,7 @@ class SafetyLayer {
 
   mutable std::mutex mtx_;
   std::atomic<bool> estopped_{false};
+  std::string estop_reason_;  // guarded by mtx_
   double last_update_ = 0.0;
   bool armed_ = false;
   LossState loss_;
