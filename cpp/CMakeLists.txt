@@ -91,6 +91,11 @@ if(ITU_BUILD_APPS)
   )
   target_include_directories(itu_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_app PUBLIC itu_core itu_publisher PRIVATE nlohmann_json::nlohmann_json)
+
+  # IPC v1 wire codec (§4.3-§4.5); nlohmann::json is part of its public API.
+  add_library(itu_ipc src/ipc_protocol.cpp)
+  target_include_directories(itu_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(itu_ipc PUBLIC nlohmann_json::nlohmann_json)
 endif()
 
 if(ITU_BUILD_TESTS)
