@@ -123,6 +123,15 @@ class ControlPipeline {
   // nullopt once both have passed (live loops cap their frame wait with it).
   std::optional<double> next_source_deadline(double now) const;
 
+  // A new source session (IPC sidecar respawn) starts: reset the keypoint
+  // smoother and the joint filter's per-joint references (the old session's
+  // observations must not shape the new one; the safety slew limiter still
+  // bounds the output from the held pose). last_filtered_ (the D8 hold pose)
+  // and the D8 timer are kept. Calibration is kept (logged as carried over)
+  // unless require_recalibration, which drops it and collects a new one.
+  // C++-only (Python TeleopStep has no session concept).
+  void on_new_session(bool require_recalibration);
+
   const std::optional<Calibration>& calibration() const { return calibration_; }
   const ControlPipelineConfig& config() const { return cfg_; }
   double cycle_dt() const { return cfg_.cycle_dt; }

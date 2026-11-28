@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -51,6 +52,7 @@ namespace ipc = itu::ipc;
 
 constexpr int kSockBuf = 4 * 1024 * 1024;  // SO_SNDBUF = SO_RCVBUF = 4 MiB (§4.2)
 constexpr std::size_t kMaxPending = 8;      // concurrent not-yet-authenticated connections
+constexpr int kListenBacklog = 64;          // stray connect bursts must not refuse the sidecar
 constexpr std::uint32_t kMaxHelloBytes = 64 * 1024;
 constexpr std::size_t kSentLog = 64;        // recent frame_id -> capture time (late results)
 constexpr double kPollS = 0.02;             // supervisor select() granularity
@@ -173,7 +175,7 @@ sock_t make_listener(int& port) {
   a.sin_family = AF_INET;
   a.sin_port = 0;
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(ls, 8) != 0) {
+  if (::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(ls, kListenBacklog) != 0) {
     const int e = sock_error();
     close_sock(ls);
     throw std::runtime_error("bind/listen on 127.0.0.1 failed: " + std::to_string(e));
@@ -356,6 +358,21 @@ class Child {
     }
   }
 
+  // True when `pid` is our spawned process or runs inside our job (the real
+  // interpreter behind a venv launcher). Only an authenticated-or-not HELLO
+  // that names such a pid can make a session a config error.
+  bool owns(std::uint32_t pid) const {
+    if (pid == 0) return false;
+    if (pid == pid_) return true;
+    if (job_ == nullptr) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h == nullptr) return false;
+    BOOL in_job = FALSE;
+    const bool ok = IsProcessInJob(h, job_, &in_job) != 0;
+    CloseHandle(h);
+    return ok && in_job;
+  }
+
   bool exited(int* code = nullptr) const {
     if (process_ == nullptr) return true;
     if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) return false;
@@ -436,6 +453,12 @@ class Child {
   }
 
   void adopt(std::uint32_t) {}  // same process group: kill(-pgid) takes it
+
+  bool owns(std::uint32_t pid) const {
+    if (pid == 0 || child_ <= 0) return false;
+    if (pid == pid_) return true;
+    return ::getpgid(static_cast<pid_t>(pid)) == child_;
+  }
 
   bool exited(int* code = nullptr) const {
     if (child_ <= 0 || reaped_) {
@@ -553,6 +576,8 @@ IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg) {
       c.max_in_flight = static_cast<int>(num(n, "ipc.max_in_flight"));
     if (const auto n = ipcn["max_result_age_s"]; n && !n.IsNull())
       c.max_result_age_s = num(n, "ipc.max_result_age_s");
+    if (const auto n = ipcn["max_keypoint_abs_m"]; n && !n.IsNull())
+      c.max_keypoint_abs_m = num(n, "ipc.max_keypoint_abs_m");
   }
   if (const YAML::Node cam = cfg["camera"]; cam && cam.IsMap()) {
     if (const auto r = cam["color_resolution"]; r && r.IsSequence() && r.size() == 2) {
@@ -566,6 +591,38 @@ IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg) {
   if (c.heartbeat_ms < 1 || c.max_in_flight < 1)
     throw std::invalid_argument("ipc.heartbeat_ms / ipc.max_in_flight must be >= 1");
   return c;
+}
+
+// ------------------------------------------------- RESULT body -> keypoints --
+BodySanitizeStats camera3d_body_to_frame(const json& body, double max_abs_m, SkeletonFrame& out) {
+  BodySanitizeStats st;
+  const json& conf = body.at("confidence");
+  for (const auto& [name, v] : body.at("keypoints").items()) {
+    Eigen::Vector3d p(finite_or_nan(v.at(0)), finite_or_nan(v.at(1)), finite_or_nan(v.at(2)));
+    double c = 0.0;
+    if (const auto ci = conf.find(name); ci != conf.end() && ci->is_number()) c = ci->get<double>();
+    if (!p.allFinite() || !std::isfinite(c)) {
+      ++st.nonfinite;
+      if (st.first_nonfinite.empty()) st.first_nonfinite = name;
+      if (!p.allFinite()) c = 0.0;
+      if (!std::isfinite(c)) c = 0.0;
+    }
+    // !(<=) also catches a bound that is NaN (then everything is out of range).
+    if (p.allFinite() && !(p.cwiseAbs().maxCoeff() <= max_abs_m)) {
+      ++st.out_of_range;
+      if (st.first_out_of_range.empty()) st.first_out_of_range = name;
+      p.setConstant(std::numeric_limits<double>::quiet_NaN());
+      c = 0.0;
+    }
+    if (c < 0.0 || c > 1.0) {
+      ++st.conf_clamped;
+      if (st.first_conf_clamped.empty()) st.first_conf_clamped = name;
+      c = std::clamp(c, 0.0, 1.0);
+    }
+    out.keypoints[name] = p;
+    out.confidence[name] = c;
+  }
+  return st;
 }
 
 // ----------------------------------------------------------- IpcFrameSource --
@@ -646,7 +703,10 @@ void IpcFrameSource::request_respawn() {
     if (stopping_ || state_.load() != SourceState::Lost) return;
     respawn_requested_ = true;
   }
-  log_message(LogLevel::Warn, "ipc: respawn requested (operator reset)");
+  log_message(LogLevel::Warn, std::string("ipc: respawn requested (operator reset)") +
+                                  (cleanup_pending_.load()
+                                       ? "; queued until the previous sidecar is gone"
+                                       : ""));
   state_cv_.notify_all();
 }
 
@@ -735,9 +795,15 @@ void IpcFrameSource::lose(const std::string& reason, bool estop) {
   }
   tx_cv_.notify_all();
   (void)slot_.try_take();  // no observation of the dead session reaches control
-  // Lost is published by supervisor_main once run_session() returned, i.e. after
-  // the Child destructor killed the job.
-  if (!stopping) lost_pending_ = true;
+  // Lost is published at once (the E-stop is already latched): the process
+  // cleanup (Child destructor at the end of run_session, bounded waits) runs
+  // afterwards on this thread, and a respawn requested meanwhile is queued —
+  // supervisor_main starts it only after run_session() returned.
+  if (!stopping) {
+    lost_pending_ = true;
+    cleanup_pending_.store(true);
+    set_state(SourceState::Lost);
+  }
 }
 
 void IpcFrameSource::supervisor_main() {
@@ -752,6 +818,7 @@ void IpcFrameSource::supervisor_main() {
     } catch (...) {
       if (!lost_pending_ && !config_failed_) lose("supervisor error", true);
     }
+    cleanup_pending_.store(false);  // run_session returned: the Child is gone
     if (config_failed_) set_state(SourceState::Stopped);
     else if (lost_pending_) set_state(SourceState::Lost);
     std::unique_lock<std::mutex> lk(mtx_);
@@ -814,8 +881,24 @@ void IpcFrameSource::run_session() {
     for (auto& p : pend) close_sock(p.s);
     pend.clear();
   };
-  std::uint64_t rejected = 0;
-  auto reject = [&](Pending& p, const std::string& why, bool send_ack) {
+  std::uint64_t rejected = 0, rejected_ours = 0;
+  // pid field of a (possibly invalid) HELLO payload; 0 when absent / unparsable.
+  auto payload_pid = [](const std::uint8_t* payload, std::size_t n) -> std::uint32_t {
+    try {
+      const json b = ipc::parse_json_object(payload, n);
+      const auto it = b.find("pid");
+      if (it != b.end() && it->is_number_integer()) {
+        const auto v = it->get<std::int64_t>();
+        if (v > 0 && v <= 0xFFFFFFFFll) return static_cast<std::uint32_t>(v);
+      }
+    } catch (...) {
+    }
+    return 0;
+  };
+  // pid: from the HELLO (0 = none). Only a rejected HELLO from OUR spawned
+  // sidecar (Child::owns) can make this session a config error; a stray
+  // client's bad HELLO cannot.
+  auto reject = [&](Pending& p, const std::string& why, bool send_ack, std::uint32_t pid) {
     if (send_ack) {
       try {
         const auto b = ipc::encode_json(ipc::MsgType::HelloAck, 0, {{"accepted", false}, {"reason", why}});
@@ -826,16 +909,22 @@ void IpcFrameSource::run_session() {
     close_sock(p.s);
     p.s = kBadSock;
     ++rejected;
+    const bool ours = child.owns(pid);
+    if (ours) ++rejected_ours;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       ++stats_.rejected_hellos;
     }
-    log_message(LogLevel::Warn, "ipc: rejected connection: " + why);
+    log_message(LogLevel::Warn,
+                "ipc: rejected connection: " + why +
+                    (ours ? " (our sidecar, pid " + std::to_string(pid) + ")"
+                          : pid != 0 ? " (pid " + std::to_string(pid) + ", not our sidecar)"
+                                     : std::string(" (stray)")));
   };
   auto config_error = [&] {
-    log_message(LogLevel::Error, "ipc: no valid HELLO, " + std::to_string(rejected) +
-                                     " rejected (bad token / major mismatch): config error, "
-                                     "no respawn");
+    log_message(LogLevel::Error, "ipc: our sidecar's HELLO was rejected (bad token / major "
+                                 "mismatch; " + std::to_string(rejected) +
+                                     " rejected in all): config error, no respawn");
     {
       std::lock_guard<std::mutex> lk(mtx_);
       stats_.last_loss_reason = "handshake rejected";
@@ -856,10 +945,13 @@ void IpcFrameSource::run_session() {
     if (now >= ready_deadline || child.exited(&code)) {
       close_pending();
       port_.store(0);
-      if (rejected > 0) {
+      if (rejected_ours > 0) {
         config_error();
       } else if (now >= ready_deadline) {
-        lose("no valid HELLO / READY within " + std::to_string(cfg_.ready_timeout_s) + " s", false);
+        lose("no valid HELLO / READY within " + std::to_string(cfg_.ready_timeout_s) + " s" +
+                 (rejected > 0 ? " (" + std::to_string(rejected) + " stray connection(s) rejected)"
+                               : std::string()),
+             false);
       } else {
         lose("sidecar exited (code " + std::to_string(code) + ") before HELLO", true);
       }
@@ -874,9 +966,17 @@ void IpcFrameSource::run_session() {
         no_inherit(c);
         set_session_options(c, cfg_.send_timeout_s);
         if (pend.size() >= kMaxPending) {
-          // Close the oldest; it is removed below (indices must match rd here).
-          close_sock(pend.front().s);
-          pend.front().s = kBadSock;
+          // Evict the oldest connection that has sent nothing yet (a silent
+          // stray; the real sidecar sends its HELLO right after connecting),
+          // else the oldest. It is removed below (indices must match rd here).
+          std::size_t victim = 0;
+          for (std::size_t i = 0; i < pend.size(); ++i)
+            if (pend[i].buf.empty()) {
+              victim = i;
+              break;
+            }
+          close_sock(pend[victim].s);
+          pend[victim].s = kBadSock;
         }
         pend.push_back({c, {}, std::min(now + cfg_.hello_timeout_s, ready_deadline)});
       }
@@ -892,16 +992,18 @@ void IpcFrameSource::run_session() {
         continue;
       }
       if (p.buf.size() < ipc::kHeaderSize) continue;
+      std::optional<ipc::Header> hdr;
       try {
         const ipc::Header h = ipc::unpack_header(p.buf.data(), p.buf.size());
         if (h.type != ipc::MsgType::Hello || h.seq != 0 || h.payload_len > kMaxHelloBytes) {
-          reject(p, "first message must be HELLO (seq 0)", false);
+          reject(p, "first message must be HELLO (seq 0)", false, 0);
           continue;
         }
+        hdr = h;
         if (p.buf.size() < ipc::kHeaderSize + h.payload_len) continue;
         const ipc::Message m = ipc::decode_payload(h, p.buf.data() + ipc::kHeaderSize, h.payload_len);
         if (!ipc::token_equal(token, m.body.at("token").get<std::string>())) {
-          reject(p, "bad token", true);
+          reject(p, "bad token", true, payload_pid(p.buf.data() + ipc::kHeaderSize, h.payload_len));
           continue;
         }
         sess = p.s;
@@ -910,10 +1012,12 @@ void IpcFrameSource::run_session() {
                      p.buf.end());
         hello = m.body;
       } catch (const ipc::IpcError& e) {
+        const std::uint32_t pid =
+            hdr ? payload_pid(p.buf.data() + ipc::kHeaderSize, hdr->payload_len) : 0;
         if (e.code() == ipc::Errc::MajorMismatch)
-          reject(p, "major mismatch", true);
+          reject(p, "major mismatch", true, pid);
         else
-          reject(p, std::string("bad HELLO: ") + e.what(), false);
+          reject(p, std::string("bad HELLO: ") + e.what(), false, pid);
       }
     }
     const double t = perf_now_seconds();
@@ -963,7 +1067,7 @@ void IpcFrameSource::run_session() {
   double next_hb = perf_now_seconds();
   double last_hb_rx = next_hb;
   bool ready = false;
-  RateLog nonfinite_log, kind_log, error_log, slow_log;
+  RateLog nonfinite_log, range_log, clamp_log, kind_log, error_log, slow_log;
   double win_start = perf_now_seconds();
   std::uint64_t win_results = 0, win_stale = 0;
   std::vector<double> win_infer;
@@ -1007,25 +1111,25 @@ void IpcFrameSource::run_session() {
             const std::string kind = body.at("kind").get<std::string>();
             if (kind == "camera3d_model") {
               fi.no_body = false;
-              const json& conf = body.at("confidence");
-              for (const auto& [name, v] : body.at("keypoints").items()) {
-                const Eigen::Vector3d p(finite_or_nan(v[0]), finite_or_nan(v[1]),
-                                        finite_or_nan(v[2]));
-                double c = 0.0;
-                if (const auto ci = conf.find(name); ci != conf.end() && ci->is_number())
-                  c = ci->get<double>();
-                if (!p.allFinite() || !std::isfinite(c)) {
-                  ++stats_.nonfinite_keypoints;
-                  if (!p.allFinite()) c = 0.0;
-                  if (!std::isfinite(c)) c = 0.0;
-                  if (nonfinite_log.due(now))
-                    log_message(LogLevel::Warn, "ipc: non-finite keypoint '" + name +
-                                                    "' in frame " + std::to_string(fid) +
-                                                    ": confidence -> 0");
-                }
-                fi.frame.keypoints[name] = p;
-                fi.frame.confidence[name] = c;
+              const BodySanitizeStats bs =
+                  camera3d_body_to_frame(body, cfg_.max_keypoint_abs_m, fi.frame);
+              stats_.nonfinite_keypoints += bs.nonfinite;
+              stats_.out_of_range_keypoints += bs.out_of_range;
+              stats_.clamped_confidences += bs.conf_clamped;
+              const std::string in_frame = "' in frame " + std::to_string(fid);
+              if (bs.nonfinite > 0 && nonfinite_log.due(now))
+                log_message(LogLevel::Warn, "ipc: non-finite keypoint '" + bs.first_nonfinite +
+                                                in_frame + ": confidence -> 0");
+              if (bs.out_of_range > 0 && range_log.due(now)) {
+                char lim[32];
+                std::snprintf(lim, sizeof(lim), "%.3g", cfg_.max_keypoint_abs_m);
+                log_message(LogLevel::Warn, "ipc: keypoint '" + bs.first_out_of_range + in_frame +
+                                                " beyond " + lim +
+                                                " m: treated as non-finite, confidence -> 0");
               }
+              if (bs.conf_clamped > 0 && clamp_log.due(now))
+                log_message(LogLevel::Warn, "ipc: confidence of '" + bs.first_conf_clamped +
+                                                in_frame + " outside [0, 1]: clamped");
             } else {
               ++stats_.unsupported_kind;
               if (kind_log.due(now))

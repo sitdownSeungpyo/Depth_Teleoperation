@@ -394,20 +394,103 @@ TEST(AppRunner, EventsAt1kHzDuringFrameFloodAreNotLost) {
 
 TEST(AppRunner, EventFifoOverflowLatchesEstop) {
   LogCapture log;
-  std::function<void()> overflow;
+  // More events at t = 0 than the FIFO holds. They sort before the t = 0 frame,
+  // so the pacing thread pushes all of them before the control thread's first
+  // wake-up (it waits for that frame): the real FIFO overflows.
+  std::ifstream f(kRepo + "/tests/fixtures/arm_circle.jsonl", std::ios::binary);
+  std::stringstream ss;
+  std::string line;
+  for (int i = 0; i < 10 && std::getline(f, line); ++i) ss << line << '\n';
+  for (std::size_t i = 0; i < itu::kEventFifoCapacity + 10; ++i)
+    ss << R"({"event": "deadman", "pressed": )" << (i % 2 == 0 ? "true" : "false")
+       << R"(, "t": 0.0})" << '\n';
+  itu::ReplayData data = itu::parse_replay(ss);
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.with_hotkey = true;
   auto runner = std::make_unique<AppRunner>(
       std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
       [&](std::function<void()> on_overflow) {
-        overflow = on_overflow;
-        return std::make_unique<itu::ReplaySource>(arm_circle(), itu::ReplaySource::Pacing::Realtime,
-                                                   on_overflow);
+        return std::make_unique<itu::ReplaySource>(std::move(data),
+                                                   itu::ReplaySource::Pacing::Realtime,
+                                                   std::move(on_overflow));
       });
-  ASSERT_TRUE(static_cast<bool>(overflow));
-  overflow();  // what EventFifo::push calls when full
-  EXPECT_TRUE(runner->safety().estopped());
+  const itu::AppRunResult r = runner->run(nullptr, 5.0);
+  EXPECT_TRUE(r.estopped);
+  EXPECT_EQ(runner->safety().estop_reason(), "event overflow");
   EXPECT_EQ(log.count(LogLevel::Warn, "E-STOP triggered (event overflow)"), 1);
+}
+
+// Code review #1: an estop event after the last frame is applied before the
+// run ends at EOF (lockstep parity).
+TEST(AppRunner, TrailingEstopAfterLastFrameIsLatchedAtEndOfSource) {
+  LogCapture log;
+  std::ifstream f(kRepo + "/tests/fixtures/arm_circle.jsonl", std::ios::binary);
+  std::stringstream ss;
+  std::string line;
+  for (int i = 0; i < 15 && std::getline(f, line); ++i) ss << line << '\n';
+  ss << R"({"event": "estop", "pressed": true, "t": 0.6})" << '\n';  // last frame t = 14/30
+  itu::ReplayData data = itu::parse_replay(ss);
+  ASSERT_EQ(data.items.back().kind, itu::ReplayItem::Kind::Event);
+  AppConfig ac;
+  ac.cfg = default_cfg();
+  ac.with_hotkey = true;
+  AppRunner runner(std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
+                   [&](std::function<void()> on_overflow) {
+                     return std::make_unique<itu::ReplaySource>(
+                         std::move(data), itu::ReplaySource::Pacing::Realtime,
+                         std::move(on_overflow), false);
+                   });
+  const itu::AppRunResult r = runner.run(nullptr, 5.0);
+  EXPECT_EQ(r.reason, StopReason::EndOfSource);
+  EXPECT_EQ(r.stats.events, 1u);
+  EXPECT_TRUE(r.estopped);
+  EXPECT_EQ(runner.safety().estop_reason(), "estop hotkey");
+}
+
+// Code review #4: stop() from the control thread throws at once, even while
+// another thread is inside stop() (holding the lifecycle mutex, joining).
+TEST(AppRunner, StopFromControlThreadThrowsWhileMainIsStopping) {
+  std::atomic<bool> in_hook{false}, main_stopping{false}, threw{false};
+  AppRunner* self = nullptr;
+  AppHooks hooks;
+  hooks.after_frame = [&](const StepResult&) {
+    if (in_hook.exchange(true)) return;
+    const auto t0 = Clock::now();
+    while (!main_stopping.load() && seconds_since(t0) < 2.0) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // main is in stop() now
+    try {
+      self->stop();
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+  };
+  auto runner = make_replay_runner(std::make_unique<itu::MockPublisher>(100, 1000), true, hooks);
+  self = runner.get();
+  runner->start();
+  ASSERT_TRUE([&] {
+    const auto t0 = Clock::now();
+    while (!in_hook.load() && seconds_since(t0) < 3.0) std::this_thread::yield();
+    return in_hook.load();
+  }());
+  main_stopping = true;
+  const auto t0 = Clock::now();
+  runner->stop();
+  EXPECT_LT(seconds_since(t0), 2.0) << "no deadlock";
+  EXPECT_TRUE(threw.load());
+}
+
+TEST(AppRunner, RejectsZeroLoopRate) {
+  AppConfig ac;
+  ac.cfg = default_cfg();
+  ac.cfg["main"]["loop_rate_hz"] = 0;
+  EXPECT_THROW(AppRunner(std::move(ac), std::make_unique<itu::MockPublisher>(),
+                         [](std::function<void()> on_overflow) {
+                           return std::make_unique<itu::ReplaySource>(
+                               arm_circle(), itu::ReplaySource::Pacing::Realtime,
+                               std::move(on_overflow));
+                         }),
+               std::invalid_argument);
 }
 
 TEST(AppRunner, RejectsLockstepSource) {
@@ -529,6 +612,7 @@ struct ScriptedRun {
   int rejected_warnings = 0;
   int opt_in_warnings = 0;
   int fault_reset_refusals = 0;
+  int deadman_reset_refusals = 0;
 };
 
 // The first 45 arm_circle frames (1.5 s at 30 fps, no --loop) plus `events`
@@ -571,6 +655,8 @@ ScriptedRun run_scripted(const std::string& kind, bool allow_scripted,
   out.rejected_warnings = log.count(LogLevel::Warn, "scripted operator events rejected");
   out.opt_in_warnings = log.count(LogLevel::Warn, "--allow-scripted-operator: SCRIPTED");
   out.fault_reset_refusals = log.count(LogLevel::Warn, "E-stop reset refused: latched by");
+  out.deadman_reset_refusals =
+      log.count(LogLevel::Warn, "E-stop reset refused: release the deadman first");
   return out;
 }
 
@@ -589,6 +675,18 @@ TEST(AppRunnerScripted, NonSimRejectsScriptedDeadmanAndResetWithoutOptIn) {
   EXPECT_EQ(r.emitted, 0u);           // the file never held the deadman
   EXPECT_TRUE(r.estopped);            // and its reset did not clear the latch
   EXPECT_EQ(r.opt_in_warnings, 0);
+}
+
+// Without a pre-latch: a deadman that WAS applied would make commands reach the
+// publisher (emitted > 0, cf. the opt-in test), and a reset applied while it is
+// held would log "release the deadman first". Neither may happen.
+TEST(AppRunnerScripted, NonSimRejectedDeadmanReallyIsNotApplied) {
+  const ScriptedRun r = run_scripted("udp", false, {kDeadmanDown, kResetDown, kResetUp});
+  EXPECT_EQ(r.rejected, 3u);
+  EXPECT_EQ(r.emitted, 0u);
+  EXPECT_FALSE(r.estopped);
+  EXPECT_EQ(r.deadman_reset_refusals, 0);
+  EXPECT_EQ(r.fault_reset_refusals, 0);
 }
 
 TEST(AppRunnerScripted, NonSimScriptedEstopIsAlwaysHonoured) {

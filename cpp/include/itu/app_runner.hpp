@@ -36,6 +36,8 @@
 // unrestricted scripted behaviour (E2E parity with app/main.py).
 // Session loss (FrameSource::set_session_loss_handler, IPC sources) latches
 // E-stop("sidecar session lost: <reason>") at once, from the source's thread.
+// A session_id() change seen by the control thread (before the next frame)
+// calls ControlPipeline::on_new_session(recalibrate_on_new_session).
 //
 // Shutdown (normative order, §5.6), done by stop() and guarded again in the
 // destructor:
@@ -93,6 +95,10 @@ struct AppConfig {
   // deadman/reset events to a NON-sim publisher. Bench only; logged loudly.
   // Scripted resets still never clear a fault latch (see the file comment).
   bool allow_scripted_operator = false;
+  // Source session change (FrameSource::session_id(), IPC respawn): the
+  // pipeline's smoother and filter are always reset; true also drops the
+  // calibration so a new one is collected (default: carried over, logged).
+  bool recalibrate_on_new_session = false;
   // End the run when the source reports Stopped and no frame is left (replay EOF).
   bool stop_at_end_of_source = true;
 };
@@ -194,6 +200,7 @@ class AppRunner {
   bool sim_ = false;                  // is_sim_publisher(publisher_kind)
   bool scripted_operator_ok_ = false; // sim_ || allow_scripted_operator
   bool rejected_warned_ = false;      // control thread only
+  std::uint64_t seen_session_ = 0;    // control thread only: last session_id() seen
 
   mutable std::mutex state_mtx_;
   std::condition_variable finished_cv_;
@@ -205,6 +212,7 @@ class AppRunner {
   bool started_ = false, source_started_ = false, safety_started_ = false;
   bool stopped_ = false, timer_period_ = false;
   std::thread control_;
+  std::atomic<std::thread::id> control_id_{};  // set by the control thread itself
 };
 
 }  // namespace itu

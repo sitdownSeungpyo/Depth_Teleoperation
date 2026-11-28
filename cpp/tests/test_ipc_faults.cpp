@@ -21,9 +21,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -82,8 +85,9 @@ bool process_gone(std::uint32_t pid) {
 #endif
 }
 
-std::string sidecar_cmd(const std::vector<std::string>& faults) {
-  std::string c = "\"" + kPython + "\" -m itu_sidecar --fake-from \"" + kFixture + "\"";
+std::string sidecar_cmd(const std::vector<std::string>& faults,
+                        const std::string& fixture = kFixture) {
+  std::string c = "\"" + kPython + "\" -m itu_sidecar --fake-from \"" + fixture + "\"";
   for (const auto& f : faults) c += " --fault " + f;
   return c;
 }
@@ -168,8 +172,9 @@ class IpcFaults : public ::testing::Test {
         << "state " << static_cast<int>(s.state()) << ", loss: " << s.stats().last_loss_reason;
     ASSERT_EQ(losses_.size(), 1u);
     EXPECT_TRUE(contains(losses_.first().second, reason_part)) << losses_.first().second;
-    EXPECT_TRUE(process_gone(s.sidecar_pid()));
-    EXPECT_TRUE(process_gone(s.hello_pid()));
+    // Lost is published at the loss; the process cleanup follows (bounded).
+    EXPECT_TRUE(wait_for([&] { return process_gone(s.sidecar_pid()); }, 3.0));
+    EXPECT_TRUE(wait_for([&] { return process_gone(s.hello_pid()); }, 3.0));
     EXPECT_EQ(s.stats().in_flight, 0u) << "session end clears every credit";
     EXPECT_FALSE(s.next_frame(0.0).has_value()) << "no frame of a dead session reaches control";
   }
@@ -254,8 +259,8 @@ TEST_F(IpcFaults, NoReadyBeforeTheDeadlineIsLostWithoutEstop) {
   EXPECT_LE(dt, 4.5);
   EXPECT_EQ(losses_.size(), 0u) << "nothing was commanded from this session (§4.8)";
   EXPECT_TRUE(contains(s.stats().last_loss_reason, "no READY"));
-  EXPECT_TRUE(process_gone(s.sidecar_pid()));
-  EXPECT_TRUE(process_gone(s.hello_pid()));
+  EXPECT_TRUE(wait_for([&] { return process_gone(s.sidecar_pid()); }, 3.0));
+  EXPECT_TRUE(wait_for([&] { return process_gone(s.hello_pid()); }, 3.0));
 }
 
 TEST_F(IpcFaults, NoHeartbeatTimeoutBeforeReady) {
@@ -516,6 +521,176 @@ TEST_F(IpcFaults, DestructorWithoutStopLeavesNoOrphan) {
   // TearDown destroys it without stop() and checks both pids.
 }
 
+TEST_F(IpcFaults, LostIsPublishedAtTheLossAndAResetDuringCleanupIsQueued) {
+  auto& s = make({"hang_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  ASSERT_TRUE(s.wait_state(SourceState::Lost, 10.0)) << s.stats().last_loss_reason;
+  const double t_lost = now_s();
+  const auto old_spawn = s.sidecar_pid(), old_hello = s.hello_pid();
+  s.request_respawn();  // right at the loss, i.e. (typically) during the cleanup
+  ASSERT_EQ(losses_.size(), 1u);
+  EXPECT_LT(t_lost - losses_.first().first, 0.1) << "Lost is not delayed by the process kill";
+  // The queued respawn starts once the old process is gone, never before.
+  ASSERT_TRUE(wait_for([&] { return s.session_id() == 2; }, 8.0));
+  EXPECT_TRUE(process_gone(old_spawn));
+  EXPECT_TRUE(process_gone(old_hello));
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  EXPECT_GE(collect(0.3).size(), 3u);
+}
+
+// N1 (trust boundary): a RESULT template with an absurd confidence and an
+// absurd coordinate. Written next to the build's temp dir, fed via --fake-from.
+TEST_F(IpcFaults, AbsurdConfidenceAndCoordinatesAreSanitised) {
+  std::ifstream f(kFixture, std::ios::binary);
+  std::string line;
+  ASSERT_TRUE(static_cast<bool>(std::getline(f, line)));
+  const nlohmann::json frame = nlohmann::json::parse(line);
+  nlohmann::json kps = frame.at("keypoints"), conf = frame.at("confidence");
+  conf["right_wrist"] = 1e6;                         // would mask zeroed keypoints
+  kps["left_elbow"] = nlohmann::json::array({100.0, 1.4, 0.0});  // 100 m: not a body
+  const nlohmann::json res = {
+      {"status", "ok"},
+      {"infer_ms", 0.0},
+      {"body", {{"kind", "camera3d_model"}, {"keypoints", kps}, {"confidence", conf}}},
+      {"hands", nlohmann::json::array()},
+      {"error", nullptr}};
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("itu_ipc_absurd_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
+                     "_" + std::to_string(static_cast<long long>(now_s() * 1e6)) + ".jsonl");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << res.dump() << "\n";
+  }
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, path.string()); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 15u);
+  for (const auto& fi : frames) {
+    ASSERT_FALSE(fi.no_body);
+    for (const auto& [name, c] : fi.frame.confidence) {
+      EXPECT_GE(c, 0.0) << name;
+      EXPECT_LE(c, 1.0) << name;
+    }
+    EXPECT_EQ(fi.frame.confidence.at("right_wrist"), 1.0);
+    EXPECT_EQ(fi.frame.confidence.at("left_elbow"), 0.0);
+    EXPECT_FALSE(fi.frame.keypoints.at("left_elbow").allFinite());
+    EXPECT_LE(itu::numpy_mean_confidence(fi.frame), 1.0);
+  }
+  const auto st = s.stats();
+  EXPECT_GE(st.out_of_range_keypoints, frames.size());
+  EXPECT_GE(st.clamped_confidences, frames.size());
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "keypoint 'left_elbow' in frame"), 1);
+  EXPECT_LE(log_.count(LogLevel::Warn, "beyond 10 m"), 2) << "rate-limited to 1/s";
+  EXPECT_LE(log_.count(LogLevel::Warn, "outside [0, 1]: clamped"), 2) << "rate-limited to 1/s";
+  s.stop();
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+#ifdef _WIN32
+namespace {
+SOCKET connect_loopback(int port) {
+  SOCKET c = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<u_short>(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    closesocket(c);
+    return INVALID_SOCKET;
+  }
+  return c;
+}
+// A HELLO with a wrong token from pid 1 (not our sidecar).
+void send_stray_bad_hello(SOCKET c) {
+  const nlohmann::json hello = {{"proto", "itu-ipc"},         {"major", 1},
+                                {"minor", 0},                 {"token", std::string(32, 'a')},
+                                {"sidecar_version", "stray"}, {"pid", 1},
+                                {"python", "x"},              {"body_backend", "x"},
+                                {"hand_backend", "x"},        {"body_kind", "camera3d_model"},
+                                {"caps", nlohmann::json::array()}};
+  const auto hb = itu::ipc::encode_json(itu::ipc::MsgType::Hello, 0, hello);
+  ::send(c, reinterpret_cast<const char*>(hb.data()), static_cast<int>(hb.size()), 0);
+}
+}  // namespace
+
+// N4: one stray bad HELLO must not turn a late / dead real sidecar into a
+// config error (Stopped, no respawn): the READY deadline ends it as Lost.
+TEST_F(IpcFaults, StrayBadHelloIsNotAConfigError) {
+  auto& s = make({"connect_delay_ms=15000"}, [](IpcSourceConfig& c) { c.ready_timeout_s = 2.5; });
+  ASSERT_TRUE(wait_for([&] { return s.port() != 0; }, 5.0));
+  SOCKET bad = connect_loopback(s.port());
+  ASSERT_NE(bad, INVALID_SOCKET);
+  send_stray_bad_hello(bad);
+  ASSERT_TRUE(s.wait_state(SourceState::Lost, 8.0)) << static_cast<int>(s.state());
+  closesocket(bad);
+  EXPECT_GE(s.stats().rejected_hellos, 1u);
+  EXPECT_TRUE(contains(s.stats().last_loss_reason, "stray connection(s) rejected"))
+      << s.stats().last_loss_reason;
+  EXPECT_GE(log_.count(LogLevel::Warn, "rejected connection: bad token (pid 1, not our sidecar)"), 1);
+  EXPECT_EQ(log_.count(LogLevel::Error, "config error"), 0);
+  EXPECT_EQ(losses_.size(), 0u) << "nothing was commanded from this session";
+  s.request_respawn();  // Lost (not Stopped): an operator reset respawns
+  EXPECT_TRUE(wait_for([&] { return s.session_id() == 2; }, 8.0));
+}
+
+// N4: a burst of silent stray connections (more than the 8 pending slots)
+// before the real sidecar connects does not keep it out.
+TEST_F(IpcFaults, SilentStrayFloodDoesNotEvictTheRealSidecar) {
+  auto& s = make({"connect_delay_ms=1500"});
+  ASSERT_TRUE(wait_for([&] { return s.port() != 0; }, 5.0));
+  std::vector<SOCKET> strays;
+  for (int i = 0; i < 20; ++i) {
+    SOCKET c = connect_loopback(s.port());
+    if (c != INVALID_SOCKET) strays.push_back(c);
+  }
+  EXPECT_EQ(strays.size(), 20u) << "listen backlog";
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  EXPECT_EQ(losses_.size(), 0u);
+  for (SOCKET c : strays) closesocket(c);
+}
+#endif
+
+// N1 unit level: the sanitising rule itself (no sidecar needed).
+TEST(IpcSanitize, ClampsConfidenceAndRejectsAbsurdCoordinates) {
+  const nlohmann::json body = {
+      {"kind", "camera3d_model"},
+      {"keypoints",
+       {{"a", {0.1, 0.2, 1.0}},
+        {"b", {100.0, 0.0, 1.0}},
+        {"c", {nullptr, 0.0, 1.0}},
+        {"d", {0.0, 0.0, 1.0}},
+        {"e", {0.0, -10.0, 0.0}},
+        {"f", {0.0, 0.0, 1.0}}}},
+      {"confidence", {{"a", 1e6}, {"b", 0.9}, {"c", 0.9}, {"d", -3.0}, {"e", 0.5}}}};
+  itu::SkeletonFrame fr;
+  const itu::BodySanitizeStats st = itu::camera3d_body_to_frame(body, 10.0, fr);
+  EXPECT_EQ(fr.confidence.at("a"), 1.0);                // clamped
+  EXPECT_TRUE(fr.keypoints.at("a").allFinite());
+  EXPECT_EQ(fr.confidence.at("b"), 0.0);                // 100 m -> non-finite
+  EXPECT_FALSE(fr.keypoints.at("b").allFinite());
+  EXPECT_EQ(fr.confidence.at("c"), 0.0);                // null coordinate
+  EXPECT_EQ(fr.confidence.at("d"), 0.0);                // negative -> clamped to 0
+  EXPECT_EQ(fr.confidence.at("e"), 0.5);                // exactly at the bound: kept
+  EXPECT_TRUE(fr.keypoints.at("e").allFinite());
+  EXPECT_EQ(fr.confidence.at("f"), 0.0);                // missing confidence
+  EXPECT_EQ(st.nonfinite, 1u);
+  EXPECT_EQ(st.out_of_range, 1u);
+  EXPECT_EQ(st.conf_clamped, 2u);
+  EXPECT_EQ(st.first_out_of_range, "b");
+  EXPECT_LE(itu::numpy_mean_confidence(fr), 1.0);
+}
+
+TEST(IpcSanitize, ConfigKeyIsReadAndValidated) {
+  YAML::Node cfg;
+  cfg["ipc"]["max_keypoint_abs_m"] = 4.0;
+  EXPECT_EQ(itu::ipc_source_config_from_yaml(cfg).max_keypoint_abs_m, 4.0);
+  EXPECT_EQ(itu::ipc_source_config_from_yaml(YAML::Node()).max_keypoint_abs_m, 10.0);
+  cfg["ipc"]["max_keypoint_abs_m"] = -1.0;
+  EXPECT_THROW(itu::ipc_source_config_from_yaml(cfg), std::invalid_argument);
+}
+
 // ---- through AppRunner (E-stop wiring, cmd stage, operator reset) ----------
 
 class IpcApp : public IpcFaults {
@@ -580,7 +755,7 @@ TEST_F(IpcApp, SessionLossLatchesEstopAndOnlyAnOperatorResetRespawns) {
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
   EXPECT_EQ(ipc_->session_id(), 1u);
   const auto pid1 = ipc_->hello_pid();
-  EXPECT_TRUE(process_gone(pid1));
+  EXPECT_TRUE(wait_for([&] { return process_gone(pid1); }, 3.0));
   // Reset while the deadman is held: refused (E-stop stays), but it respawns.
   push("reset", true);
   push("reset", false);
@@ -588,6 +763,11 @@ TEST_F(IpcApp, SessionLossLatchesEstopAndOnlyAnOperatorResetRespawns) {
   ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
   EXPECT_TRUE(runner->safety().estopped()) << "a new session never resumes motion by itself";
   EXPECT_GE(log_.count(LogLevel::Warn, "E-stop reset refused"), 1);
+  // The control thread saw session 2's frames: smoother/filter reset, calibration kept.
+  EXPECT_TRUE(wait_for([&] {
+    return log_.count(LogLevel::Warn, "new source session: smoother/filter reset, calibration "
+                                      "carried over") >= 1;
+  }, 3.0));
   // Session 2 crashes too; release the deadman, reset -> cleared + session 3.
   ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 10.0));
   push("deadman", false);
@@ -611,7 +791,7 @@ TEST_F(IpcApp, HangLatchesEstopViaTheHeartbeatWatchdog) {
   ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 5.0));
   EXPECT_EQ(estops("heartbeat timeout"), 1);
   ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 3.0));
-  EXPECT_TRUE(process_gone(ipc_->hello_pid()));
+  EXPECT_TRUE(wait_for([&] { return process_gone(ipc_->hello_pid()); }, 3.0));
   runner->stop();
 }
 

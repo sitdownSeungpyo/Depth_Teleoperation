@@ -19,14 +19,24 @@
 //               heartbeat_timeout_s after READY -> killed), protocol error, fatal
 //               ERROR, unsolicited BYE, send failure, or no READY before the
 //               deadline. Stays Lost until request_respawn() (operator reset).
-//   Stopped     stop() was called, or the READY deadline expired after only
-//               rejected HELLOs (bad token / major: a config bug, no respawn).
+//   Stopped     stop() was called, or the HELLO of OUR spawned sidecar (its pid
+//               is the spawned process or inside its job) was rejected (bad
+//               token / major: a config bug, no respawn). A stray client's bad
+//               HELLO is only counted; without a valid HELLO the session then
+//               ends Lost at the READY deadline as usual.
 //
 // Session loss (every Lost except "no READY before the deadline" with nothing
 // commanded) calls the session-loss handler (AppRunner: trigger_estop("sidecar
 // session lost: <reason>")) from the supervisor thread, at once, before the
-// process is killed; state() becomes Lost after the process (job) is gone, so a
-// Lost source never has a live sidecar. There is no automatic respawn (§4.9).
+// process is killed; state() becomes Lost at the same moment (the process
+// cleanup — kill the job, bounded waits — runs afterwards on the supervisor
+// thread, so a Lost source may still have a dying sidecar for a moment). A
+// request_respawn() during that cleanup is queued and the new session is
+// spawned only after the old process is gone. There is no automatic respawn
+// (§4.9).
+//
+// Pending (not yet authenticated) connections: at most 8; when full, the oldest
+// one that has sent nothing yet is evicted (else the oldest). Listen backlog 64.
 //
 // Credits (§4.7): a FRAME is sent only while in_flight < max_in_flight. Any
 // RESULT (dropped included) releases every in-flight frame_id <= its frame_id;
@@ -38,8 +48,12 @@
 //
 // RESULT -> FrameItem (P5.2 bridge; KeypointFrame/SkeletonAssembler are P5.5):
 //   ok + body.kind camera3d_model -> SkeletonFrame{timestamp = capture time,
-//     keypoints 1:1 (null -> NaN), confidence (null/missing -> 0)}; a keypoint
-//     with a non-finite coordinate gets confidence 0 (logged <= 1/s).
+//     keypoints 1:1 (null -> NaN), confidence (null/missing -> 0)}, sanitised at
+//     this trust boundary (camera3d_body_to_frame): a keypoint with a
+//     non-finite coordinate, or a finite one with |x|,|y|,|z| >
+//     max_keypoint_abs_m (coordinates -> NaN), gets confidence 0; a non-finite
+//     confidence -> 0; a finite one is clamped to [0, 1] (so one absurd value
+//     cannot mask zeroed keypoints in mean_confidence). Each kind logged <= 1/s.
 //   ok + pixel2d / world3d_hip -> no_body (needs the P5.5 assembler; logged <= 1/s).
 //   no_body, error -> no_body (error logged <= 1/s). dropped -> credit only.
 //
@@ -55,6 +69,7 @@
 #include "itu/frame_source.hpp"
 #include "itu/latest_slot.hpp"
 
+#include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include <atomic>
@@ -89,10 +104,29 @@ struct IpcSourceConfig {
   double send_timeout_s = 0.5;       // a blocked send (peer not reading) -> session loss
   int image_w = 640, image_h = 480;  // HELLO_ACK image + synthetic capture size
   double capture_fps = 0.0;          // > 0: built-in synthetic capture thread
+  // A finite keypoint coordinate beyond this (camera frame, metres) is treated
+  // as non-finite (confidence 0). Config ipc.max_keypoint_abs_m.
+  double max_keypoint_abs_m = 10.0;
 };
 
+// What camera3d_body_to_frame changed (counts per keypoint).
+struct BodySanitizeStats {
+  std::uint64_t nonfinite = 0;     // non-finite coordinate or confidence -> conf 0
+  std::uint64_t out_of_range = 0;  // finite coordinate beyond max_abs_m -> NaN, conf 0
+  std::uint64_t conf_clamped = 0;  // finite confidence outside [0, 1] -> clamped
+  std::string first_nonfinite, first_out_of_range, first_conf_clamped;  // names, for logs
+};
+
+// RESULT body (kind camera3d_model, already schema-checked) -> out.keypoints /
+// out.confidence, sanitised as described in the file comment. Throws what
+// nlohmann::json throws for a malformed body (the caller treats that as a
+// protocol error).
+BodySanitizeStats camera3d_body_to_frame(const nlohmann::json& body, double max_abs_m,
+                                         SkeletonFrame& out);
+
 // Defaults above, overridden by config keys ipc.{ready_timeout_s,
-// heartbeat_timeout_s, heartbeat_ms, max_in_flight, max_result_age_s} and
+// heartbeat_timeout_s, heartbeat_ms, max_in_flight, max_result_age_s,
+// max_keypoint_abs_m} and
 // camera.{color_resolution, fps} (capture_fps = camera.fps). Throws
 // std::invalid_argument on non-positive / non-finite values.
 IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg);
@@ -108,6 +142,8 @@ struct IpcStats {
   std::uint64_t stale = 0;            // ipc.stale: older than max_result_age_s
   std::uint64_t late = 0;             // frame_id <= last delivered (no reordering)
   std::uint64_t nonfinite_keypoints = 0;
+  std::uint64_t out_of_range_keypoints = 0;  // |coord| > max_keypoint_abs_m
+  std::uint64_t clamped_confidences = 0;     // confidence outside [0, 1]
   std::uint64_t unsupported_kind = 0;
   std::uint64_t rejected_hellos = 0;  // bad token / major / malformed HELLO
   std::uint64_t heartbeats_rx = 0;
@@ -196,6 +232,7 @@ class IpcFrameSource : public FrameSource {
   std::uint64_t last_sent_id_ = 0, last_delivered_id_ = 0;
   // Supervisor thread only: published (Lost / Stopped) once the process is gone.
   bool lost_pending_ = false, config_failed_ = false;
+  std::atomic<bool> cleanup_pending_{false};  // Lost published, process cleanup running
   bool tx_failed_ = false;
   std::string tx_error_;
   IpcStats stats_;

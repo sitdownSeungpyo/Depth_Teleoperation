@@ -165,12 +165,14 @@ BOOL WINAPI on_console_ctrl(DWORD type) {
   // (<= 4 s) for the ordered shutdown, since returning lets Windows kill us.
   return itu::handle_console_ctrl(type, g_stop) ? TRUE : FALSE;
 }
-void install_stop_handler() { SetConsoleCtrlHandler(on_console_ctrl, TRUE); }
+// false when the handler could not be installed (then Ctrl+C would kill the
+// process without the ordered shutdown: unsafe for a teleop app).
+bool install_stop_handler() { return SetConsoleCtrlHandler(on_console_ctrl, TRUE) != 0; }
 #else
 extern "C" void on_stop_signal(int) { g_stop.request(); }  // async-signal-safe store only
-void install_stop_handler() {
-  std::signal(SIGINT, on_stop_signal);
-  std::signal(SIGTERM, on_stop_signal);
+bool install_stop_handler() {
+  return std::signal(SIGINT, on_stop_signal) != SIG_ERR &&
+         std::signal(SIGTERM, on_stop_signal) != SIG_ERR;
 }
 #endif
 
@@ -517,7 +519,11 @@ int main(int argc, char** argv) {
   // also ends in the ordered shutdown (run() sees the flag at once).
   ShutdownDoneGuard shutdown_done;
   if (realtime) {
-    install_stop_handler();
+    if (!install_stop_handler()) {
+      std::cerr << "ERROR itu: cannot install the Ctrl+C / console stop handler; refusing to "
+                   "run (no ordered shutdown on Ctrl+C)\n";
+      return 1;
+    }
     shutdown_done.active = true;
   }
   opt.feedback_zeros = feedback == "zeros";

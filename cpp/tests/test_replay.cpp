@@ -210,6 +210,53 @@ TEST(Replay, HeaderAfterFirstLineIsMalformed) {
   EXPECT_EQ(d.stats.frames, 1u);
 }
 
+// Code review #3: event / gap times far outside the frames' range are malformed.
+TEST(Replay, EventAndGapTimesOutsideTheFrameWindowAreMalformed) {
+  test_support::LogCapture logs;
+  std::string text = frame_line(0.0) + frame_line(1.0);
+  text += R"({"event": "estop", "pressed": true, "t": 1e300})" "\n";
+  text += R"({"event": "estop", "pressed": true, "t": 1.7e9})" "\n";   // epoch in a 0-based file
+  text += R"({"event": "deadman", "pressed": true, "t": -60.5})" "\n";
+  text += R"({"event": "gap", "t": 0.5, "duration_s": 1e300})" "\n";
+  text += R"({"event": "deadman", "pressed": true, "t": -59.0})" "\n";  // inside: kept
+  text += R"({"event": "reset", "pressed": true, "t": 61.0})" "\n";     // last + 60: kept
+  text += R"({"event": "gap", "t": 2.0, "duration_s": 3.0})" "\n";      // kept
+  const ReplayData d = parse(text);
+  EXPECT_EQ(d.stats.malformed, 4u);
+  EXPECT_EQ(d.stats.events, 2u);
+  EXPECT_EQ(d.stats.gaps, 1u);
+  EXPECT_EQ(d.stats.frames, 2u);
+  std::size_t events = 0, gaps = 0;
+  for (const auto& it : d.items) {
+    if (it.kind == Kind::Event) ++events;
+    if (it.kind == Kind::Gap) ++gaps;
+    EXPECT_LE(std::abs(it.t), 61.0);
+  }
+  EXPECT_EQ(events, 2u);
+  EXPECT_EQ(gaps, 1u);
+  EXPECT_EQ(logs.count(LogLevel::Warn, "outside the frames' time range"), 1);
+}
+
+// Code review #6: unsigned JSON ids are read as unsigned (no wrapping signed
+// read); the shared rule 0 <= frame_id < 2^63 (replay_io.py, replay_vectors.json
+// explicit_frame_id_bad_is_malformed) still applies.
+TEST(Replay, FrameIdUnsignedReadKeepsTheSharedInt64Bound) {
+  std::string text =
+      R"({"timestamp": 0.0, "frame_id": 9223372036854775807, "keypoints": {}, "confidence": {}})"
+      "\n"
+      R"({"timestamp": 1.0, "frame_id": 9223372036854775808, "keypoints": {}, "confidence": {}})"
+      "\n"
+      R"({"timestamp": 2.0, "frame_id": 18446744073709551615, "keypoints": {}, "confidence": {}})"
+      "\n"
+      R"({"timestamp": 3.0, "frame_id": -1, "keypoints": {}, "confidence": {}})"
+      "\n";
+  const ReplayData d = parse(text);
+  EXPECT_EQ(d.stats.frames, 1u);
+  EXPECT_EQ(d.stats.malformed, 3u);
+  ASSERT_EQ(d.items.size(), 1u);
+  EXPECT_EQ(d.items[0].frame.frame_id, 9223372036854775807ull);
+}
+
 TEST(Replay, MalformedLinesSkippedCountedAndLimited) {
   test_support::LogCapture logs;
   const std::vector<std::string> bad = {

@@ -115,6 +115,58 @@ TEST(ControlPipeline, CalibThenCmdStageSequenceAndSafetyCalls) {
   EXPECT_EQ(fx.spy.calls, want);
 }
 
+// IPC N2: a new source session resets the smoother and filter references.
+// A (long history) and B (calibration only) share the calibration frames; after
+// on_new_session both must produce bit-identical output, while C (history, no
+// reset) differs, so the comparison discriminates.
+TEST(ControlPipeline, NewSessionResetsSmootherAndFilterAndCarriesCalibration) {
+  LogCapture logs;
+  const ReplayData d = load_replay(kRepo + "/tests/fixtures/arm_circle.jsonl");
+  std::vector<SkeletonFrame> fr;
+  for (const auto& it : d.items)
+    if (it.kind == ReplayItem::Kind::Frame) fr.push_back(it.frame.frame);
+  ASSERT_GE(fr.size(), 75u);
+  Fixture a, b, c;
+  for (std::size_t k = 0; k < 30; ++k)
+    for (Fixture* fx : {&a, &b, &c}) fx->pipe.on_frame(fr[k], fr[k].timestamp, std::nullopt);
+  for (std::size_t k = 30; k < 60; ++k)
+    for (Fixture* fx : {&a, &c}) fx->pipe.on_frame(fr[k], fr[k].timestamp, std::nullopt);
+  ASSERT_TRUE(a.pipe.calibration());
+  a.pipe.on_new_session(false);
+  b.pipe.on_new_session(false);
+  EXPECT_TRUE(a.pipe.calibration()) << "calibration is carried over by default";
+  EXPECT_EQ(logs.count(LogLevel::Warn, "calibration carried over"), 2);
+  bool c_differs = false;
+  for (std::size_t k = 60; k < 75; ++k) {
+    SCOPED_TRACE("frame " + std::to_string(k));
+    const StepResult ra = a.pipe.on_frame(fr[k], fr[k].timestamp, std::nullopt);
+    const StepResult rb = b.pipe.on_frame(fr[k], fr[k].timestamp, std::nullopt);
+    const StepResult rc = c.pipe.on_frame(fr[k], fr[k].timestamp, std::nullopt);
+    ASSERT_EQ(ra.stage, Stage::Cmd);
+    ASSERT_EQ(rb.stage, Stage::Cmd);
+    ASSERT_EQ(rc.stage, Stage::Cmd);
+    EXPECT_EQ(*ra.raw, *rb.raw);
+    EXPECT_EQ(ra.filtered->positions, rb.filtered->positions);
+    if (ra.filtered->positions != rc.filtered->positions) c_differs = true;
+  }
+  EXPECT_TRUE(c_differs) << "without the reset the history would show";
+}
+
+TEST(ControlPipeline, NewSessionCanRequireRecalibration) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  ASSERT_EQ(fx.run_until_cmd(frames, 30).stage, Stage::Cmd);
+  fx.pipe.on_new_session(true);
+  EXPECT_FALSE(fx.pipe.calibration());
+  EXPECT_EQ(logs.count(LogLevel::Warn, "recalibrating"), 1);
+  for (std::size_t k = 0; k < 30; ++k) {
+    const StepResult r = fx.pipe.on_frame(frames[k], 10.0 + frames[k].timestamp, std::nullopt);
+    EXPECT_EQ(r.stage, k < 29 ? Stage::Calib : Stage::Cmd) << k;
+  }
+  EXPECT_TRUE(fx.pipe.calibration());
+}
+
 TEST(ControlPipeline, NoBodyNotesAliveAndIsNotUsable) {
   Fixture fx;
   const StepResult r = fx.pipe.on_frame(std::nullopt, 0.05, std::nullopt);
@@ -262,6 +314,12 @@ TEST(ControlPipelineConfig, CycleDtIsSlowerOfLoopAndCamera) {
   EXPECT_EQ(cyc("{main: {loop_rate_hz: 60}, tracker: {realsense: {fps: 0}}}"), 1.0 / 60.0);
   EXPECT_EQ(cyc("{main: {loop_rate_hz: 20}, tracker: {realsense: {fps: 30}}}"), 1.0 / 20.0);
   EXPECT_EQ(cyc("{}"), 1.0 / 60.0);
+  // Code review #5: 0 Hz -> inf dt would disable the watchdog; reject.
+  for (const char* bad : {"{main: {loop_rate_hz: 0}}", "{main: {loop_rate_hz: -30}}",
+                          "{main: {loop_rate_hz: .inf}}", "{main: {loop_rate_hz: .nan}}"}) {
+    SCOPED_TRACE(bad);
+    EXPECT_THROW(cyc(bad), std::invalid_argument);
+  }
 }
 
 TEST(ControlPipelineConfig, BuildSafetyConfigFromRepoConfig) {

@@ -69,6 +69,14 @@ class FilterAndLimiter {
 
   JointCommand operator()(const JointMap& raw_positions, double timestamp,
                           double source_frame_ts);
+  // Forget every per-joint reference (OneEuro state, last output, velocity
+  // references, warning state): the next call starts like a fresh filter.
+  void reset() {
+    filters_.clear();
+    last_.reset();
+    prev_.clear();
+    velocity_warned_.clear();
+  }
 
  private:
   OneEuroFilter& filter_for(const std::string& joint);

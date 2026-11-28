@@ -135,7 +135,15 @@ double numpy_mean_confidence(const SkeletonFrame& frame) {
 
 // ------------------------------------------------------------------ config
 double default_loop_dt(const YAML::Node& cfg) {
-  return 1.0 / get_double_or(child(cfg, "main"), "loop_rate_hz", 60.0, "main.loop_rate_hz");
+  const double hz = get_double_or(child(cfg, "main"), "loop_rate_hz", 60.0, "main.loop_rate_hz");
+  // 0 -> dt = inf would disable the watchdog and make the frame wait unbounded.
+  if (!(std::isfinite(hz) && hz > 0.0)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "main.loop_rate_hz must be finite and > 0, got " << hz;
+    throw std::invalid_argument(o.str());
+  }
+  return 1.0 / hz;
 }
 
 double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt) {
@@ -144,7 +152,14 @@ double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt) {
   const double cam_fps = get_double_or(child(child(cfg, "tracker"), "realsense"), "fps", 0.0,
                                        "tracker.realsense.fps");
   const double frame_dt = cam_fps > 0.0 ? 1.0 / cam_fps : loop_dt;
-  return std::max(loop_dt, frame_dt);
+  const double cycle_dt = std::max(loop_dt, frame_dt);
+  if (!(std::isfinite(cycle_dt) && cycle_dt > 0.0)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "cycle_dt must be finite and > 0, got " << cycle_dt;
+    throw std::invalid_argument(o.str());
+  }
+  return cycle_dt;
 }
 
 std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle_dt) {
@@ -281,6 +296,22 @@ ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safe
   if (!(std::isfinite(cfg_.source_timeout_s) && cfg_.source_timeout_s > 0.0) ||
       !(std::isfinite(cfg_.source_estop_s) && cfg_.source_estop_s >= cfg_.source_timeout_s))
     throw std::invalid_argument("ControlPipeline: invalid source_timeout_s / source_estop_s");
+}
+
+void ControlPipeline::on_new_session(bool require_recalibration) {
+  smoother_.reset();
+  filter_.reset();
+  if (require_recalibration) {
+    calibration_.reset();
+    collector_ = CalibrationCollector(cfg_.calibration_frames);
+    log_message(LogLevel::Warn, "new source session: smoother/filter reset, recalibrating");
+  } else if (calibration_) {
+    log_message(LogLevel::Warn, "new source session: smoother/filter reset, calibration carried "
+                                "over from the previous session");
+  } else {
+    collector_ = CalibrationCollector(cfg_.calibration_frames);
+    log_message(LogLevel::Warn, "new source session: smoother/filter reset, calibration restarts");
+  }
 }
 
 std::optional<double> ControlPipeline::next_source_deadline(double now) const {

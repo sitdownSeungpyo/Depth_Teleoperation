@@ -145,10 +145,12 @@ void AppRunner::start() {
 }
 
 void AppRunner::stop() {
+  // Before the lifecycle mutex: a hook calling stop() must get the error, not
+  // block on the mutex its own thread's stop()er may hold while joining it.
+  if (control_id_.load() == std::this_thread::get_id())
+    throw std::logic_error("AppRunner::stop called from the control thread");
   std::lock_guard<std::mutex> lk(lifecycle_mtx_);
   if (stopped_) return;
-  if (control_.joinable() && control_.get_id() == std::this_thread::get_id())
-    throw std::logic_error("AppRunner::stop called from the control thread");
   stopped_ = true;
   // 1. stop flag; 2. join control (the source is still running).
   stop_flag_.store(true);
@@ -263,6 +265,7 @@ void AppRunner::finish(StopReason reason, std::string error) {
 }
 
 void AppRunner::control_main() {
+  control_id_.store(std::this_thread::get_id());
   try {
     control_loop();
   } catch (const std::exception& e) {
@@ -331,6 +334,9 @@ void AppRunner::control_loop() {
     if (!item && config_.stop_at_end_of_source && source_->state() == SourceState::Stopped) {
       item = source_->next_frame(0.0);  // the last frame may land after the timeout
       if (!item) {
+        // Trailing events (e.g. an estop after the last frame) were pushed
+        // before Stopped: apply them before ending (lockstep parity).
+        for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
         finish(StopReason::EndOfSource);
         return;
       }
@@ -339,6 +345,13 @@ void AppRunner::control_loop() {
     const double now = perf_now_seconds();
     if (pipeline_->on_source_timeout(now)) ++timeouts_;
     if (!item) continue;
+    // A new source session never inherits the previous one's smoother/filter
+    // state. Checked before every frame (a frame of session N+1 can only arrive
+    // after session_id() became N+1).
+    if (const std::uint64_t sid = source_->session_id(); sid != seen_session_) {
+      if (seen_session_ != 0) pipeline_->on_new_session(config_.recalibrate_on_new_session);
+      seen_session_ = sid;
+    }
     std::optional<SkeletonFrame> frame;
     if (!item->no_body) frame = std::move(item->frame);
     const auto& g = item->gravity_up ? item->gravity_up : gravity_cfg_;

@@ -16,6 +16,9 @@
 //   * event t is on the raw frame-timestamp base; every item is rebased by the
 //     first accepted frame's timestamp. Merge: time order, events (and gaps)
 //     before frames on equal time, otherwise file order.
+//   * event/gap time window: t < first frame - 60 s, or t (gap: t + duration_s)
+//     > last frame + 60 s -> malformed (counted, dropped). C++-only so far; the
+//     Python reader must follow (APP_LOOP_AND_IPC.md §2.2).
 #pragma once
 
 #include "itu/event_fifo.hpp"
@@ -50,6 +53,12 @@ struct ReplayHeader {
   std::string hand_backend;
   std::optional<double> fps;
 };
+
+// Event / gap times must lie within the accepted frames' time range +- this.
+inline constexpr double kReplayEventWindowS = 60.0;
+// Realtime pacing: item offsets are clamped to this before duration_cast
+// (a conversion guard only; ~116 days).
+inline constexpr double kMaxPaceOffsetS = 1.0e7;
 
 struct ReplayStats {
   std::size_t data_lines = 0;  // non-blank lines excluding the header

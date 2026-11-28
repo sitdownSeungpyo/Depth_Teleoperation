@@ -461,15 +461,27 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   | Connecting | valid HELLO → HELLO_ACK | Loading | — |
   | Loading | READY | Ready | — |
   | Connecting/Loading | process exits (crash, `exit_during_load`) | Lost | yes |
-  | Connecting/Loading | READY deadline, no rejected HELLO | Lost | **no** (nothing commanded) |
-  | Connecting | READY deadline or process exit after only rejected HELLOs | Stopped | no (config bug, no respawn) |
+  | Connecting/Loading | READY deadline, no valid HELLO from our sidecar (stray clients' bad HELLOs are only counted) | Lost | **no** (nothing commanded) |
+  | Connecting | READY deadline or process exit after a rejected HELLO **whose pid is our spawned process or in its job** (`Child::owns`) | Stopped | no (config bug, no respawn) |
   | Ready | EOF/RST, process exit, no HEARTBEAT for `heartbeat_timeout_s`, protocol error (magic, reserved, type, size, seq, JSON, RESULT for an unsent frame, duplicate READY), fatal ERROR, BYE, send failure/timeout | Lost | yes |
   | Lost | `request_respawn()` (operator reset edge in AppRunner) | Connecting | — |
   | any | `stop()` | Stopped | no |
 
-  The handler runs first (E-stop latched before cleanup); `state()` turns Lost only
-  after the job is empty (launcher **and** the interpreter pid from HELLO — a venv
-  `python.exe` is a launcher; that pid is opened at HELLO and killed/waited too).
+  The handler runs first (E-stop latched before cleanup), then `state()` turns Lost
+  **at once** (review N3; it used to wait for the process cleanup, up to ~6 s, during
+  which a reset could not respawn). The cleanup (job kill: launcher **and** the
+  interpreter pid from HELLO — a venv `python.exe` is a launcher; that pid is opened at
+  HELLO and killed/waited too) follows on the supervisor thread; a `request_respawn()`
+  meanwhile is queued (logged "queued until the previous sidecar is gone") and the new
+  session is spawned only after the old job is empty. So a Lost source may briefly still
+  have a dying sidecar. Pending connections (≤ 8): when full, the oldest one that has
+  sent nothing is evicted (else the oldest); listen backlog 64 (review N4).
+- New session (review N2): when the control thread sees `session_id()` change (before
+  the next frame), `ControlPipeline::on_new_session` resets the keypoint smoother and
+  the joint filter's per-joint references (the safety slew limiter still bounds the
+  output from the held pose); the D8 hold pose and timer are kept. The calibration is
+  carried over (logged) unless `AppConfig::recalibrate_on_new_session` (default false;
+  no CLI flag yet). C++-only (Python TeleopStep has no sessions).
 - `AppRunner` wiring: `FrameSource::set_session_loss_handler` →
   `trigger_estop("sidecar session lost: <reason>")`; on a reset press edge it calls
   `reset_estop()` and, if the source is Lost, `request_respawn()` (also when the reset
@@ -479,19 +491,25 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   re-latched ("source lost") on the next wake-up until frames flow again; the
   respawn tests use a large `source_estop_s`.
 - RESULT → `FrameItem` (P5.2 bridge until the P5.5 assembler): `ok` + `camera3d_model`
-  → `SkeletonFrame` keypoints 1:1 (null → NaN; a non-finite keypoint gets confidence 0,
-  logged ≤ 1/s), timestamp = our capture time of that frame_id; `pixel2d` /
+  → `SkeletonFrame` keypoints 1:1 (null → NaN), sanitised at this trust boundary
+  (`camera3d_body_to_frame`, review N1): a non-finite coordinate, or a finite one with
+  |x|,|y|,|z| > `ipc.max_keypoint_abs_m` (default 10 m; coordinates → NaN), gives
+  confidence 0; a non-finite confidence → 0, a finite one is clamped to [0, 1] (one
+  absurd confidence could otherwise mask zeroed keypoints in `mean_confidence` and keep
+  the tracking-loss ramp from starting). Each kind logged ≤ 1/s; timestamp = our
+  capture time of that frame_id; `pixel2d` /
   `world3d_hip` → `no_body` (logged ≤ 1/s); `no_body` / `error` → `no_body`; `dropped`
   → credit only. The fake sends the replay's keypoints as they are (incl. neck/torso),
   so the §4.5 "no synthetic neck/torso" rule is only enforced from P5.5.
 - Config (all optional; none are in `config/*.yaml` yet): `ipc.ready_timeout_s` (60),
   `ipc.heartbeat_timeout_s` (1.0), `ipc.heartbeat_ms` (200), `ipc.max_in_flight` (2),
-  `ipc.max_result_age_s` (0.100, provisional until P5.7); image size / fps from
+  `ipc.max_result_age_s` (0.100, provisional until P5.7), `ipc.max_keypoint_abs_m`
+  (10.0); image size / fps from
   `camera.color_resolution` / `camera.fps`. `IpcSourceConfig` also has
   `hello_timeout_s` 5, `drain_s` 0.5, `exit_wait_s` 2, `send_timeout_s` 0.5 (code only).
 - Stats (`IpcFrameSource::stats()`): sessions, frames_submitted, drop_tx, frames_sent,
   results (ok / no_body / error / dropped), delivered, stale, late, nonfinite_keypoints,
-  unsupported_kind, rejected_hellos, heartbeats_rx, in_flight, max_in_flight_seen,
+  out_of_range_keypoints, clamped_confidences, unsupported_kind, rejected_hellos, heartbeats_rx, in_flight, max_in_flight_seen,
   last_loss_reason. A ≥ 50 % stale share over 1 s logs "sidecar too slow: p95 infer …".
 - **App**: `itu_replay --realtime --source ipc --sidecar-cmd "<python> -m itu_sidecar
   --fake-from tests/fixtures/arm_circle.jsonl" --config config/default.yaml

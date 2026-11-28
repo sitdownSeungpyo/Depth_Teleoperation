@@ -85,8 +85,18 @@ bool parse_frame(const json& obj, std::uint64_t default_id, ReplayItem& item) {
   FrameItem& fi = item.frame;
   fi.frame_id = default_id;
   if (const auto it = obj.find("frame_id"); it != obj.end()) {
-    if (!it->is_number_integer() || it->get<long long>() < 0) return false;
-    fi.frame_id = it->get<std::uint64_t>();
+    // Shared reader rule (§2.2 vectors, replay_io.py): 0 <= frame_id < 2^63.
+    // Unsigned first, so an id >= 2^63 is rejected explicitly instead of via a
+    // wrapping signed read.
+    if (it->is_number_unsigned()) {
+      const std::uint64_t id = it->get<std::uint64_t>();
+      if (id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return false;
+      fi.frame_id = id;
+    } else if (it->is_number_integer() && it->get<std::int64_t>() >= 0) {
+      fi.frame_id = static_cast<std::uint64_t>(it->get<std::int64_t>());
+    } else {
+      return false;
+    }
   }
   for (const auto& [name, v] : kp->items()) {
     Eigen::Vector3d p;
@@ -207,11 +217,43 @@ ReplayData parse_replay(std::istream& in) {
 
   if (out.stats.frames == 0) throw ReplayError("replay: no frames");
 
+  double last_frame_ts = 0.0;
+  bool first = true;
   for (const auto& it : parsed) {
-    if (it.kind == ReplayItem::Kind::Frame) {
-      out.first_ts = it.raw_t;
-      break;
+    if (it.kind != ReplayItem::Kind::Frame) continue;
+    if (first) out.first_ts = it.raw_t;
+    first = false;
+    last_frame_ts = it.raw_t;
+  }
+  // Event / gap time window (doc §2.2): an event or gap whose t lies more than
+  // kReplayEventWindowS before the first or after the last accepted frame (or a
+  // gap ending past that) is malformed (counted, dropped) — e.g. an epoch t in
+  // a 0-based file, or 1e300, which would overflow the realtime pacing and
+  // stall the lockstep tick loop.
+  {
+    const double lo = out.first_ts - kReplayEventWindowS;
+    const double hi = last_frame_ts + kReplayEventWindowS;
+    std::size_t dropped = 0;
+    std::vector<ReplayItem> kept;
+    kept.reserve(parsed.size());
+    for (auto& it : parsed) {
+      if (it.kind != ReplayItem::Kind::Frame) {
+        const double end = it.raw_t + (it.kind == ReplayItem::Kind::Gap ? it.gap_duration_s : 0.0);
+        if (!(it.raw_t >= lo && end <= hi)) {
+          ++dropped;
+          ++out.stats.malformed;
+          if (it.kind == ReplayItem::Kind::Gap) --out.stats.gaps; else --out.stats.events;
+          continue;
+        }
+      }
+      kept.push_back(std::move(it));
     }
+    if (dropped > 0)
+      log_message(LogLevel::Warn, "replay: " + std::to_string(dropped) +
+                                      " event/gap line(s) outside the frames' time range +- " +
+                                      std::to_string(static_cast<int>(kReplayEventWindowS)) +
+                                      " s (malformed, dropped)");
+    parsed = std::move(kept);
   }
   // Time order; on equal raw time events/gaps before frames; else file order.
   std::stable_sort(parsed.begin(), parsed.end(), [](const ReplayItem& a, const ReplayItem& b) {
@@ -295,8 +337,11 @@ void ReplaySource::pace_loop() {
       const double shift = static_cast<double>(k) * period;
       for (const ReplayItem& it : data_.items) {
         const double t = it.t + shift;
+        // Clamp before duration_cast (a huge double -> int64 ticks is UB). The
+        // parser already bounds item times; this only guards the conversion.
+        const double t_s = std::isfinite(t) ? std::clamp(t, 0.0, kMaxPaceOffsetS) : 0.0;
         const auto due = base + std::chrono::duration_cast<clock::duration>(
-                                    std::chrono::duration<double>(std::max(0.0, t)));
+                                    std::chrono::duration<double>(t_s));
         {
           std::unique_lock<std::mutex> lk(pace_mtx_);
           if (pace_cv_.wait_until(lk, due, [this] { return pace_stop_; })) return;
