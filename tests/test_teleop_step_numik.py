@@ -201,7 +201,7 @@ def test_nonfinite_ik_output_is_nan_hold(cfg: dict[str, Any], frames: list[Skele
     assert spy.calls == [("note_alive",)] and step._last_filtered is None
 
 
-def test_degenerate_arms_are_skipped_then_retarget_err(
+def test_degenerate_arms_are_skipped_then_no_arms(
     cfg: dict[str, Any], frames: list[SkeletonFrame]
 ) -> None:
     # One arm degenerate (None): the other still commands.
@@ -210,13 +210,126 @@ def test_degenerate_arms_are_skipped_then_retarget_err(
     step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=fake)  # type: ignore[arg-type]
     res = step.on_frame(frames[0], now=0.0, gravity_up=_gravity(cfg))
     assert res.stage == "cmd" and set(res.raw_targets) == {"r_elbow"}
-    # Both degenerate: usable (refreshes the D8 timer) but nothing commanded.
+    # Both degenerate: no_arms, NOT usable (the D8 timer keeps counting).
     fake2 = FakeModel(None)
     spy2 = SpySafety()
     step2 = TeleopStep(cfg, spy2, cycle_dt=DT, mode="numik", robot_model=fake2)  # type: ignore[arg-type]
+    step2.start(0.25)
     res = step2.on_frame(frames[0], now=0.5, gravity_up=_gravity(cfg))
-    assert res.stage == "retarget_err" and res.filtered is None
-    assert spy2.calls == [("note_alive",)] and step2._last_usable_t == 0.5
+    assert res.stage == "no_arms" and res.filtered is None
+    assert spy2.calls == [("note_alive",)] and step2._last_usable_t == 0.25
+
+
+def _occluded(f: SkeletonFrame) -> SkeletonFrame:
+    """Torso visible, both arms gone (elbows + wrists absent)."""
+    keep = {k: v for k, v in f.keypoints.items() if "elbow" not in k and "wrist" not in k}
+    return SkeletonFrame(
+        timestamp=f.timestamp, keypoints=keep,
+        confidence={k: c for k, c in f.confidence.items() if k in keep},
+    )
+
+
+def _real_safety(cfg: dict[str, Any]) -> tuple[Any, Any, Any]:
+    from core.safety import SafetyLayer
+    from core.teleop_step import build_safety_config
+
+    pub = replay_io.CapturePublisher(None)
+    vclock = replay_io.VirtualClock(0.0)
+    safety = SafetyLayer(
+        publisher=pub,
+        config=replace(build_safety_config(cfg, DT, False), watchdog_thread=False),
+        clock=vclock.now,
+    )
+    return safety, pub, vclock
+
+
+def test_sustained_arm_occlusion_ramps_and_estops_via_d8(
+    cfg: dict[str, Any], frames: list[SkeletonFrame]
+) -> None:
+    """F1: torso tracked but no arm for 3.5 s -> conf-0 from 66.7 ms, ramp, E-stop at 3 s."""
+    safety, pub, vclock = _real_safety(cfg)
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik")
+    g = _gravity(cfg)
+    safety.start()
+    step.start(0.0)
+    try:
+        n_cmd = 10
+        for k in range(n_cmd):
+            vclock.t = k * DT
+            assert step.on_frame(frames[k], now=vclock.t, gravity_up=g).stage == "cmd"
+            assert step.on_source_timeout(vclock.t) is None
+        t_last = (n_cmd - 1) * DT
+        first_lost = ramp_at = estop_at = None
+        k = n_cmd
+        while k * DT <= t_last + 3.5:
+            t = vclock.t = k * DT
+            res = step.on_frame(_occluded(frames[k % len(frames)]), now=t, gravity_up=g)
+            assert res.stage == "no_arms"
+            lost = step.on_source_timeout(t)
+            if lost is not None and first_lost is None:
+                first_lost = t
+            st = safety.debug_state()
+            if st["ramping"] and ramp_at is None:
+                ramp_at = t
+            if st["estopped"] and estop_at is None:
+                estop_at = t
+            k += 1
+    finally:
+        safety.stop()
+    assert first_lost is not None and first_lost - t_last >= step.source_timeout_s
+    assert first_lost - t_last <= step.source_timeout_s + DT + 1e-9  # tick granularity
+    assert ramp_at is not None and ramp_at > first_lost
+    assert estop_at is not None and estop_at - t_last >= step.source_estop_s
+    assert estop_at - t_last <= step.source_estop_s + DT + 1e-9
+
+
+def test_one_arm_then_loss_ramps_both_arms(cfg: dict[str, Any], frames: list[SkeletonFrame]) -> None:
+    """F2: the D8 hold pose is the per-joint union, so an arm missing from the
+    last cmd still ramps to safe_pose."""
+    phase = {"both": True}
+
+    def answer(side: str) -> dict[str, float] | None:
+        if side == "left" and not phase["both"]:
+            return None
+        p = side[0]
+        return {f"{p}_shoulder_pitch_joint": 0.4, f"{p}_elbow_joint": 0.8}
+
+    fake = FakeModel(answer)
+    safety, pub, vclock = _real_safety(cfg)
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", robot_model=fake)  # type: ignore[arg-type]
+    g = _gravity(cfg)
+    safety.start()
+    try:
+        for k in range(15):
+            phase["both"] = k < 10
+            vclock.t = k * DT
+            res = step.on_frame(frames[k], now=vclock.t, gravity_up=g)
+            assert res.stage == "cmd"
+        assert set(res.filtered.positions) == {"r_shoulder_pitch", "r_elbow"}  # last cmd: right only
+        held = step._last_filtered.positions
+        assert set(held) == {"r_shoulder_pitch", "r_elbow", "l_shoulder_pitch", "l_elbow"}
+        t = 14 * DT
+        while t < 14 * DT + 2.9:  # no frames: grace 0.5 s + ramp 1.5 s, before the 3 s E-stop
+            t += DT
+            vclock.t = t
+            step.on_source_timeout(t)
+    finally:
+        safety.stop()
+    safe = cfg["safety"]["safe_pose"]
+    last = pub.sent[-1].positions
+    for j in ("r_shoulder_pitch", "r_elbow", "l_shoulder_pitch", "l_elbow"):
+        assert last[j] == pytest.approx(float(safe[j]), abs=1e-9), j
+
+
+def test_mode_a_hold_pose_is_union_of_filtered(cfg: dict[str, Any]) -> None:
+    """F2, Mode A: same bookkeeping (analytic retarget can drop a failed arm)."""
+    spy = SpySafety()
+    step = TeleopStep(cfg, spy, cycle_dt=DT)  # type: ignore[arg-type]
+    step._remember_filtered(JointCommand(1.0, {"r_elbow": 0.1, "l_elbow": 0.2}, source_frame_ts=1.0))
+    step._remember_filtered(JointCommand(1.1, {"r_elbow": 0.3}, source_frame_ts=1.1))
+    step._last_usable_t = 1.1
+    assert step.on_source_timeout(1.2).stage == "source_lost"
+    assert spy.calls == [("update", {"r_elbow": 0.3, "l_elbow": 0.2})]
 
 
 def test_ik_nonconvergence_is_best_effort_and_finite(

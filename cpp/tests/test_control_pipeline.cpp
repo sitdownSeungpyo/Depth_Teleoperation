@@ -270,6 +270,7 @@ TEST(ControlPipeline, StageNames) {
   EXPECT_STREQ(to_string(Stage::Cmd), "cmd");
   EXPECT_STREQ(to_string(Stage::SourceLost), "source_lost");
   EXPECT_STREQ(to_string(Stage::NanHold), "nan_hold");
+  EXPECT_STREQ(to_string(Stage::NoArms), "no_arms");
 }
 
 TEST(ControlPipeline, NumpyMeanConfidenceIsPairwiseLikeNumpy) {

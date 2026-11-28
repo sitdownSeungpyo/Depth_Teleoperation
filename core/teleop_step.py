@@ -139,7 +139,8 @@ def build_safety_config(
 
 
 Stage = Literal[
-    "align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost", "nan_hold"
+    "align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost", "nan_hold",
+    "no_arms",
 ]
 
 
@@ -171,17 +172,20 @@ class TeleopStep:
     or ``safety.note_alive`` (every other stage) itself. The caller still runs
     ``safety.watchdog_tick()`` after a ``cmd`` step, as ``app/main.py`` did.
 
-    Source loss (D8, APP_LOOP_AND_IPC.md §5.5): the caller calls
+    Source loss (D8, APP_LOOP_AND_IPC.md §5.5; the hold pose is the per-joint
+    union of all filtered commands): the caller calls
     ``on_source_timeout(now)`` on every tick / control wake-up. Usable frames are
     stages ``calib``, ``cmd`` and ``retarget_err``; ``no_body``, ``align_err``,
-    ``nan_hold`` (non-finite joint targets) and no frame at all are not. ``start(now)`` sets the "time of start" the
+    ``nan_hold`` (non-finite joint targets), ``no_arms`` (Mode N) and no frame at
+    all are not. ``start(now)`` sets the "time of start" the
     rule counts from (default 0.0, the lockstep virtual clock origin).
 
     Mode N: no calibration (direction-based IK), so the stages are ``no_body``,
     ``align_err``, ``nan_hold`` (a non-finite shoulder/elbow/wrist keypoint of
     either arm, checked BEFORE the solver so MuJoCo never sees NaN, or a
-    non-finite IK result), ``retarget_err`` (no arm solvable: keypoint missing /
-    all-zero or a degenerate direction) and ``cmd``. The DLS IK never fails on
+    non-finite IK result), ``no_arms`` (torso aligned but no arm solvable:
+    keypoint missing / all-zero or a degenerate direction — NOT usable, so a
+    sustained arm occlusion ramps and E-stops through D8) and ``cmd``. The DLS IK never fails on
     finite input: on non-convergence it returns its last iterate clamped to the
     joint limits (core/numik.py), which is forwarded like any other result.
     ``robot_model`` (tests) replaces the one built from ``cfg["robot"]``.
@@ -273,6 +277,16 @@ class TeleopStep:
             if deadline > now:
                 return deadline
         return None
+
+    def _remember_filtered(self, cmd: JointCommand) -> None:
+        """D8 hold pose = per-joint UNION of every filtered command so far (latest
+        value per joint), so a joint missing from the last cmd (one arm dropped)
+        still ramps to safe_pose on source loss."""
+        prev = self._last_filtered
+        positions = dict(cmd.positions) if prev is None else {**prev.positions, **cmd.positions}
+        self._last_filtered = JointCommand(
+            timestamp=cmd.timestamp, positions=positions, source_frame_ts=cmd.source_frame_ts
+        )
 
     def on_source_timeout(self, now: float) -> StepResult | None:
         """D8 rule (§5.5). None while a usable frame arrived < source_timeout_s ago.
@@ -393,7 +407,7 @@ class TeleopStep:
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         safety.update(cmd, mean_confidence=mean_conf)
-        self._last_filtered = cmd
+        self._remember_filtered(cmd)
         self._last_usable_t = now
         return StepResult(
             "cmd", joint_targets, cmd, mean_conf,
@@ -453,16 +467,15 @@ class TeleopStep:
             return StepResult("nan_hold", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
         if not joint_targets:
-            log.warning("numik skipped frame: no arm solvable")
+            # Unusable (unlike Mode A's one-off retarget_err): an occluded pair of
+            # arms must not hold the pose forever — D8 ramps and E-stops.
+            log.warning("numik skipped frame: no arm solvable (no_arms)")
             safety.note_alive()
-            self._last_usable_t = now
-            return StepResult(
-                "retarget_err", None, None, mean_conf, smoothed=frame, aligned=aligned
-            )
+            return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         safety.update(cmd, mean_confidence=mean_conf)
-        self._last_filtered = cmd
+        self._remember_filtered(cmd)
         self._last_usable_t = now
         self.ik_seed.update(cmd.positions)  # next frame warm-starts from the filtered pose
         return StepResult("cmd", joint_targets, cmd, mean_conf, smoothed=frame, aligned=aligned)

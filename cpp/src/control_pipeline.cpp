@@ -128,6 +128,7 @@ const char* to_string(StepResult::Stage s) {
     case StepResult::Stage::Cmd: return "cmd";
     case StepResult::Stage::SourceLost: return "source_lost";
     case StepResult::Stage::NanHold: return "nan_hold";
+    case StepResult::Stage::NoArms: return "no_arms";
   }
   return "?";
 }
@@ -354,6 +355,15 @@ std::optional<double> ControlPipeline::next_source_deadline(double now) const {
   return std::nullopt;
 }
 
+void ControlPipeline::remember_filtered(const JointCommand& cmd) {
+  JointCommand held = cmd;
+  if (last_filtered_) {
+    held.positions = last_filtered_->positions;
+    for (const auto& [j, v] : cmd.positions) held.positions[j] = v;
+  }
+  last_filtered_ = std::move(held);
+}
+
 std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   const double lost_for = now - last_usable_t_;
   if (lost_for < cfg_.source_timeout_s) return std::nullopt;
@@ -455,7 +465,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   safety_->update(cmd, res.mean_confidence);
-  last_filtered_ = cmd;
+  remember_filtered(cmd);
   last_usable_t_ = now;
   res.stage = StepResult::Stage::Cmd;
   res.raw = std::move(targets);
@@ -509,16 +519,17 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
     return res;
   }
   if (targets.empty()) {
-    log_message(LogLevel::Warn, "numik skipped frame: no arm solvable");
+    // Unusable (unlike Mode A's one-off retarget_err): an occluded pair of arms
+    // must not hold the pose forever — D8 ramps and E-stops.
+    log_message(LogLevel::Warn, "numik skipped frame: no arm solvable (no_arms)");
     safety_->note_alive();
-    last_usable_t_ = now;
-    res.stage = StepResult::Stage::RetargetErr;
+    res.stage = StepResult::Stage::NoArms;
     return res;
   }
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   safety_->update(cmd, res.mean_confidence);
-  last_filtered_ = cmd;
+  remember_filtered(cmd);
   last_usable_t_ = now;
   for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // next frame warm-starts here
   res.stage = StepResult::Stage::Cmd;

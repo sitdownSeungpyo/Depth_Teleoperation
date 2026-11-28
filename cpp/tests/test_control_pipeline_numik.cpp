@@ -4,8 +4,10 @@
 // non-finite output -> nan_hold) with a fake ArmIkSolver (no MuJoCo), and, with
 // ITU_HAVE_NUMIK, the same coupling on the real RobotModel. Equivalence with
 // the Python reference is ctest e2e.numik.* (run_e2e.py --mode numik).
+#include "itu/capture_publisher.hpp"
 #include "itu/config.hpp"
 #include "itu/control_pipeline.hpp"
+#include "itu/lockstep_driver.hpp"
 #include "itu/replay_source.hpp"
 #ifdef ITU_HAVE_NUMIK
 #include "itu/robot_model.hpp"
@@ -36,9 +38,10 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 class SpySafety : public SafetyCalls {
  public:
-  void update(const JointCommand& c, double) override {
+  void update(const JointCommand& c, double conf) override {
     calls.push_back("update");
     updates.push_back(c);
+    confs.push_back(conf);
   }
   void note_alive() override { calls.push_back("note_alive"); }
   void trigger_estop(const std::string& reason) override {
@@ -46,6 +49,7 @@ class SpySafety : public SafetyCalls {
   }
   std::vector<std::string> calls;
   std::vector<JointCommand> updates;
+  std::vector<double> confs;
 };
 
 class FakeSolver final : public ArmIkSolver {
@@ -174,7 +178,7 @@ TEST(ControlPipelineNumik, NonFiniteSolverOutputIsNanHold) {
   EXPECT_TRUE(pipe.ik_seed().empty());
 }
 
-TEST(ControlPipelineNumik, DegenerateArmIsSkippedAndNoArmIsRetargetErr) {
+TEST(ControlPipelineNumik, DegenerateArmIsSkippedAndNoArmIsUnusableNoArms) {
   LogCapture logs;
   const auto frames = frames_of("/tests/fixtures/arm_circle.jsonl");
   const auto cfg = ControlPipelineConfig::from_yaml(load_config(kRepo + "/config/default.yaml"));
@@ -195,16 +199,154 @@ TEST(ControlPipelineNumik, DegenerateArmIsSkippedAndNoArmIsRetargetErr) {
   FakeSolver ik;
   ik.answer = [](const std::string&, int) -> std::optional<JointMap> { return std::nullopt; };
   ControlPipeline pipe(cfg, spy, &ik);
-  pipe.start(0.0);
+  pipe.start(4.99);
   const double t = 5.0;
   const StepResult r = pipe.on_frame(frames[0], t, std::nullopt);
-  EXPECT_EQ(r.stage, Stage::RetargetErr);
+  EXPECT_EQ(r.stage, Stage::NoArms);
+  EXPECT_STREQ(to_string(r.stage), "no_arms");
   EXPECT_FALSE(r.filtered);
   EXPECT_EQ(spy.calls, (std::vector<std::string>{"note_alive"}));
   EXPECT_EQ(logs.count(LogLevel::Warn, "no arm solvable"), 1);
-  // Usable (D8 timer refreshed at t, like Mode A's retarget_err).
-  EXPECT_FALSE(pipe.on_source_timeout(t + 0.05));
-  EXPECT_TRUE(pipe.on_source_timeout(t + 0.07));
+  // NOT usable: the D8 timer still counts from start (4.99), not from t.
+  EXPECT_TRUE(pipe.on_source_timeout(4.99 + 0.07));
+}
+
+namespace {
+SkeletonFrame occluded(const SkeletonFrame& f) {  // torso visible, elbows + wrists gone
+  SkeletonFrame o = f;
+  for (const char* k : {"left_elbow", "right_elbow", "left_wrist", "right_wrist"}) {
+    o.keypoints.erase(k);
+    o.confidence.erase(k);
+  }
+  return o;
+}
+}  // namespace
+
+// F1: a sustained arm occlusion (torso tracked) must ramp and E-stop via D8.
+TEST(ControlPipelineNumik, SustainedArmOcclusionTriggersD8RampAndEstop) {
+  LogCapture logs;
+  SpySafety spy;
+  FakeSolver ik;
+  ik.answer = moving;
+  const auto cfg = ControlPipelineConfig::from_yaml(load_config(kRepo + "/config/default.yaml"));
+  ControlPipeline pipe(cfg, spy, &ik);
+  pipe.start(0.0);
+  const auto frames = frames_of("/tests/fixtures/arm_circle.jsonl");
+  constexpr double dt = 1.0 / 30.0;
+  constexpr int n_cmd = 10;
+  for (int k = 0; k < n_cmd; ++k) {
+    ik.frame = k;
+    ASSERT_EQ(pipe.on_frame(frames[k], k * dt, std::nullopt).stage, Stage::Cmd);
+    ASSERT_FALSE(pipe.on_source_timeout(k * dt));
+  }
+  const double t_last = (n_cmd - 1) * dt;
+  const std::size_t n_solves = ik.sides.size();
+  spy.calls.clear();
+  spy.confs.clear();
+  std::optional<double> first_lost, estop_at;
+  for (int k = n_cmd; k * dt <= t_last + 3.5; ++k) {
+    const double t = k * dt;
+    const StepResult r =
+        pipe.on_frame(occluded(frames[static_cast<std::size_t>(k) % frames.size()]), t, std::nullopt);
+    ASSERT_EQ(r.stage, Stage::NoArms) << k;
+    const std::size_t before = spy.calls.size();
+    if (pipe.on_source_timeout(t) && !first_lost) first_lost = t;
+    for (std::size_t c = before; c < spy.calls.size(); ++c)
+      if (spy.calls[c] == "trigger_estop:source lost" && !estop_at) estop_at = t;
+  }
+  EXPECT_EQ(ik.sides.size(), n_solves);  // occluded arms are never solved
+  ASSERT_TRUE(first_lost);
+  EXPECT_GE(*first_lost - t_last, cfg.source_timeout_s);
+  EXPECT_LE(*first_lost - t_last, cfg.source_timeout_s + dt + 1e-9);
+  ASSERT_TRUE(estop_at);
+  EXPECT_GE(*estop_at - t_last, cfg.source_estop_s);
+  EXPECT_LE(*estop_at - t_last, cfg.source_estop_s + dt + 1e-9);
+  // Every D8 update is conf 0 (safety runs grace + ramp on it).
+  ASSERT_FALSE(spy.confs.empty());
+  for (double c : spy.confs) EXPECT_EQ(c, 0.0);
+}
+
+// F2: the D8 hold pose is the per-joint union of every filtered command.
+TEST(ControlPipelineNumik, OneArmThenLossHoldsBothArms) {
+  LogCapture logs;
+  SpySafety spy;
+  FakeSolver ik;
+  ik.answer = [](const std::string& side, int k) -> std::optional<JointMap> {
+    if (side == "left" && k >= 10) return std::nullopt;
+    return moving(side, k);
+  };
+  const auto cfg = ControlPipelineConfig::from_yaml(load_config(kRepo + "/config/default.yaml"));
+  ControlPipeline pipe(cfg, spy, &ik);
+  pipe.start(0.0);
+  const auto frames = frames_of("/tests/fixtures/arm_circle.jsonl");
+  constexpr double dt = 1.0 / 30.0;
+  StepResult r;
+  JointMap left_last;
+  for (int k = 0; k < 15; ++k) {
+    ik.frame = k;
+    r = pipe.on_frame(frames[k], k * dt, std::nullopt);
+    ASSERT_EQ(r.stage, Stage::Cmd);
+    if (k == 9) left_last = r.filtered->positions;
+  }
+  ASSERT_EQ(r.filtered->positions.count("l_elbow"), 0u);  // last cmd: right arm only
+  ASSERT_TRUE(pipe.on_source_timeout(14 * dt + 0.07));
+  const JointMap& held = spy.updates.back().positions;
+  EXPECT_EQ(spy.confs.back(), 0.0);
+  EXPECT_EQ(held.at("r_elbow"), r.filtered->positions.at("r_elbow"));
+  EXPECT_EQ(held.at("l_elbow"), left_last.at("l_elbow"));
+  EXPECT_EQ(held.at("l_shoulder_pitch"), left_last.at("l_shoulder_pitch"));
+  EXPECT_EQ(held.size(), 4u);
+}
+
+// F1 + F2 on the real SafetyLayer: left arm drops, then both arms are occluded
+// (no_arms) -> ramp (both arms reach safe_pose) -> E-stop at 3 s.
+TEST(ControlPipelineNumik, OcclusionAfterOneArmRampsBothArmsToSafePoseThenEstops) {
+  LogCapture logs;
+  const YAML::Node ycfg = load_config(kRepo + "/config/default.yaml");
+  constexpr double dt = 1.0 / 30.0;
+  SafetyConfig scfg = build_safety_config(ycfg, default_loop_dt(ycfg), false, "mock");
+  scfg.watchdog_thread = false;
+  VirtualClock vclock;
+  CapturePublisher pub(vclock.fn());
+  SafetyLayer safety(&pub, scfg, nullptr, vclock.fn());
+  FakeSolver ik;
+  ik.answer = [](const std::string& side, int k) -> std::optional<JointMap> {
+    if (side == "left" && k >= 10) return std::nullopt;
+    return moving(side, k);
+  };
+  ControlPipeline pipe(ycfg, safety, dt, &ik);
+  const auto frames = frames_of("/tests/fixtures/arm_circle.jsonl");
+  safety.start();
+  pipe.start(0.0);
+  bool ramped = false;
+  std::optional<double> estop_at;
+  const double t_last = 14 * dt;
+  for (int k = 0; k * dt <= t_last + 3.5; ++k) {
+    const double t = k * dt;
+    vclock.t = t;
+    ik.frame = k;
+    const SkeletonFrame& f = frames[static_cast<std::size_t>(k) % frames.size()];
+    const StepResult r = pipe.on_frame(k < 15 ? f : occluded(f), t, std::nullopt);
+    ASSERT_EQ(r.stage, k < 15 ? Stage::Cmd : Stage::NoArms) << k;
+    pipe.on_source_timeout(t);
+    const auto st = safety.debug_state();
+    ramped = ramped || st.ramping;
+    if (st.estopped && !estop_at) {
+      estop_at = t;
+      // Just before the E-stop the ramp (grace 0.5 s + 1.5 s) has reached safe_pose
+      // on BOTH arms, although the last cmd held the right arm only.
+      const auto hist = pub.history();
+      ASSERT_FALSE(hist.empty());
+      const JointMap& last = hist.back().command.positions;
+      for (const char* j : {"r_shoulder_pitch", "r_elbow", "l_shoulder_pitch", "l_elbow"})
+        EXPECT_NEAR(last.at(j), scfg.safe_pose.at(j), 1e-9) << j;
+    }
+  }
+  safety.stop();
+  EXPECT_TRUE(ramped);
+  ASSERT_TRUE(estop_at);
+  EXPECT_GE(*estop_at - t_last, 3.0);
+  EXPECT_LE(*estop_at - t_last, 3.0 + dt + 1e-9);
 }
 
 TEST(ControlPipelineNumik, ModeAIsDefault) {

@@ -12,14 +12,15 @@
 //
 // Source loss (D8, §5.5): call on_source_timeout(now) on every tick (lockstep)
 // or control wake-up (live). Usable frames = stages Calib, Cmd, RetargetErr;
-// NoBody, AlignErr, NanHold and no frame at all are not.
+// NoBody, AlignErr, NanHold, NoArms (Mode N) and no frame at all are not. The
+// D8 hold pose is the per-joint union of every filtered command so far.
 //
 // Mode N (numik, D6 / P6): constructed with an ArmIkSolver (RobotModel when
 // ITU_BUILD_NUMIK). Mirrors TeleopStep(mode="numik"):
 //
 //   keypoint smoother -> align_to_torso -> [non-finite arm keypoint -> nan_hold]
 //   -> solver.set_seed(last filtered) -> solve_arm right, left
-//   -> [non-finite -> nan_hold] [none solved -> retarget_err]
+//   -> [non-finite -> nan_hold] [none solved -> no_arms (NOT usable)]
 //   -> FilterAndLimiter -> safety.update; seed <- filtered
 //
 // No calibration, no output_gain (app/sim_teleop.py --ik numeric). D8 unchanged.
@@ -101,7 +102,7 @@ struct ControlPipelineConfig {
 };
 
 struct StepResult {
-  enum class Stage { AlignErr, NoBody, Calib, RetargetErr, Cmd, SourceLost, NanHold };
+  enum class Stage { AlignErr, NoBody, Calib, RetargetErr, Cmd, SourceLost, NanHold, NoArms };
   Stage stage = Stage::NoBody;
   std::optional<JointMap> raw;            // after output_gain, before filter (Cmd only)
   std::optional<JointCommand> filtered;   // filter output (Cmd only)
@@ -110,6 +111,7 @@ struct StepResult {
 };
 
 // "align_err" | "no_body" | "calib" | "retarget_err" | "cmd" | "source_lost" | "nan_hold"
+// | "no_arms"
 const char* to_string(StepResult::Stage s);
 
 // numpy float64 mean (np.mean = pairwise add.reduce / n) of the confidences in
@@ -158,6 +160,8 @@ class ControlPipeline {
   const JointMap& ik_seed() const { return ik_seed_; }
 
  private:
+  // last_filtered_ = union(last_filtered_, cmd) per joint (D8 hold pose).
+  void remember_filtered(const JointCommand& cmd);
   StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
                          StepResult res);
 
