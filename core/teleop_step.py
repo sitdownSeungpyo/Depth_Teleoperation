@@ -130,7 +130,9 @@ def build_safety_config(
     )
 
 
-Stage = Literal["align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost"]
+Stage = Literal[
+    "align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost", "nan_hold"
+]
 
 
 @dataclass
@@ -155,8 +157,8 @@ class TeleopStep:
 
     Source loss (D8, APP_LOOP_AND_IPC.md §5.5): the caller calls
     ``on_source_timeout(now)`` on every tick / control wake-up. Usable frames are
-    stages ``calib``, ``cmd`` and ``retarget_err``; ``no_body`` and ``align_err``
-    (and no frame at all) are not. ``start(now)`` sets the "time of start" the
+    stages ``calib``, ``cmd`` and ``retarget_err``; ``no_body``, ``align_err``,
+    ``nan_hold`` (non-finite joint targets) and no frame at all are not. ``start(now)`` sets the "time of start" the
     rule counts from (default 0.0, the lockstep virtual clock origin).
     """
 
@@ -322,6 +324,19 @@ class TeleopStep:
                 j: v * self._output_gain.get(j, 1.0)
                 for j, v in joint_targets.items()
             }
+
+        if not all(math.isfinite(v) for v in joint_targets.values()):
+            # Non-finite targets (e.g. a NaN wrist): the filter would only re-emit
+            # its last command, and forwarding that with this frame's confidence
+            # would refresh liveness and reset the tracking-loss state forever.
+            # Unusable frame instead: note_alive only, so a persistent NaN source
+            # ramps and E-stops through the D8 rule like any other loss.
+            log.warning("non-finite joint target; frame not used (nan_hold)")
+            safety.note_alive()
+            return StepResult(
+                "nan_hold", None, None, mean_conf,
+                smoothed=frame, aligned=aligned, calibration_done=calibration_done,
+            )
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         safety.update(cmd, mean_confidence=mean_conf)

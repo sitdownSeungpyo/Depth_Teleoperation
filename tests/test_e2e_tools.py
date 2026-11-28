@@ -265,12 +265,25 @@ def test_operator_estop_hold_reset_refused_then_reset_and_resume() -> None:
     assert all(r["estopped"] for r in recs if r["t"] > 9.05)
 
 
-def test_nan_frame_runs_without_crash_and_never_sends_nan() -> None:
-    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "nan_frame.jsonl")
-    assert any(r["raw"] and any(v is None for v in r["raw"].values()) for r in recs)
-    for r in recs:
+def test_nan_frame_stages_recovery_and_persistent_loss() -> None:
+    recs, ticks = _run_with_ticks("nan_frame.jsonl")
+    stage_at = {round(r["t"], 2): r["stage"] for r in recs if r["stage"] not in ("event", "gap")}
+    assert stage_at[2.02] == "nan_hold"     # right_wrist all null (conf null)
+    assert stage_at[2.52] == "align_err"    # torso NaN: no crash, align failure
+    assert stage_at[3.52] == "nan_hold"     # right_elbow NaN with conf 0.9 ...
+    assert stage_at[3.55] == "cmd"          # ... recovers on the very next frame
+    for r in recs:  # nothing non-finite is ever sent; nan_hold sends nothing itself
         for s in r["sent"]:
             assert all(v is not None and math.isfinite(v) for v in s.values())
+        if r["stage"] == "nan_hold" and r["source_lost"] == 0:
+            assert r["sent"] == []
+    # persistent NaN (4.0-7.5 s) is a source loss: conf-0 ramp, then E-stop at 3 s
+    L, lost = _loss_window(recs, ticks, 4.0, 7.6)
+    assert TIMEOUT <= lost[0][0] - L < TIMEOUT + CYCLE
+    first_ramp = next(t for t, d in lost if d["ramping"])
+    assert 0.5 < first_ramp - lost[0][0] <= 0.5 + CYCLE + 1e-9
+    first_estop = next(t for t, d in lost if d["estopped"])
+    assert 3.0 <= first_estop - L < 3.0 + CYCLE
 
 
 def test_hands_wave_drives_wrist_joints() -> None:

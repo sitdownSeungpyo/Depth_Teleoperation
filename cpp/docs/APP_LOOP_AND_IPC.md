@@ -25,7 +25,7 @@ Labels used throughout:
 | D5 | **Python reference = new `cpp/tools/e2e/run_reference.py`**, which calls a `core/teleop_step.py` extracted from `app/main.py::run` (main.py then calls the same code). It does not call `app/main.py` directly. Two tests prove the extraction preserves behaviour: (a) `TeleopStep` matches a **per-stage golden dumped from the pre-refactor code**, and (b) `tests/test_e2e_mock.py` stays green for `main.run`. | `MockTracker` re-stamps frames with `perf_counter`, and `main.run` builds SafetyLayer with the real clock and a watchdog thread. Neither can be made deterministic. |
 | D6 | **One composition mode per app.** `itu_replay` and `itu_teleop` implement **Mode A = analytic** (mirrors `app/main.py`: smoother → align → calib → analytic retarget → gain → filter → safety → publisher). **Mode N = numik** (mirrors `sim_teleop.py --ik numeric` **plus safety**) is a later, separate phase. | `sim_teleop.py` has no SafetyLayer, so it cannot be the reference for a safety-gated C++ output. |
 | D7 | **IPC v1 transport = localhost TCP (127.0.0.1), one connection, length-prefixed frames, images inline (raw RGB8).** C++ is the server and spawns and supervises the sidecar. Shared-memory image ring is v1.1, used only if measured copy cost > 2 ms p95. | Copying a 0.92 MB frame takes ≤ ~1 ms [E], against a 33 ms frame period. TCP detects a crashed peer for free (EOF/RST), needs only the Python stdlib, and has the least Win32 code. |
-| D8 | **Source loss is handled by the control loop, not only by the watchdog. One rule (§5.5):** if no *usable* frame (frame missing, `no_body`, or `align_err`) arrives for ≥ `source_timeout_s`, call `safety.update(last_filtered, conf=0)`, which runs the existing grace+ramp. If that lasts ≥ `source_estop_s`, call `trigger_estop("source lost")`. **A sidecar session loss (crash, hang, protocol error) latches E-stop immediately.** There is no auto-respawn in v1: the sidecar respawns on operator reset. The independent watchdog thread still catches a control-thread stall. **Back-ported to Python `app/main.py`** (P4.2) so that reference == production. | Today, if frames stop, `app/main.py` blocks inside `tracker.stream()` and the watchdog E-stops after about 133 ms. That works, but the slow, staged shutdown (ramp to safe pose) never runs, and a source dropout cannot be told apart from a control-loop stall. Latching on session loss means a new sidecar session cannot resume motion without the deadman being released and pressed again (reset is refused while held). |
+| D8 | **Source loss is handled by the control loop, not only by the watchdog. One rule (§5.5):** if no *usable* frame (frame missing, `no_body`, `align_err`, or `nan_hold`) arrives for ≥ `source_timeout_s`, call `safety.update(last_filtered, conf=0)`, which runs the existing grace+ramp. If that lasts ≥ `source_estop_s`, call `trigger_estop("source lost")`. **A sidecar session loss (crash, hang, protocol error) latches E-stop immediately.** There is no auto-respawn in v1: the sidecar respawns on operator reset. The independent watchdog thread still catches a control-thread stall. **Back-ported to Python `app/main.py`** (P4.2) so that reference == production. | Today, if frames stop, `app/main.py` blocks inside `tracker.stream()` and the watchdog E-stops after about 133 ms. That works, but the slow, staged shutdown (ramp to safe pose) never runs, and a source dropout cannot be told apart from a control-loop stall. Latching on session loss means a new sidecar session cannot resume motion without the deadman being released and pressed again (reset is refused while held). |
 | D9 | **RTMPose ONNX in-process (`ITU_BUILD_RTMPOSE`) is deferred.** It is an optimisation that comes after IPC v1 is measured. Its exit criteria are in §4.12. | A GPU or driver fault inside the control process takes down the watchdog thread along with it. The sidecar is still needed for hands and HMR2 either way. |
 
 Path: **P4.1 → P4.5** (all hardware-free, GPU-free), with **P4.6** (record.py fix,
@@ -280,9 +280,26 @@ see the same doubles.
 {"i": 37, "t": 1.2333333333333334, "stage": "cmd", "mean_conf": 0.95,
  "raw": {"r_elbow": 0.41, ...},             // null unless stage == cmd
  "filtered": {"r_elbow": 0.40, ...},        // null unless stage == cmd
- "sent": [{"r_elbow": 0.39, ...}],          // every set_target during this item (0..n)
- "estopped": false, "ramping": false}
+ "sent": [{"r_elbow": 0.39, ...}],          // every set_target since the previous record (0..n)
+ "estopped": false, "ramping": false,
+ "source_lost": 0}                          // ticks since the previous record where the D8 rule fired
 ```
+
+Conventions (fixed in P4.2; `cpp/tools/e2e/run_reference.py` is the reference):
+
+- **One record per replay item** (frame, event, gap), in merged order; `i` = item index.
+  `t` = `t_item` (rebased, **without** `proc_delay`).
+- `stage`: the `on_frame` stage for frames (`align_err`, `no_body`, `calib`, `retarget_err`,
+  `cmd`, `nan_hold`); `"event"` / `"gap"` for the other items (`mean_conf` 0.0, `raw` and
+  `filtered` null). `source_lost` is never a record stage (ticks emit no records).
+- `sent`: every `set_target` since the previous record. Tick-driven calls (D8 conf-0 updates,
+  holds) therefore land in the **next** item's record.
+- `source_lost`: count of ticks since the previous record at which `on_source_timeout`
+  returned SourceLost. Without it a loss is invisible per item (a gap's ramp is reset by the
+  first good frame before that frame's record is written).
+- `estopped` / `ramping`: `safety.debug_state()` after the item.
+- Joint dicts are key-sorted; non-finite numbers are written as `null`; one compact JSON
+  object per line.
 
 `ramping` requires a read-only accessor `SafetyLayer::debug_state()` on both sides
 (`{estopped, ramping, loss_started_at, armed}`), added in P4.1/P4.2. Everything is
@@ -373,6 +390,39 @@ seq gap is a protocol error: log it, close the connection and treat it as a disc
 (§4.8). The protocol has no CRC: TCP provides integrity, and memory corruption is out of
 scope. Socket options are listed in §4.2.
 
+**Codec byte-level rules [D] (P5.1, pinned by `cpp/tools/ipc/ipc_vectors.json`).**
+
+- All integers are packed byte-by-byte little-endian, independent of host order.
+- `payload_len == MAX_PAYLOAD` (8,388,608) is legal; `MAX_PAYLOAD + 1` is not. For FRAME the
+  cap covers sub-header + pixels.
+- `seq`: each direction's first message after connect carries 0, then +1 mod 2³². A gap, a
+  repeat or a step backwards is `seq_gap`.
+- Header checks run in this order, and the first failing one is reported: `truncated`
+  (< 16 B) → `bad_magic` → `reserved_nonzero` → `unknown_type` (valid: 1..8) →
+  `payload_too_large`; then the body length (`truncated`; for a single-message decode,
+  extra bytes are `trailing_data`); then the payload (`malformed_payload`, `major_mismatch`).
+  Error codes are the same strings on both sides: `bad_magic, reserved_nonzero,
+  unknown_type, payload_too_large, truncated, trailing_data, major_mismatch,
+  malformed_payload, seq_gap`.
+- JSON payloads (every type but FRAME) are one UTF-8 JSON **object**. Writers emit canonical
+  JSON: sorted keys (bytewise = code-point order), no whitespace (`,` `:`), raw UTF-8
+  (no `\u` escaping of non-ASCII), control characters escaped as `\b \f \n \r \t` or
+  lowercase `\u00xx`, non-finite floats → `null`, floats in round-trip form (Python
+  `repr` / nlohmann `dump`, identical for every value in the vectors). Readers accept any
+  valid JSON object and reject:
+  a UTF-8 BOM, `NaN`/`Infinity` tokens, numbers that overflow a double, invalid UTF-8,
+  lone surrogate escapes, trailing data, and container nesting > 32 (root object = 1).
+  Caveat: re-encoding is byte-identical only for canonical input. The two float printers
+  differ in [1e15, 1e16) (Python fixed, nlohmann exponent; nlohmann `kMaxExp = 15`), and
+  nlohmann's Grisu2 does not guarantee the shortest digits for every double. Either way the
+  values still parse equal, so the wire meaning is unaffected; only byte identity is.
+- JSON integer fields reject bools and floats (`1.0`); `frame_id` is u64, `capture_ns` /
+  `sent_ns` are i64, other counts are 0..2⁶³−1.
+- FRAME: `w, h ≥ 1`; `stride ≥ 3·w`; `format == 1`; the 7 pad bytes must be 0; the pixel
+  part is exactly `stride × h` bytes (row padding bytes are opaque).
+- Token: 32 lowercase hex characters (128 bit). `token_equal` (both sides) compares every
+  byte without an early exit; only a length difference (public) shortcuts.
+
 ### 4.4 Messages (schema version `major=1, minor=0`)
 
 | type | name | dir | payload |
@@ -389,8 +439,28 @@ scope. Socket options are listed in §4.2.
 Version rules: the major version must match exactly, otherwise HELLO_ACK rejects. Within a
 major version, minor additions are optional JSON keys that readers must ignore if unknown.
 The constants live in one Python module (`itu_sidecar/protocol.py`) and one C++ header
-(`itu/ipc_protocol.hpp`). Both are pinned by `cpp/tests/golden/data/ipc_vectors.json`
-(encoded byte strings generated by Python and decoded and re-encoded by C++).
+(`itu/ipc_protocol.hpp`). Both are pinned by `cpp/tools/ipc/ipc_vectors.json` (committed;
+generated by `cpp/tools/ipc/gen_ipc_vectors.py`, drift check `--check`; it is not under
+`cpp/tests/golden/data/` because `gen_golden.py --check` rejects files outside its
+manifest). It holds encoded byte strings generated by Python, decoded and re-encoded
+byte-identically by both C++ and Python, invalid byte strings with their error code, and
+multi-message streams for seq continuity.
+
+Field rules the codec enforces [D] (unknown keys are always ignored):
+
+- HELLO: every key listed above is required; `proto` is checked first, then `major`
+  (`major_mismatch` wins over other missing/invalid keys so a v2 peer gets a clear
+  reason); `body_kind` ∈ {pixel2d, world3d_hip, camera3d_model}; `caps` is a string array.
+- HELLO_ACK: `accepted:true` requires every listed key, `major` checked first, `image.w/h`
+  1..65535, `format:"rgb8"`, `heartbeat_ms ≥ 1`, `max_in_flight ≥ 1`; `accepted:false`
+  requires only `reason`. `session_id` is a string.
+- READY: `load_ms` number, `device` string, `warmup_frames` integer ≥ 0.
+- HEARTBEAT: `last_infer_ms` may be `null` (no inference yet).
+- ERROR: `code` and `message` are strings, `fatal` a bool. BYE: `reason` string.
+- RESULT: `frame_id`, `capture_ns`, `status` always; `dropped` needs nothing else. Other
+  statuses need `infer_ms` (number), `body` (object, or `null` unless `ok`), `hands`
+  (array) and `error` (`null`/string; a string when `status:"error"`). `bbox_xyxy` and
+  `wrist_image_xy` are optional. Coordinates and confidences may be `null` (non-finite).
 
 ### 4.5 RESULT schema (`KeypointFrame` on the wire)
 
@@ -687,21 +757,30 @@ Rules:
 
 ### 5.5 Source-loss policy (D8) — exact rules (both Python reference and C++)
 
-**One rule** for missing frames, `no_body` and `align_err`:
+**One rule** for missing frames, `no_body`, `align_err` and `nan_hold`:
 
 ```
-source_timeout_s = 2 × cycle_dt   (66.7 ms)     # config main.source_timeout_s
-source_estop_s   = 3.0 s                          # config main.source_estop_s; > grace+ramp (2.0 s)
+source_timeout_s = 2 × cycle_dt   (66.7 ms)     # config safety.source_timeout_s (null/absent -> 2 × cycle_dt)
+source_estop_s   = 3.0 s                          # config safety.source_estop_s (null/absent -> 3.0); > grace+ramp (2.0 s)
+                   # validation: both finite and > 0, source_estop_s >= source_timeout_s, else config error
 usable frame     = a frame whose on_frame stage ∈ {Calib, Cmd, RetargetErr}
                    (RetargetErr = one singular frame; same as Python today, not a tracking loss)
-unusable         = no frame at all, NoBody, AlignErr
+unusable         = no frame at all, NoBody, AlignErr, NanHold
 state: last_usable_t (init = time of start), last_filtered (latest Cmd output; None until first Cmd)
 
 on_frame(f, now):
     if f is None (no_body):  safety.note_alive(); return NoBody            # main.py:413-416 parity
-    ...normal pipeline...
+    smooth: a keypoint with conf < 1e-6 OR any non-finite coordinate passes through raw and
+            resets its One-Euro filters (a NaN never enters filter state)
+    align:  a non-finite required keypoint (shoulders, head), non-finite hips (when used) or
+            gravity_up, or a non-finite basis -> AlignmentError (never an SVD on NaN)
     AlignErr:  safety.note_alive(); return AlignErr                       # last_usable_t NOT updated
     Calib/RetargetErr: safety.note_alive(); last_usable_t = now
+    NanHold:   any retarget target (after output_gain) non-finite -> the filter is NOT called;
+               safety.note_alive(); return NanHold                         # last_usable_t, last_filtered NOT updated
+               (forwarding the filter's held command with this frame's confidence would refresh
+               liveness and reset the tracking-loss state, so a persistent NaN source would
+               never ramp or E-stop)
     Cmd:       safety.update(cmd, mean_conf); last_filtered = cmd; last_usable_t = now
 
 on_source_timeout(now):                 # called on every tick (lockstep) / every control wake-up (live)
@@ -719,6 +798,14 @@ Consequences that the fixtures assert, identically in `run_reference.py` and C++
   records begin 66.7 ms after the last usable frame, `ramping=true` from 0.5 s after the
   first conf-0 update, `estopped=false`. A run of 3.5 s → `estopped=true` at 3.0 s.
 - `gap.jsonl`: the same thresholds, with no frames at all.
+- `nan_frame.jsonl`: a torso NaN → `align_err` (no exception); a NaN with conf 0.9 on one
+  frame → `nan_hold`, the next frame is `cmd` again (smoother not poisoned); a NaN wrist for
+  3.5 s → `nan_hold` records, conf-0 updates from 66.7 ms, ramp, `estopped=true` at 3.0 s.
+- C++ status (P4.2 follow-up): the smoother and aligner rules above are in
+  `cpp/src/filter.cpp` / `cpp/src/aligner.cpp` (tests `KeypointSmootherNonFiniteDoesNotPoisonState`,
+  `NonFiniteTorsoKeypointThrowsAlignmentError`). The `NanHold` stage rule belongs to
+  `ControlPipeline` (**P4.4**): check `joint_targets` for non-finite values **before** calling
+  `FilterAndLimiter`, then `note_alive` only.
 - Before calibration completes: never ramps or E-stops; `note_alive` only.
 
 **Back-port to Python production (Q2 answered: yes).** Task P4.2 changes `app/main.py::run` to

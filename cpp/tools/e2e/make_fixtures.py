@@ -245,25 +245,33 @@ def fx_align_fail() -> list[dict[str, Any]]:
 
 
 def fx_nan_frame() -> list[dict[str, Any]]:
-    lines = [_header("nan_frame", "null coords: right_wrist (conf null) at 2.0 s, left_elbow.x "
-                     "(conf 0) 3.0-3.1 s, right_elbow.x with conf 0.9 at 5.0 s (poisons "
-                     "the keypoint smoother)")]
-    for i in range(180):
+    lines = [_header("nan_frame", "null coords (-> NaN): right_wrist all null, conf null at "
+                     "2.0 s; head.x with conf 0.9 at 2.5 s (torso NaN -> align_err); "
+                     "left_elbow.x, conf 0 at 3.0-3.1 s; right_elbow.x with conf 0.9 at "
+                     "3.5 s (transient, smoother not poisoned); right_wrist.x with conf 0.9 "
+                     "from 4.0 s for 3.5 s (persistent: nan_hold -> D8 ramp -> E-stop)")]
+    for i in range(240):
         t = frame_time(i)
         kp: dict[str, Any] = _pose(t)
         conf: dict[str, float | None] = {k: CONF for k in kp}
+
+        def null_x(name: str, c: float | None) -> None:
+            kp[name] = [None, kp[name][1], kp[name][2]]
+            conf[name] = c
+
         if i == 60:
             kp["right_wrist"] = [None, None, None]
             conf["right_wrist"] = None
+        if i == 75:
+            null_x("head", 0.9)
         if i in (90, 91):
-            kp["left_elbow"] = [None, kp["left_elbow"][1], kp["left_elbow"][2]]
-            conf["left_elbow"] = 0.0
-        if i == 150:
-            kp["right_elbow"] = [None, kp["right_elbow"][1], kp["right_elbow"][2]]
-            conf["right_elbow"] = 0.9
+            null_x("left_elbow", 0.0)
+        if i == 105:
+            null_x("right_elbow", 0.9)
+        if 4.0 <= t < 7.5:
+            null_x("right_wrist", 0.9)
         rec = _frame(i, kp, conf)
-        for k in ("left_elbow", "right_elbow", "right_wrist"):
-            v = rec["keypoints"][k]
+        for k, v in kp.items():
             if any(x is None for x in v):
                 rec["keypoints"][k] = [None if x is None else round(x, 6) + 0.0 for x in v]
         lines.append(rec)

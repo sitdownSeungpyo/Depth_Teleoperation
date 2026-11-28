@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import app.main as app_main
@@ -223,3 +224,76 @@ def test_main_run_tracker_exception_estops_and_raises(
     with pytest.raises(RuntimeError, match="camera unplugged"):
         app_main.run(CONFIG, "mock", "mock", replay=tpose_jsonl, duration_s=5.0)
     assert estops == ["source lost (tracker error)"]
+
+
+# ------------------------------------------------ non-finite keypoints (NaN)
+def _tpose_frames() -> list[Any]:
+    m = MockTracker(REPO_ROOT / "tests" / "fixtures" / "tpose.jsonl", loop=False)
+    m._load()
+    return m._frames
+
+
+def _with(frame: Any, t: float, **kp: Any) -> Any:
+    k = dict(frame.keypoints)
+    k.update({n: np.asarray(v, dtype=np.float64) for n, v in kp.items()})
+    return replace(frame, keypoints=k, timestamp=t)
+
+
+def test_aligner_torso_nan_is_alignment_error_not_crash() -> None:
+    from core.aligner import AlignmentError, align_to_torso
+
+    f = _tpose_frames()[0]
+    for name in ("head", "left_shoulder", "right_shoulder"):
+        with pytest.raises(AlignmentError, match="non-finite"):
+            align_to_torso(_with(f, 0.0, **{name: [np.nan, 1.0, 0.0]}))
+    with pytest.raises(AlignmentError, match="non-finite"):  # NaN hip with conf > 0
+        align_to_torso(_with(f, 0.0, left_hip=[0.0, np.inf, 0.0]))
+    with pytest.raises(AlignmentError, match="non-finite"):
+        align_to_torso(f, gravity_up=np.array([0.0, np.nan, 0.0]))
+
+
+def test_keypoint_smoother_nan_does_not_poison_state() -> None:
+    from core.filter import KeypointSmoother, OneEuroParams
+
+    frames = _tpose_frames()
+    p = OneEuroParams(min_cutoff=0.5, beta=0.005, d_cutoff=1.0)
+    sm = KeypointSmoother(p)
+    for i in range(5):
+        sm.smooth(replace(frames[i], timestamp=i * CYCLE))
+    bad = sm.smooth(_with(frames[5], 5 * CYCLE, right_wrist=[np.nan, 1.4, 0.0]))
+    assert np.isnan(bad.keypoints["right_wrist"][0])  # passed through, not filtered
+    good = sm.smooth(replace(frames[6], timestamp=6 * CYCLE))
+    assert np.all(np.isfinite(good.keypoints["right_wrist"]))
+    # reset semantics: identical to a fresh filter seeing that sample first
+    fresh = KeypointSmoother(p).smooth(replace(frames[6], timestamp=6 * CYCLE))
+    assert np.array_equal(good.keypoints["right_wrist"], fresh.keypoints["right_wrist"])
+
+
+def test_persistent_nan_is_nan_hold_then_d8_ramp_and_estop(cfg: dict[str, Any]) -> None:
+    frames = _tpose_frames()
+    step, safety, clock, sent = _real_step(cfg)
+    safety.start()
+    t = 0.0
+    for f in frames[:40]:
+        clock.t = t
+        res = step.on_frame(replace(f, timestamp=t), now=t, gravity_up=None)
+        t += CYCLE
+    assert res.stage == "cmd"
+    last_good, n_sent = t - CYCLE, len(sent)
+    ramp_at = estop_at = None
+    k = 40
+    while t < last_good + 3.5:
+        clock.t = t
+        step.on_source_timeout(t)
+        f = _with(frames[k % len(frames)], t, right_wrist=[np.nan, 1.4, 0.0])
+        assert step.on_frame(f, now=t, gravity_up=None).stage == "nan_hold"
+        st = safety.debug_state()
+        if st["ramping"] and ramp_at is None:
+            ramp_at = t
+        if st["estopped"] and estop_at is None:
+            estop_at = t
+        t += CYCLE
+        k += 1
+    assert len(sent) > n_sent  # D8 conf-0 updates flowed (ramp toward safe pose)
+    assert ramp_at is not None and 0.5 < ramp_at - last_good < 0.5 + 3 * CYCLE
+    assert estop_at is not None and 3.0 <= estop_at - last_good < 3.0 + CYCLE

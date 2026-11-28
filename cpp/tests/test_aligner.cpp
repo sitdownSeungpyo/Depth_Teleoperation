@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using namespace itu;
 
 TEST(Aligner, AlignToTorsoGolden) {
@@ -45,4 +47,30 @@ TEST(Aligner, DegeneratePoseThrows) {
   frame.keypoints["right_shoulder"] = {0, 0, 0};  // coincident -> u == 0
   frame.keypoints["head"] = {0, -1, 0};
   EXPECT_THROW(align_to_torso(frame, Eigen::Vector3d(0, -1, 0)), AlignmentError);
+}
+
+// Non-finite torso input is an alignment failure (align_err), never an
+// exception from the SVD in closest_rotation (Python: LinAlgError before P4.2).
+TEST(Aligner, NonFiniteTorsoKeypointThrowsAlignmentError) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  auto base = [] {
+    SkeletonFrame f;
+    f.keypoints["left_shoulder"] = {-0.18, 1.4, 0.0};
+    f.keypoints["right_shoulder"] = {0.18, 1.4, 0.0};
+    f.keypoints["head"] = {0.0, 1.65, 0.0};
+    f.keypoints["left_hip"] = {-0.1, 1.0, 0.0};
+    f.keypoints["right_hip"] = {0.1, 1.0, 0.0};
+    for (const auto& [k, v] : f.keypoints) f.confidence[k] = 0.9;
+    return f;
+  };
+  EXPECT_NO_THROW(align_to_torso(base(), std::nullopt));
+  for (const char* name : {"left_shoulder", "right_shoulder", "head"}) {
+    SkeletonFrame f = base();
+    f.keypoints[name].x() = nan;
+    EXPECT_THROW(align_to_torso(f, std::nullopt), AlignmentError) << name;
+  }
+  SkeletonFrame f = base();
+  f.keypoints["left_hip"].y() = std::numeric_limits<double>::infinity();  // hips used (conf > 0)
+  EXPECT_THROW(align_to_torso(f, std::nullopt), AlignmentError);
+  EXPECT_THROW(align_to_torso(base(), Eigen::Vector3d(0.0, nan, 0.0)), AlignmentError);
 }

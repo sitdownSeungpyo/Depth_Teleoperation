@@ -113,7 +113,12 @@ class KeypointSmoother:
         out_kp: dict[str, "np.ndarray"] = {}
         for name, pos in frame.keypoints.items():
             conf = frame.confidence.get(name, 0.0)
-            if conf < 1e-6:
+            # A non-finite keypoint is treated like a rejected one: a NaN fed into
+            # the One-Euro state would poison it permanently (every later output
+            # NaN). Downstream, the aligner / TeleopStep reject the NaN frame.
+            if conf < 1e-6 or not (
+                math.isfinite(pos[0]) and math.isfinite(pos[1]) and math.isfinite(pos[2])
+            ):
                 # 거부된 keypoint: 그대로 전달 + 필터 reset (다음 valid frame에서 점프 방지)
                 self._filters.pop(name, None)
                 out_kp[name] = pos

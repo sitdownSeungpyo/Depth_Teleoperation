@@ -122,6 +122,9 @@ def align_to_torso(
     ls = frame.keypoints["left_shoulder"].astype(np.float64)
     rs = frame.keypoints["right_shoulder"].astype(np.float64)
     head = frame.keypoints["head"].astype(np.float64)
+    for name, p in (("left_shoulder", ls), ("right_shoulder", rs), ("head", head)):
+        if not np.all(np.isfinite(p)):
+            raise AlignmentError(f"non-finite required keypoint: {name}")
 
     if gravity_up is not None:
         # Gravity-aligned mode: ignore operator body tilt entirely.
@@ -145,9 +148,15 @@ def align_to_torso(
             mid_shoulder = 0.5 * (ls + rs)
             v = head - mid_shoulder
 
+    # A NaN never reaches the SVD in _closest_rotation (it raises LinAlgError on
+    # NaN): non-finite hips / gravity_up make the basis non-finite -> AlignmentError.
+    if not np.all(np.isfinite(v)):
+        raise AlignmentError("operator basis is non-finite")
     u = rs - ls  # +x: across shoulders, right
     w = np.cross(u, v)  # +z: forward (out of the chest)
 
+    if not np.all(np.isfinite(w)):  # overflow of huge finite inputs
+        raise AlignmentError("operator basis is non-finite")
     if np.linalg.norm(u) < 1e-6 or np.linalg.norm(v) < 1e-6 or np.linalg.norm(w) < 1e-6:
         raise AlignmentError("operator basis is rank-deficient (degenerate pose)")
 

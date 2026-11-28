@@ -33,6 +33,9 @@ AlignedFrame align_to_torso(const SkeletonFrame& frame, std::optional<Eigen::Vec
   const Eigen::Vector3d ls = frame.keypoints.at("left_shoulder");
   const Eigen::Vector3d rs = frame.keypoints.at("right_shoulder");
   const Eigen::Vector3d head = frame.keypoints.at("head");
+  if (!ls.allFinite()) throw AlignmentError("non-finite required keypoint: left_shoulder");
+  if (!rs.allFinite()) throw AlignmentError("non-finite required keypoint: right_shoulder");
+  if (!head.allFinite()) throw AlignmentError("non-finite required keypoint: head");
 
   Eigen::Vector3d v;
   if (gravity_up.has_value()) {
@@ -56,9 +59,13 @@ AlignedFrame align_to_torso(const SkeletonFrame& frame, std::optional<Eigen::Vec
     }
   }
 
+  // A NaN never reaches the SVD in closest_rotation: non-finite hips /
+  // gravity_up (or an overflowing basis) -> AlignmentError, as in Python.
+  if (!v.allFinite()) throw AlignmentError("operator basis is non-finite");
   const Eigen::Vector3d u = rs - ls;       // +x: across shoulders, right
   const Eigen::Vector3d w = u.cross(v);    // +z: forward (out of the chest)
 
+  if (!w.allFinite()) throw AlignmentError("operator basis is non-finite");
   if (u.norm() < 1e-6 || v.norm() < 1e-6 || w.norm() < 1e-6)
     throw AlignmentError("operator basis is rank-deficient (degenerate pose)");
 

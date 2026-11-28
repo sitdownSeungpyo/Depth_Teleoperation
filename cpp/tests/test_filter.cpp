@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -112,6 +114,33 @@ TEST(Filter, KeypointSmootherGolden) {
     }
     ++i;
   }
+}
+
+// A non-finite keypoint (even with conf > 0) passes through and resets its
+// filter: it never poisons the One-Euro state, so the next finite sample is
+// finite and equals what a fresh smoother would output.
+TEST(Filter, KeypointSmootherNonFiniteDoesNotPoisonState) {
+  const OneEuroParams p{0.5, 0.005, 1.0};
+  auto frame = [](double t, Eigen::Vector3d w) {
+    SkeletonFrame f;
+    f.timestamp = t;
+    f.keypoints["right_wrist"] = w;
+    f.keypoints["head"] = {0.0, 1.65, 0.0};
+    f.confidence["right_wrist"] = 0.9;
+    f.confidence["head"] = 0.9;
+    return f;
+  };
+  KeypointSmoother sm(p);
+  for (int i = 0; i < 5; ++i) sm.smooth(frame(i / 30.0, {0.4 + 0.01 * i, 1.3, 0.4}));
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const SkeletonFrame bad = sm.smooth(frame(5 / 30.0, {nan, 1.3, 0.4}));
+  EXPECT_TRUE(std::isnan(bad.keypoints.at("right_wrist").x()));
+  EXPECT_TRUE(bad.keypoints.at("head").allFinite());
+  const SkeletonFrame good = sm.smooth(frame(6 / 30.0, {0.46, 1.3, 0.4}));
+  ASSERT_TRUE(good.keypoints.at("right_wrist").allFinite());
+  KeypointSmoother fresh(p);
+  const SkeletonFrame ref = fresh.smooth(frame(6 / 30.0, {0.46, 1.3, 0.4}));
+  EXPECT_EQ(good.keypoints.at("right_wrist"), ref.keypoints.at("right_wrist"));
 }
 
 // Full FilterAndLimiter pipeline: velocity violations, non-finite samples (also

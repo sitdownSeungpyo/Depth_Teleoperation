@@ -58,7 +58,9 @@ SkeletonFrame KeypointSmoother::smooth(const SkeletonFrame& frame) {
   for (const auto& [name, pos] : frame.keypoints) {
     double conf = 0.0;
     if (auto it = frame.confidence.find(name); it != frame.confidence.end()) conf = it->second;
-    if (conf < 1e-6) {
+    // A non-finite keypoint is treated like a rejected one: a NaN fed into the
+    // One-Euro state would poison it permanently (same rule as Python).
+    if (conf < 1e-6 || !pos.allFinite()) {
       // Rejected keypoint: pass through + reset filter (avoid jump on recovery).
       filters_.erase(name);
       out.keypoints[name] = pos;
