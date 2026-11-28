@@ -1,0 +1,407 @@
+[
+  {
+    "name": "tpose",
+    "keypoints": {
+      "head": [
+        0.0,
+        -0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        0.2,
+        -0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        -0.2,
+        -0.3,
+        0.0
+      ],
+      "left_elbow": [
+        0.45,
+        -0.3,
+        0.0
+      ],
+      "right_elbow": [
+        -0.45,
+        -0.3,
+        0.0
+      ],
+      "left_wrist": [
+        0.7,
+        -0.3,
+        0.0
+      ],
+      "right_wrist": [
+        -0.7,
+        -0.3,
+        0.0
+      ],
+      "left_hip": [
+        0.12,
+        0.1,
+        0.0
+      ],
+      "right_hip": [
+        -0.12,
+        0.1,
+        0.0
+      ]
+    },
+    "confidence": {
+      "head": 1.0,
+      "left_shoulder": 1.0,
+      "right_shoulder": 1.0,
+      "left_elbow": 1.0,
+      "right_elbow": 1.0,
+      "left_wrist": 1.0,
+      "right_wrist": 1.0,
+      "left_hip": 1.0,
+      "right_hip": 1.0
+    },
+    "gravity_up": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "expected_rotation": [
+      [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "expected_rpy": [
+      3.141592653589793,
+      -0.0,
+      0.0
+    ],
+    "expected_keypoints": {
+      "head": [
+        0.0,
+        0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        -0.2,
+        0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        0.2,
+        0.3,
+        0.0
+      ],
+      "left_elbow": [
+        -0.45,
+        0.3,
+        0.0
+      ],
+      "right_elbow": [
+        0.45,
+        0.3,
+        0.0
+      ],
+      "left_wrist": [
+        -0.7,
+        0.3,
+        0.0
+      ],
+      "right_wrist": [
+        0.7,
+        0.3,
+        0.0
+      ],
+      "left_hip": [
+        -0.12,
+        -0.1,
+        0.0
+      ],
+      "right_hip": [
+        0.12,
+        -0.1,
+        0.0
+      ]
+    }
+  },
+  {
+    "name": "bent",
+    "keypoints": {
+      "head": [
+        0.0,
+        -0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        0.2,
+        -0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        -0.2,
+        -0.3,
+        0.0
+      ],
+      "left_elbow": [
+        0.42,
+        -0.3,
+        0.05
+      ],
+      "right_elbow": [
+        -0.42,
+        -0.3,
+        0.05
+      ],
+      "left_wrist": [
+        0.42,
+        -0.1,
+        0.22
+      ],
+      "right_wrist": [
+        -0.42,
+        -0.1,
+        0.22
+      ],
+      "left_hip": [
+        0.12,
+        0.1,
+        0.0
+      ],
+      "right_hip": [
+        -0.12,
+        0.1,
+        0.0
+      ]
+    },
+    "confidence": {
+      "head": 1.0,
+      "left_shoulder": 1.0,
+      "right_shoulder": 1.0,
+      "left_elbow": 1.0,
+      "right_elbow": 1.0,
+      "left_wrist": 1.0,
+      "right_wrist": 1.0,
+      "left_hip": 1.0,
+      "right_hip": 1.0
+    },
+    "gravity_up": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "expected_rotation": [
+      [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "expected_rpy": [
+      3.141592653589793,
+      -0.0,
+      0.0
+    ],
+    "expected_keypoints": {
+      "head": [
+        0.0,
+        0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        -0.2,
+        0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        0.2,
+        0.3,
+        0.0
+      ],
+      "left_elbow": [
+        -0.42,
+        0.3,
+        0.05
+      ],
+      "right_elbow": [
+        0.42,
+        0.3,
+        0.05
+      ],
+      "left_wrist": [
+        -0.42,
+        0.1,
+        0.22
+      ],
+      "right_wrist": [
+        0.42,
+        0.1,
+        0.22
+      ],
+      "left_hip": [
+        -0.12,
+        -0.1,
+        0.0
+      ],
+      "right_hip": [
+        0.12,
+        -0.1,
+        0.0
+      ]
+    }
+  },
+  {
+    "name": "reach",
+    "keypoints": {
+      "head": [
+        0.0,
+        -0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        0.2,
+        -0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        -0.2,
+        -0.3,
+        0.0
+      ],
+      "left_elbow": [
+        0.28,
+        -0.28,
+        0.22
+      ],
+      "right_elbow": [
+        -0.28,
+        -0.28,
+        0.22
+      ],
+      "left_wrist": [
+        0.3,
+        -0.26,
+        0.46
+      ],
+      "right_wrist": [
+        -0.3,
+        -0.26,
+        0.46
+      ],
+      "left_hip": [
+        0.12,
+        0.1,
+        0.0
+      ],
+      "right_hip": [
+        -0.12,
+        0.1,
+        0.0
+      ]
+    },
+    "confidence": {
+      "head": 1.0,
+      "left_shoulder": 1.0,
+      "right_shoulder": 1.0,
+      "left_elbow": 1.0,
+      "right_elbow": 1.0,
+      "left_wrist": 1.0,
+      "right_wrist": 1.0,
+      "left_hip": 1.0,
+      "right_hip": 1.0
+    },
+    "gravity_up": [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    "expected_rotation": [
+      [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "expected_rpy": [
+      3.141592653589793,
+      -0.0,
+      0.0
+    ],
+    "expected_keypoints": {
+      "head": [
+        0.0,
+        0.55,
+        0.0
+      ],
+      "left_shoulder": [
+        -0.2,
+        0.3,
+        0.0
+      ],
+      "right_shoulder": [
+        0.2,
+        0.3,
+        0.0
+      ],
+      "left_elbow": [
+        -0.28,
+        0.28,
+        0.22
+      ],
+      "right_elbow": [
+        0.28,
+        0.28,
+        0.22
+      ],
+      "left_wrist": [
+        -0.3,
+        0.26,
+        0.46
+      ],
+      "right_wrist": [
+        0.3,
+        0.26,
+        0.46
+      ],
+      "left_hip": [
+        -0.12,
+        -0.1,
+        0.0
+      ],
+      "right_hip": [
+        0.12,
+        -0.1,
+        0.0
+      ]
+    }
+  }
+]

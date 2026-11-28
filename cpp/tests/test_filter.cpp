@@ -4,6 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+#include <string>
+#include <utility>
+
 using namespace itu;
 
 TEST(Filter, OneEuroGolden) {
@@ -60,4 +64,110 @@ TEST(Filter, PerJointDtCapKeepsViolationCheckAfterLongGap) {
   for (int i = 1; i < 60; ++i) fl({{"a", 0.0}}, i / 30.0, i / 30.0);  // b gone ~2 s
   JointCommand out = fl({{"a", 0.0}, {"b", 1.0}}, 2.0, 2.0);
   EXPECT_EQ(out.positions["b"], 0.0);  // 0.15 s * 1 rad/s * 5 = 0.75 < 1.0 -> held
+}
+
+// Multi-channel OneEuro sequences with varying dt, a repeated and a backward
+// timestamp (dt clamps to 1e-6) and a mid-sequence reset().
+TEST(Filter, OneEuroSequencesGolden) {
+  LOAD_GOLDEN_OR_SKIP("filter.json", data);
+  int c = 0;
+  for (const auto& ch : data["one_euro"]) {
+    const auto& p = ch["params"];
+    OneEuroFilter f(OneEuroParams{p[0].get<double>(), p[1].get<double>(), p[2].get<double>()});
+    const auto& samples = ch["samples"];
+    const auto& expected = ch["expected"];
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+      if (samples[i].is_string()) {  // "reset"
+        f.reset();
+        continue;
+      }
+      const double y = f.update(samples[i][0].get<double>(), samples[i][1].get<double>());
+      EXPECT_NEAR(y, expected[i].get<double>(), 1e-9) << "channel " << c << " sample " << i;
+    }
+    ++c;
+  }
+}
+
+// KeypointSmoother: rejected (conf < 1e-6 or no confidence entry) keypoints pass
+// through and reset their filters.
+TEST(Filter, KeypointSmootherGolden) {
+  LOAD_GOLDEN_OR_SKIP("filter.json", data);
+  const auto& p = data["smoother"]["params"];
+  KeypointSmoother sm(OneEuroParams{p[0].get<double>(), p[1].get<double>(), p[2].get<double>()});
+  int i = 0;
+  for (const auto& fr : data["smoother"]["frames"]) {
+    SkeletonFrame frame;
+    frame.timestamp = fr["timestamp"].get<double>();
+    for (auto it = fr["keypoints"].begin(); it != fr["keypoints"].end(); ++it)
+      frame.keypoints[it.key()] = golden::vec3(it.value());
+    for (auto it = fr["confidence"].begin(); it != fr["confidence"].end(); ++it)
+      frame.confidence[it.key()] = it.value().get<double>();
+    SkeletonFrame out = sm.smooth(frame);
+    const auto& exp = fr["expected"];
+    ASSERT_EQ(out.keypoints.size(), exp.size()) << "frame " << i;
+    for (auto it = exp.begin(); it != exp.end(); ++it) {
+      ASSERT_TRUE(out.keypoints.count(it.key())) << "frame " << i << " " << it.key();
+      EXPECT_NEAR((out.keypoints[it.key()] - golden::vec3(it.value())).norm(), 0.0, 1e-9)
+          << "frame " << i << " kp " << it.key();
+    }
+    ++i;
+  }
+}
+
+// Full FilterAndLimiter pipeline: velocity violations, non-finite samples (also
+// on the first frame), joint drop-out / reappear, a long gap (max_dt_s cap),
+// ±π unwrap, soft clamps, a joint without limits, and a config built by
+// default_limits_from_mechanical.
+TEST(Filter, FilterAndLimiterPipelineGolden) {
+  LOAD_GOLDEN_OR_SKIP("filter.json", data);
+  for (const auto& sc : data["limiter"]) {
+    const std::string name = sc["name"].get<std::string>();
+    const auto& oe = sc["one_euro"];
+    JointLimiterConfig cfg;
+    if (sc.contains("mechanical")) {
+      std::map<std::string, std::pair<double, double>> mech;
+      for (auto it = sc["mechanical"]["joints"].begin(); it != sc["mechanical"]["joints"].end();
+           ++it)
+        mech[it.key()] = {it.value()[0].get<double>(), it.value()[1].get<double>()};
+      cfg = default_limits_from_mechanical(mech, sc["mechanical"]["factor"].get<double>(),
+                                           sc["mechanical"]["max_velocity"].get<double>());
+      const auto& el = sc["expected_limits"];
+      ASSERT_EQ(cfg.limits.size(), el.size()) << name;
+      for (auto it = el.begin(); it != el.end(); ++it) {
+        const auto& l = cfg.limits.at(it.key());
+        EXPECT_NEAR(l.soft_min, it.value()[0].get<double>(), 1e-12) << name << " " << it.key();
+        EXPECT_NEAR(l.soft_max, it.value()[1].get<double>(), 1e-12) << name << " " << it.key();
+        EXPECT_NEAR(l.max_velocity, it.value()[2].get<double>(), 1e-12) << name;
+      }
+    } else {
+      const auto& lj = sc["limiter"];
+      for (auto it = lj["limits"].begin(); it != lj["limits"].end(); ++it)
+        cfg.limits[it.key()] = JointLimits{it.value()[0].get<double>(),
+                                           it.value()[1].get<double>(),
+                                           it.value()[2].get<double>()};
+      cfg.velocity_violation_factor = lj["velocity_violation_factor"].get<double>();
+      cfg.max_dt_s = lj["max_dt_s"].get<double>();
+    }
+    FilterAndLimiter fl(OneEuroParams{oe[0].get<double>(), oe[1].get<double>(),
+                                      oe[2].get<double>()},
+                        cfg);
+    int i = 0;
+    for (const auto& st : sc["steps"]) {
+      const std::string ctx = name + " step " + std::to_string(i++);
+      JointMap raw;
+      for (auto it = st["raw"].begin(); it != st["raw"].end(); ++it)
+        raw[it.key()] = golden::num(it.value());
+      const double t = st["t"].get<double>();
+      JointCommand cmd = fl(raw, t, t - 0.01);
+      EXPECT_NEAR(cmd.timestamp, st["timestamp"].get<double>(), 1e-12) << ctx;
+      EXPECT_NEAR(cmd.source_frame_ts, st["source_frame_ts"].get<double>(), 1e-12) << ctx;
+      const auto& exp = st["positions"];
+      ASSERT_EQ(cmd.positions.size(), exp.size()) << ctx;
+      for (auto it = exp.begin(); it != exp.end(); ++it) {
+        ASSERT_TRUE(cmd.positions.count(it.key())) << ctx << " missing " << it.key();
+        EXPECT_NEAR(cmd.positions[it.key()], it.value().get<double>(), 1e-9)
+            << ctx << " joint " << it.key();
+      }
+    }
+  }
 }

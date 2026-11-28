@@ -1,8 +1,11 @@
 #include "itu/depth_lift.hpp"
 
+#include "golden_common.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 using namespace itu;
@@ -64,4 +67,116 @@ TEST(DepthLift, TemporalMedianRejectsLoneSpike) {
   tm(b);
   KeypointMap out = tm(spike);  // window {1.0, 1.1, 9.0} -> median z = 1.1
   EXPECT_NEAR(out["w"].z(), 1.1, 1e-9);
+}
+
+namespace {
+std::vector<std::vector<std::uint16_t>> images_from_json(const golden::json& data) {
+  std::vector<std::vector<std::uint16_t>> imgs;
+  for (const auto& im : data["images"]) {
+    std::vector<std::uint16_t> buf;
+    buf.reserve(im.size());
+    for (const auto& v : im) buf.push_back(static_cast<std::uint16_t>(v.get<int>()));
+    imgs.push_back(std::move(buf));
+  }
+  return imgs;
+}
+
+KeypointMap kp_from_json(const golden::json& j) {
+  KeypointMap kp;
+  for (auto it = j.begin(); it != j.end(); ++it) kp[it.key()] = golden::vec3(it.value());
+  return kp;
+}
+
+void expect_kp(const KeypointMap& got, const golden::json& exp, const std::string& ctx) {
+  ASSERT_EQ(got.size(), exp.size()) << ctx;
+  for (auto it = exp.begin(); it != exp.end(); ++it) {
+    ASSERT_TRUE(got.count(it.key())) << ctx << " missing " << it.key();
+    EXPECT_NEAR((got.at(it.key()) - golden::vec3(it.value())).norm(), 0.0, 1e-9)
+        << ctx << " kp " << it.key();
+  }
+}
+}  // namespace
+
+// Seeded synthetic depth frames (near body + far background + holes + beyond-max
+// pixels) sampled at random pixels / windows / percentiles, incl. image edges.
+TEST(DepthLift, ForegroundDepthGolden) {
+  LOAD_GOLDEN_OR_SKIP("depth_lift.json", data);
+  auto imgs = images_from_json(data);
+  const int h = data["height"].get<int>(), w = data["width"].get<int>();
+  const double scale = data["depth_scale"].get<double>();
+  int i = 0;
+  for (const auto& c : data["foreground"]) {
+    DepthImageView view{imgs[c["image"].get<int>()].data(), h, w};
+    const double d = foreground_depth(view, c["px"].get<int>(), c["py"].get<int>(),
+                                      c["window"].get<int>(), c["percentile"].get<double>(),
+                                      scale, c["depth_max_m"].get<double>());
+    EXPECT_NEAR(d, c["expected"].get<double>(), 1e-9) << "case " << i;
+    ++i;
+  }
+}
+
+// RobustDepthLifter over a frame sequence: hole fill while fresh, drop when
+// stale, lone-spike hold, 1-frame confirmation, per-keypoint skipped frames.
+TEST(DepthLift, RobustLifterSequenceGolden) {
+  LOAD_GOLDEN_OR_SKIP("depth_lift.json", data);
+  auto imgs = images_from_json(data);
+  const int h = data["height"].get<int>(), w = data["width"].get<int>();
+  const auto& p = data["lifter"]["params"];
+  RobustDepthLifter lifter(data["depth_scale"].get<double>(), data["depth_max_m"].get<double>(),
+                           p["window"].get<int>(), p["foreground_percentile"].get<double>(),
+                           p["max_jump_m"].get<double>(), p["max_stale_frames"].get<int>());
+  int fi = 0;
+  for (const auto& fr : data["lifter"]["frames"]) {
+    lifter.begin_frame();
+    DepthImageView view{imgs[fr["image"].get<int>()].data(), h, w};
+    for (const auto& l : fr["lifts"]) {
+      const std::string name = l[0].get<std::string>();
+      const std::string ctx = "frame " + std::to_string(fi) + " " + name;
+      auto d = lifter.lift(name, view, l[1].get<int>(), l[2].get<int>());
+      const auto& exp = fr["expected"][name];
+      if (exp.is_null()) {
+        EXPECT_FALSE(d.has_value()) << ctx;
+      } else {
+        ASSERT_TRUE(d.has_value()) << ctx;
+        EXPECT_NEAR(*d, exp.get<double>(), 1e-9) << ctx;
+      }
+    }
+    ++fi;
+  }
+}
+
+TEST(DepthLift, TemporalMedianSequenceGolden) {
+  LOAD_GOLDEN_OR_SKIP("depth_lift.json", data);
+  for (const auto& c : data["temporal_median"]) {
+    const int window = c["window"].get<int>();
+    TemporalMedianFilter tm(window);
+    int i = 0;
+    for (const auto& fr : c["frames"])
+      expect_kp(tm(kp_from_json(fr["input"])), fr["expected"],
+                "window " + std::to_string(window) + " frame " + std::to_string(i++));
+  }
+}
+
+TEST(DepthLift, BoneLengthStabilizerSequenceGolden) {
+  LOAD_GOLDEN_OR_SKIP("depth_lift.json", data);
+  const auto& p = data["bone_stabilizer"]["params"];
+  BoneLengthStabilizer bs(arm_segments(), p["history"].get<int>(), p["ratio_min"].get<double>(),
+                          p["ratio_max"].get<double>());
+  int i = 0;
+  for (const auto& fr : data["bone_stabilizer"]["frames"])
+    expect_kp(bs(kp_from_json(fr["input"])), fr["expected"], "frame " + std::to_string(i++));
+}
+
+TEST(DepthLift, SegmentConsistencyGateSequenceGolden) {
+  LOAD_GOLDEN_OR_SKIP("depth_lift.json", data);
+  const auto& p = data["segment_gate"]["params"];
+  SegmentConsistencyGate gate(arm_segments(), p["history"].get<int>(),
+                              p["ratio_tol"].get<double>(), p["confirm_frames"].get<int>(),
+                              p["min_history"].get<int>());
+  int i = 0;
+  for (const auto& fr : data["segment_gate"]["frames"]) {
+    const std::string ctx = "frame " + std::to_string(i++);
+    expect_kp(gate(kp_from_json(fr["input"])), fr["expected"], ctx);
+    EXPECT_EQ(gate.rejected(), fr["rejected"].get<int>()) << ctx;
+  }
 }

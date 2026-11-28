@@ -1,0 +1,56 @@
+{
+  "generator": "cpp/tools/golden/gen_golden.py",
+  "hash": "sha256 of json.dumps(payload, sort_keys=True, separators=(',', ':'))",
+  "versions": {
+    "python": "3.11.9",
+    "numpy": "2.4.6",
+    "mujoco": "3.9.0",
+    "pyyaml": "6.0.4"
+  },
+  "files": {
+    "aligner.json": {
+      "sha256": "0a4d8d92f3bf02337b4e76830965d350d3b50c503ab9a48c0aa81fd786706749",
+      "bytes": 5862
+    },
+    "calibration.json": {
+      "sha256": "2d6d00de6b029d9bb9e196939240112a7fc80a4b044b6ff3d24f44a9f47fae2f",
+      "bytes": 41019
+    },
+    "depth_lift.json": {
+      "sha256": "7b195d6892d5174d9f0b0d213cec921a60ef953bd9ba84bfa7a0897e85419e4a",
+      "bytes": 246616
+    },
+    "filter.json": {
+      "sha256": "7b691842e838870964abe4b4432e68544f48174fc5a0e3363aa09619603a495c",
+      "bytes": 120799
+    },
+    "gravity.json": {
+      "sha256": "5648cef3da560309b1273f6aa0e11bf1f7b638ab162184f86f0e3cbe97aaf472",
+      "bytes": 41558
+    },
+    "mathutil.json": {
+      "sha256": "52c97aa2db52b63c26bba6efe662d3687b3b0c9ee3bf71e175923ab181d25503",
+      "bytes": 1289
+    },
+    "numik.json": {
+      "sha256": "63a562c55ea96289c93257967252c046e113566f873aa8516ab037aed3d97cf4",
+      "bytes": 4265
+    },
+    "one_euro.json": {
+      "sha256": "15b5b51b8bd77990220479c64de4d16181caef2cc3b49974ae208662ed46e4c5",
+      "bytes": 462
+    },
+    "publisher.json": {
+      "sha256": "c4e43df2ff165a2fbfa4a51cf98b2b975a46f8637f26b4aa54bb156f0ad649f8",
+      "bytes": 5772
+    },
+    "retarget.json": {
+      "sha256": "ab9b29a7c18472ec97836c988d49df31892697763901955a7d25e01cc6d74c23",
+      "bytes": 42842
+    },
+    "safety.json": {
+      "sha256": "59de15426804b9f2ea4bb75ab20d149df47d129ed6b6204aa581bce520496332",
+      "bytes": 29653
+    }
+  }
+}

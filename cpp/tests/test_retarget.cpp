@@ -20,6 +20,9 @@ TEST(Retarget, FullUpperBodyGolden) {
                         {0.0, 0.0, 0.0}};
     Calibration cal;
     cal.operator_arm_length = c["calibration"]["operator_arm_length"].get<double>();
+    for (auto it = c["calibration"]["rest_offsets"].begin();
+         it != c["calibration"]["rest_offsets"].end(); ++it)
+      cal.rest_offsets[it.key()] = it.value().get<double>();
 
     JointMap out = retarget_full_upper_body(aligned, robot, cal, c["decouple"].get<bool>());
 
@@ -42,4 +45,70 @@ TEST(Retarget, MissingArmKeypointThrows) {
   Calibration cal;
   cal.operator_arm_length = 0.5;
   EXPECT_THROW(retarget_arm(aligned, Side::Right, robot, cal), SingularConfigurationError);
+}
+
+namespace {
+AlignedFrame aligned_from_json(const golden::json& f) {
+  AlignedFrame a;
+  for (auto it = f["keypoints"].begin(); it != f["keypoints"].end(); ++it)
+    a.keypoints[it.key()] = golden::vec3(it.value());
+  a.rotation = Eigen::Matrix3d::Identity();
+  a.rpy = golden::vec3(f["rpy"]);
+  return a;
+}
+
+void expect_joints(const JointMap& got, const golden::json& exp, const std::string& ctx) {
+  ASSERT_EQ(got.size(), exp.size()) << ctx;
+  for (auto it = exp.begin(); it != exp.end(); ++it) {
+    ASSERT_TRUE(got.count(it.key())) << ctx << " missing " << it.key();
+    EXPECT_NEAR(got.at(it.key()), it.value().get<double>(), 1e-9) << ctx << " " << it.key();
+  }
+}
+}  // namespace
+
+// CalibrationCollector over a seeded noisy sequence: deque eviction, a frame
+// whose right arm fails, finalise with/without robot (circular-mean rest
+// offsets), then retargeting with those offsets.
+TEST(Retarget, CalibrationCollectorGolden) {
+  LOAD_GOLDEN_OR_SKIP("calibration.json", data);
+  const int target = data["target_frames"].get<int>();
+  std::vector<AlignedFrame> frames;
+  for (const auto& f : data["frames"]) frames.push_back(aligned_from_json(f));
+  RobotGeometry robot{data["robot"]["upper"].get<double>(), data["robot"]["lower"].get<double>(),
+                      {0.0, 0.0, 0.0}};
+
+  {
+    CalibrationCollector col(target);
+    for (const auto& f : frames) col.push(f);
+    ASSERT_TRUE(col.ready());
+    Calibration cal = col.finalise();
+    EXPECT_NEAR(cal.operator_arm_length,
+                data["no_robot"]["operator_arm_length"].get<double>(), 1e-9);
+    EXPECT_TRUE(cal.rest_offsets.empty());
+  }
+  for (const auto& r : data["with_robot"]) {
+    const bool decouple = r["decouple"].get<bool>();
+    const std::string ctx = decouple ? "decoupled" : "coupled";
+    CalibrationCollector col(target);
+    for (const auto& f : frames) col.push(f);
+    Calibration cal = col.finalise(robot, decouple);
+    EXPECT_NEAR(cal.operator_arm_length, r["operator_arm_length"].get<double>(), 1e-9) << ctx;
+    expect_joints(cal.rest_offsets, r["rest_offsets"], ctx + " rest_offsets");
+    const auto& after = r["retarget_last4"];
+    for (std::size_t i = 0; i < after.size(); ++i) {
+      const auto& f = frames[frames.size() - after.size() + i];
+      expect_joints(retarget_full_upper_body(f, robot, cal, decouple), after[i],
+                    ctx + " retarget[" + std::to_string(i) + "]");
+    }
+  }
+}
+
+TEST(Retarget, EstimateArmLengthGolden) {
+  LOAD_GOLDEN_OR_SKIP("calibration.json", data);
+  for (const auto& c : data["arm_length"]) {
+    KeypointMap kp;
+    for (auto it = c["keypoints"].begin(); it != c["keypoints"].end(); ++it)
+      kp[it.key()] = golden::vec3(it.value());
+    EXPECT_NEAR(estimate_arm_length(kp), c["expected"].get<double>(), 1e-9);
+  }
 }

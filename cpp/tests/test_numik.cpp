@@ -14,7 +14,7 @@ using namespace itu;
 namespace {
 RobotConfig config_from_json(const golden::json& c) {
   RobotConfig cfg;
-  cfg.model_path = c["model_path"].get<std::string>();
+  cfg.model_path = golden::repo_path(c["model_path"].get<std::string>());
   const auto& R = c["operator_to_robot_R"];
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j) cfg.operator_to_robot_R(i, j) = R[i][j].get<double>();
@@ -100,7 +100,8 @@ TEST(NumIK, BadBodyNameThrowsWithoutLeak) {
 
 TEST(MuJoCoPublisher, DoubleStartIsIdempotentAndRestartReloads) {
   LOAD_GOLDEN_OR_SKIP("numik.json", data);
-  const std::string model_path = data["config"]["model_path"].get<std::string>();
+  const std::string model_path =
+      golden::repo_path(data["config"]["model_path"].get<std::string>());
   MuJoCoPublisher pub(model_path, /*rate_hz=*/100);
   JointCommand c;
   c.timestamp = perf_now_seconds();

@@ -349,3 +349,26 @@ TEST(Publisher, StaleInputWarnsOncePerSetpoint) {
   mp.interpolate(3.0);
   EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale"), 2);
 }
+
+// Interleaved set_target / interpolate timing sequence: none yet, single
+// setpoint hold, u clamped to [0,1], stale hold, zero span, joints only in prev
+// (dropped) / only in next (carried).
+TEST(Publisher, InterpolateTimingSequenceGolden) {
+  LOAD_GOLDEN_OR_SKIP("publisher.json", data);
+  MockPublisher mp;  // not started — interpolate() is pure
+  int i = 0;
+  for (const auto& op : data["ops"]) {
+    const std::string ctx = "op " + std::to_string(i++);
+    if (op["op"] == "set") {
+      mp.set_target(cmd_from_json(op["cmd"]));
+      continue;
+    }
+    auto c = mp.interpolate(op["now"].get<double>());
+    if (op["expected"].is_null()) {
+      EXPECT_FALSE(c.has_value()) << ctx;
+    } else {
+      ASSERT_TRUE(c.has_value()) << ctx;
+      expect_cmd_eq(*c, op["expected"], ctx);
+    }
+  }
+}

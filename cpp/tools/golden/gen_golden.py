@@ -5,15 +5,32 @@ under cpp/tests/golden/data/ capturing inputs + expected outputs of the Python
 modules. The C++ golden tests read those JSONs and assert numeric equality, so
 the port is pinned to the reference bit-for-bit (within tolerance).
 
-    python cpp/tools/golden/gen_golden.py
+    python cpp/tools/golden/gen_golden.py           # (re)write data/*.json + manifest
+    python cpp/tools/golden/gen_golden.py --check   # regenerate to a temp dir, diff
 
-Deterministic: no RNG, no timestamps — same inputs every run.
+The JSON is COMMITTED. Regenerate only intentionally (Python reference change
+or a deliberate dependency bump) and say why in the commit message. `--check`
+regenerates into a temp directory and compares against the committed files
+(numeric tolerance 1e-12, mixed abs/rel), reporting every drifted file/key and
+exiting nonzero, so a numpy/mujoco version drift cannot move the baseline
+silently. `manifest.json` records the generator's python/numpy/mujoco/pyyaml
+versions and a content hash per file (sha256 of the canonical JSON:
+sort_keys, compact separators — independent of line endings / git autocrlf).
+
+Deterministic: no timestamps; the synthetic sequences use seeded numpy RNGs
+(np.random.default_rng(<fixed seed>)), so the same inputs are produced every run.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
+import logging
+import math
+import platform
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -91,10 +108,49 @@ def gen_gravity() -> dict:
     for s in samples:
         up = est.update(np.array(s, dtype=np.float64))
         out.append(None if up is None else _v(up))
+    # Longer seeded sequences: tilting camera, shake outliers, zero samples, a
+    # flipped axis_sign; per step the update() result, up(), ready and stats.
+    from tracker.gravity import tilt_degrees
+
+    rng = np.random.default_rng(1101)
+    sequences = []
+    for p in (
+        {"lpf_alpha": 0.05, "warmup_frames": 5, "norm_tol": 0.20, "axis_sign": -1.0},
+        {"lpf_alpha": 0.5, "warmup_frames": 1, "norm_tol": 0.05, "axis_sign": 1.0},
+    ):
+        e = GravityEstimator(**p)
+        steps = []
+        for i in range(40):
+            tilt = 0.3 * math.sin(i / 7.0)
+            a = g * np.array([math.sin(tilt), -math.cos(tilt), 0.1 * math.cos(i / 5.0)])
+            a = a + rng.normal(0.0, 0.08, 3)
+            if i % 11 == 7:
+                a = a * 1.8   # shake -> outlier
+            if i == 13:
+                a = np.zeros(3)  # dropped sample
+            res = e.update(a)
+            up = e.up
+            steps.append({
+                "accel": _v(a),
+                "result": None if res is None else _v(res),
+                "up": None if up is None else _v(up),
+                "ready": bool(e.ready),
+                "stats": list(e.stats),
+            })
+        sequences.append({"params": p, "steps": steps})
+
+    tilt_cases = []
+    for up_v, lvl in (([0.0, -1.0, 0.0], [0.0, -1.0, 0.0]), ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+                      ([0.1, -0.98, 0.05], [0.0, -1.0, 0.0]), ([0.0, 2.0, 0.0], [0.0, -1.0, 0.0]),
+                      ([0.3, -0.4, 0.5], [0.0, 0.0, 3.0])):
+        tilt_cases.append({"up": up_v, "level_up": lvl,
+                           "expected": float(tilt_degrees(np.array(up_v), np.array(lvl)))})
     return {
         "params": {"lpf_alpha": 0.2, "warmup_frames": 3, "norm_tol": 0.30, "axis_sign": 1.0},
         "samples": samples,
         "expected_up": out,
+        "sequences": sequences,
+        "tilt": tilt_cases,
     }
 
 
@@ -183,7 +239,144 @@ def gen_retarget() -> list:
                     "expected": {j: float(v) for j, v in out.items()},
                 }
             )
+
+    # Hand keypoints -> wrist yaw/pitch branch, incl. its degenerate exits, a
+    # failing arm (zero-vector elbow -> that arm omitted, defaults kept) and a
+    # calibration with rest offsets (offset subtraction + _wrap_pi).
+    offsets = {"r_shoulder_pitch": 0.1, "r_wrist_yaw": -3.0, "l_wrist_yaw": 3.0,
+               "l_wrist_pitch": -0.4, "r_shoulder_yaw": 2.9, "torso_yaw": 0.5}
+    for name, mutate, rest in (
+        ("bent_hands", None, {}),
+        ("reach_hands", None, {}),
+        ("bent_hands", "middle_at_wrist", {}),
+        ("bent_hands", "palm_collapsed", {}),
+        ("hang_hands", None, {}),
+        ("reach_hands", "left_elbow_zero", {}),
+        ("bent_hands", None, offsets),
+        ("reach_hands", None, offsets),
+    ):
+        aligned = align_to_torso(_hand_pose(name), gravity_up=grav)
+        kp = dict(aligned.keypoints)
+        if mutate == "middle_at_wrist":  # ||hm - wrist|| <= 1e-4 -> branch skipped
+            kp["right_hand_middle_mcp"] = kp["right_wrist"].copy()
+            kp["left_hand_middle_mcp"] = kp["left_wrist"] + 5e-5
+        elif mutate == "palm_collapsed":  # index == pinky -> (0, 0) but keys present
+            kp["right_hand_index_mcp"] = kp["right_hand_pinky_mcp"].copy()
+            kp["left_hand_index_mcp"] = kp["left_hand_pinky_mcp"].copy()
+        elif mutate == "left_elbow_zero":
+            kp["left_elbow"] = np.zeros(3)
+        aligned.keypoints = kp
+        cal_r = Calibration(operator_arm_length=0.50, rest_offsets=dict(rest))
+        for decouple in (False, True):
+            out = retarget_full_upper_body(aligned, robot, cal_r, decouple_pitch_elbow=decouple)
+            tag = "_".join(x for x in (name, mutate, "offsets" if rest else None) if x)
+            cases.append(
+                {
+                    "name": f"{tag}_{'decoupled' if decouple else 'coupled'}",
+                    "aligned_keypoints": {k: _v(v) for k, v in kp.items()},
+                    "rpy": list(aligned.rpy),
+                    "robot": {"upper": 0.25, "lower": 0.25},
+                    "calibration": {"operator_arm_length": 0.50,
+                                    "rest_offsets": {k: float(v) for k, v in rest.items()}},
+                    "decouple": decouple,
+                    "expected": {j: float(v) for j, v in out.items()},
+                }
+            )
     return cases
+
+
+_HANDS = {
+    # name -> per-side offsets from the wrist (camera frame) for middle/index/pinky MCP.
+    "bent_hands": {
+        "right": ([-0.02, 0.07, 0.05], [0.02, 0.06, 0.06], [-0.06, 0.06, 0.03]),
+        "left": ([0.02, 0.07, 0.05], [-0.02, 0.06, 0.06], [0.06, 0.06, 0.03]),
+    },
+    "reach_hands": {
+        "right": ([0.0, 0.03, 0.08], [0.03, 0.0, 0.07], [-0.04, 0.02, 0.06]),
+        "left": ([0.01, -0.02, 0.09], [0.0, -0.04, 0.07], [0.0, 0.04, 0.07]),
+    },
+    "hang_hands": {  # forearm parallel to gravity -> wrist yaw 0, pitch still set
+        "right": ([0.0, 0.08, 0.03], [0.03, 0.07, 0.0], [-0.03, 0.07, 0.01]),
+        "left": ([0.02, 0.08, 0.0], [-0.03, 0.07, 0.02], [0.03, 0.07, -0.01]),
+    },
+}
+
+
+def _hand_pose(name: str) -> SkeletonFrame:
+    """Camera-frame pose with MediaPipe-style hand MCP keypoints."""
+    if name == "hang_hands":
+        frame = _pose("tpose")
+        kp = dict(frame.keypoints)
+        kp["right_elbow"] = np.array([-0.22, -0.05, 0.10])
+        kp["right_wrist"] = np.array([-0.22, 0.20, 0.10])  # forearm straight down (+y)
+        kp["left_elbow"] = np.array([0.22, -0.05, 0.10])
+        kp["left_wrist"] = np.array([0.22, 0.20, 0.10])
+    else:
+        frame = _pose("bent" if name == "bent_hands" else "reach")
+        kp = dict(frame.keypoints)
+    for side, (mid, idx, pinky) in _HANDS[name].items():
+        w = kp[f"{side}_wrist"]
+        kp[f"{side}_hand_middle_mcp"] = w + np.array(mid)
+        kp[f"{side}_hand_index_mcp"] = w + np.array(idx)
+        kp[f"{side}_hand_pinky_mcp"] = w + np.array(pinky)
+    return SkeletonFrame(timestamp=0.0, keypoints=kp, confidence={k: 1.0 for k in kp})
+
+
+def gen_calibration() -> dict:
+    """CalibrationCollector over a seeded noisy hand pose (deque cap, a frame with a
+    failing right arm), finalise with/without robot, then retarget with the
+    resulting rest offsets; plus estimate_arm_length."""
+    from core.retarget import CalibrationCollector, estimate_arm_length
+
+    rng = np.random.default_rng(4242)
+    grav = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    robot = RobotGeometry(upper_arm_length=0.25, lower_arm_length=0.25,
+                          shoulder_offset=(0.0, 0.0, 0.0))
+    target = 10
+    frames = []
+    for i in range(13):  # 13 > target -> the first 3 are evicted
+        base = _hand_pose("bent_hands" if i % 2 else "reach_hands")
+        kp = {k: v + rng.normal(0.0, 0.006, 3) for k, v in base.keypoints.items()}
+        aligned = align_to_torso(SkeletonFrame(timestamp=0.0, keypoints=kp,
+                                               confidence=base.confidence), gravity_up=grav)
+        if i == 8:
+            aligned.keypoints = dict(aligned.keypoints, right_elbow=np.zeros(3))
+        frames.append(aligned)
+
+    def fr(a) -> dict:
+        return {"keypoints": {k: _v(v) for k, v in a.keypoints.items()}, "rpy": list(a.rpy)}
+
+    results = []
+    for decouple in (False, True):
+        col = CalibrationCollector(target_frames=target)
+        for f in frames:
+            col.push(f)
+        cal = col.finalise(robot=robot, decouple_pitch_elbow=decouple)
+        after = []
+        for f in frames[-4:]:
+            out = retarget_full_upper_body(f, robot, cal, decouple_pitch_elbow=decouple)
+            after.append({j: float(v) for j, v in out.items()})
+        results.append({
+            "decouple": decouple,
+            "operator_arm_length": float(cal.operator_arm_length),
+            "rest_offsets": {k: float(v) for k, v in cal.rest_offsets.items()},
+            "retarget_last4": after,
+        })
+    col = CalibrationCollector(target_frames=target)
+    for f in frames:
+        col.push(f)
+    no_robot = col.finalise()
+    return {
+        "target_frames": target,
+        "robot": {"upper": 0.25, "lower": 0.25},
+        "frames": [fr(f) for f in frames],
+        "no_robot": {"operator_arm_length": float(no_robot.operator_arm_length),
+                     "rest_offsets": {k: float(v) for k, v in no_robot.rest_offsets.items()}},
+        "with_robot": results,
+        "arm_length": [{"keypoints": {k: _v(v) for k, v in f.keypoints.items()},
+                        "expected": float(estimate_arm_length(f.keypoints))}
+                       for f in frames[:3]],
+    }
 
 
 def gen_numik() -> dict:
@@ -219,7 +412,9 @@ def gen_numik() -> dict:
     ik = rc.get("ik", {})
     return {
         "config": {
-            "model_path": rc["model_path"],
+            # Repo-relative (posix) so the committed file is machine-independent;
+            # the C++ test resolves it against the repo root.
+            "model_path": Path(rc["model_path"]).relative_to(ROOT).as_posix(),
             "operator_to_robot_R": rc.get("operator_to_robot_R", [[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
             "ik": {
                 "damping": float(ik.get("damping", 0.08)),
@@ -267,7 +462,39 @@ def gen_publisher() -> dict:
     angles = [0.0, 1.5707963267948966, -1.5707963267948966, 3.14159, -3.14159, 0.5, 10.0, -10.0]
     dxl = [{"angle": ang, "unit": int(angle_rad_to_dxl_unit(ang))} for ang in angles]
 
+    # Interleaved set_target / _interpolate timing sequence (pure function of the
+    # setpoint timestamps + now): none-yet, single-setpoint hold (even when old),
+    # u clamped below 0 / above 1, stale hold, zero span (same timestamps), joints
+    # only in prev (dropped) / only in next (carried).
+    def J(ts: float, pos: dict, sft: float) -> JointCommand:
+        return JointCommand(timestamp=ts, positions=pos, source_frame_ts=sft)
+
+    script = [
+        ("interp", 0.0),
+        ("set", J(1.0, {"j1": 0.0, "j2": 1.0}, 0.95)),
+        ("interp", 1.0), ("interp", 1.5),
+        ("set", J(1.1, {"j1": 1.0, "j2": -1.0, "j3": 0.5}, 1.05)),
+        ("interp", 1.05), ("interp", 0.9), ("interp", 1.2), ("interp", 1.31),
+        ("set", J(1.1, {"j1": 2.0}, 1.08)),
+        ("interp", 1.1), ("interp", 1.15),
+        ("set", J(2.0, {"j1": -1.0, "j4": 3.0}, 1.9)),
+        ("interp", 1.5), ("interp", 2.0), ("interp", 2.13),
+        ("set", J(2.05, {"j1": 0.5}, 2.0)),
+        ("interp", 2.02), ("interp", 2.5), ("interp", 2.26),
+    ]
+    mp2 = MockPublisher()
+    ops = []
+    for kind, arg in script:
+        if kind == "set":
+            mp2.set_target(arg)
+            ops.append({"op": "set", "cmd": _cmd_json(arg)})
+        else:
+            c = mp2._interpolate(arg)  # noqa: SLF001
+            ops.append({"op": "interp", "now": arg,
+                        "expected": None if c is None else _cmd_json(c)})
+
     return {
+        "ops": ops,
         "cmdA": _cmd_json(a),
         "cmdB": _cmd_json(b),
         "nows": nows,
@@ -443,25 +670,437 @@ def gen_safety() -> dict:
     return {"scenarios": scenarios}
 
 
-def main() -> int:
-    OUT.mkdir(parents=True, exist_ok=True)
-    data = {
+def gen_filter() -> dict:
+    """OneEuro multi-channel sequences with varying dt (incl. repeated / backward
+    timestamps and reset()), KeypointSmoother, and the full FilterAndLimiter
+    pipeline: velocity violations, non-finite samples (also on the first frame),
+    joint drop-out / reappear, long gaps (max_dt_s cap), ±π unwrap, soft clamps."""
+    from core.filter import (
+        FilterAndLimiter,
+        JointLimiterConfig,
+        JointLimits,
+        KeypointSmoother,
+        default_limits_from_mechanical,
+    )
+
+    rng = np.random.default_rng(777)
+
+    # --- OneEuro channels -------------------------------------------------
+    one_euro = []
+    for params in ((0.5, 0.05, 1.0), (1.0, 0.5, 2.0), (2.0, 0.0, 1.0)):
+        p = OneEuroParams(*params)
+        for ch in range(3):
+            f = OneEuroFilter(p)
+            t = 0.0
+            samples, expected = [], []
+            for i in range(60):
+                if i == 30 and ch == 1:
+                    f.reset()
+                    samples.append("reset")
+                    expected.append(None)
+                    continue
+                if i == 20:
+                    dt = 0.0          # repeated timestamp -> dt clamps to 1e-6
+                elif i == 40:
+                    dt = -0.01        # backward timestamp -> dt clamps to 1e-6
+                else:
+                    dt = float(rng.uniform(0.005, 0.08))
+                t += dt
+                x = math.sin(1.3 * t + ch) + (0.8 if i >= 45 else 0.0) + float(rng.normal(0, 0.02))
+                samples.append([x, t])
+                expected.append(float(f.update(x, t)))
+            one_euro.append({"params": list(params), "samples": samples, "expected": expected})
+
+    # --- KeypointSmoother -------------------------------------------------
+    sm_params = (1.2, 0.3, 1.0)
+    sm = KeypointSmoother(OneEuroParams(*sm_params))
+    sm_frames = []
+    t = 0.0
+    for i in range(25):
+        t += float(rng.uniform(0.02, 0.05))
+        kp = {
+            "p": np.array([0.1 * i, -0.2, 1.0]) + rng.normal(0, 0.01, 3),
+            "q": np.array([0.3, 0.05 * i, 0.9]) + rng.normal(0, 0.01, 3),
+            "r": np.array([-0.4, 0.1, 1.1]) + rng.normal(0, 0.01, 3),  # never has conf
+        }
+        conf = {"p": 1.0, "q": 0.0 if i in (8, 9) else 0.9}
+        if i == 15:
+            conf["p"] = 1e-7  # below 1e-6 -> rejected, filter reset
+        frame = SkeletonFrame(timestamp=t, keypoints=kp, confidence=conf)
+        out = sm.smooth(frame)
+        sm_frames.append({
+            "timestamp": t,
+            "keypoints": {k: _v(v) for k, v in kp.items()},
+            "confidence": conf,
+            "expected": {k: _v(v) for k, v in out.keypoints.items()},
+        })
+
+    # --- FilterAndLimiter scenarios ---------------------------------------
+    nan, inf = float("nan"), float("inf")
+
+    def run(name, oe, limits_json, cfg, frames) -> dict:
+        fl = FilterAndLimiter(one_euro=OneEuroParams(*oe), limiter=cfg)
+        steps = []
+        for ts, pos in frames:
+            cmd = fl(dict(pos), ts, ts - 0.01)
+            steps.append({
+                "t": ts,
+                "raw": {k: _enc(v) for k, v in pos.items()},
+                "timestamp": float(cmd.timestamp),
+                "source_frame_ts": float(cmd.source_frame_ts),
+                "positions": {k: float(v) for k, v in cmd.positions.items()},
+            })
+        return {"name": name, "one_euro": list(oe), "limiter": limits_json, "steps": steps}
+
+    lim = {"a": (-1.0, 1.0, 2.0), "b": (-0.5, 0.5, 1.0), "c": (-4.0, 4.0, 3.0)}
+    cfg = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim.items()},
+                             velocity_violation_factor=5.0, max_dt_s=0.15)
+    lim_json = {"limits": {k: list(v) for k, v in lim.items()},
+                "velocity_violation_factor": 5.0, "max_dt_s": 0.15}
+    frames = []
+    t, a, b = 0.0, 0.0, 0.0
+    for i in range(50):
+        t += 0.5 if i == 32 else float(rng.uniform(0.02, 0.05))  # one long gap
+        a = min(a + float(rng.normal(0.02, 0.03)), 1.4)            # drifts past soft_max
+        b = b + float(rng.normal(0.0, 0.02))
+        c = math.pi + 0.4 * math.sin(i / 3.0)
+        c = (c + math.pi) % (2.0 * math.pi) - math.pi              # oscillates across ±π
+        d = 0.5 * math.sin(i / 4.0)
+        pos = {"a": a, "b": b, "c": c, "d": d}
+        if i == 10:
+            pos["a"] = a + 1.5          # 5x velocity violation -> a held
+        if i == 15:
+            pos["b"] = nan              # whole frame held (returns last command)
+        if i == 16:
+            pos["d"] = inf
+        if 20 <= i < 28:
+            del pos["b"]                # drop-out, reappears at 28 far away
+        if i == 28:
+            pos["b"] = 0.45
+        if i >= 40:
+            pos["e"] = 0.1 * (i - 40)   # new joint without limits mid-sequence
+        frames.append((t, pos))
+    scenarios = [run("main", (1.5, 0.3, 1.0), lim_json, cfg, frames)]
+
+    lim2 = {"x": (0.2, 1.0, 1.0)}
+    cfg2 = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim2.items()},
+                              velocity_violation_factor=3.0, max_dt_s=0.1)
+    frames2 = [(0.0, {"x": nan, "y": 0.3})]  # no prior command -> zeros, clamped
+    frames2 += [(0.03 * i, {"x": 0.5 + 0.01 * i, "y": 0.3 - 0.02 * i}) for i in range(1, 12)]
+    scenarios.append(run("nan_first", (1.0, 0.05, 1.0),
+                         {"limits": {k: list(v) for k, v in lim2.items()},
+                          "velocity_violation_factor": 3.0, "max_dt_s": 0.1},
+                         cfg2, frames2))
+
+    mech = {"x": (-1.0, 1.0), "y": (-2.0, 0.5)}
+    cfg3 = default_limits_from_mechanical(mech, 0.9, 1.5)
+    frames3 = [(0.04 * i, {"x": 1.2 * math.sin(i / 5.0), "y": -0.1 * i}) for i in range(20)]
+    sc3 = run("mechanical", (0.8, 0.1, 1.0), None, cfg3, frames3)
+    sc3["mechanical"] = {"joints": {k: list(v) for k, v in mech.items()},
+                         "factor": 0.9, "max_velocity": 1.5}
+    sc3["expected_limits"] = {k: [v.soft_min, v.soft_max, v.max_velocity]
+                              for k, v in cfg3.limits.items()}
+    scenarios.append(sc3)
+
+    return {
+        "one_euro": one_euro,
+        "smoother": {"params": list(sm_params), "frames": sm_frames},
+        "limiter": scenarios,
+    }
+
+
+def gen_depth_lift() -> dict:
+    """Seeded synthetic depth frames + keypoint pixel sequences through
+    foreground_depth, RobustDepthLifter (hole fill / stale drop / spike hold /
+    confirm), TemporalMedianFilter, BoneLengthStabilizer, SegmentConsistencyGate."""
+    from tracker.depth_lift import (
+        ARM_SEGMENTS,
+        BoneLengthStabilizer,
+        RobustDepthLifter,
+        SegmentConsistencyGate,
+        TemporalMedianFilter,
+        foreground_depth,
+    )
+
+    rng = np.random.default_rng(20261129)
+    H, W = 24, 32
+
+    def make(body_raw: int | None) -> np.ndarray:
+        img = 3000 + rng.integers(-40, 41, size=(H, W))
+        if body_raw is None:
+            return np.zeros((H, W), dtype=np.uint16)
+        body = np.zeros((H, W), dtype=bool)
+        body[6:18, 10:22] = True
+        img[body] = body_raw + rng.integers(-15, 16, size=int(body.sum()))
+        img[rng.random((H, W)) < 0.06] = 0       # holes
+        img[rng.random((H, W)) < 0.03] = 6000    # beyond depth_max
+        return img.astype(np.uint16)
+
+    images = [make(1000), make(1080), make(None), make(2000), make(2050)]
+    scale, dmax = 0.001, 4.0
+
+    fg_cases = []
+    for idx in (0, 1, 3):
+        img = images[idx]
+        for _ in range(14):
+            # >= -1: numpy would wrap a negative slice end (px + r + 1 < 0) — see report.
+            px, py = int(rng.integers(-1, W + 2)), int(rng.integers(-1, H + 2))
+            win = int(rng.choice([1, 3, 4, 5, 7, 9]))
+            pct = float(rng.choice([0.0, 25.0, 40.0, 50.0, 100.0]))
+            for dm in (dmax, 1.5):
+                fg_cases.append({"image": idx, "px": px, "py": py, "window": win,
+                                 "percentile": pct, "depth_max_m": dm,
+                                 "expected": foreground_depth(img, px, py, win, pct, scale, dm)})
+
+    lp = {"window": 5, "foreground_percentile": 40.0, "max_jump_m": 0.25, "max_stale_frames": 3}
+    lifter = RobustDepthLifter(scale, dmax, **lp)
+    points = {"wrist": (16, 12), "elbow": (10, 8), "corner": (0, 0), "far": (31, 23)}
+    seq = [0, 0, 1, 3, 1, 3, 4, 4, 2, 2, 2, 2, 2, 0, 3, 3, 0, 1]
+    lift_frames = []
+    for fi, idx in enumerate(seq):
+        lifter.begin_frame()
+        names = [n for n in points if not (n == "elbow" and fi in (5, 6))]  # elbow skipped
+        res = {}
+        for n in names:
+            px, py = points[n]
+            d = lifter.lift(n, images[idx], px, py)
+            res[n] = None if d is None else float(d)
+        lift_frames.append({"image": idx, "lifts": [[n, *points[n]] for n in names],
+                            "expected": res})
+
+    # 3D keypoint sequences (torso-ish metric coords, never near the origin).
+    base = {
+        "left_shoulder": [0.18, -0.30, 1.20], "left_elbow": [0.30, -0.10, 1.15],
+        "left_wrist": [0.35, 0.12, 1.05], "right_shoulder": [-0.18, -0.30, 1.20],
+        "right_elbow": [-0.30, -0.10, 1.15], "right_wrist": [-0.35, 0.12, 1.05],
+        "head": [0.0, -0.55, 1.22],
+    }
+
+    def noisy(i: int) -> dict:
+        kp = {k: np.array(v) + rng.normal(0, 0.008, 3) for k, v in base.items()}
+        kp["left_wrist"] = kp["left_wrist"] + np.array([0.0, 0.0, -0.01 * i])
+        return kp
+
+    def enc_kp(kp: dict) -> dict:
+        return {k: _v(v) for k, v in kp.items()}
+
+    tm_cases = []
+    for window in (3, 4, 1):
+        tm = TemporalMedianFilter(window=window)
+        frames = []
+        for i in range(14):
+            kp = noisy(i)
+            if i == 5:
+                kp["right_wrist"] = kp["right_wrist"] + np.array([0.0, 0.0, 0.6])  # spike
+            if i == 7:
+                kp["left_elbow"] = np.zeros(3)                   # rejected -> history reset
+            if i == 9:
+                del kp["head"]                                    # absent this frame
+            out = tm(kp)
+            frames.append({"input": enc_kp(kp), "expected": enc_kp(out)})
+        tm_cases.append({"window": window, "frames": frames})
+
+    bs = BoneLengthStabilizer(ARM_SEGMENTS, history=5, ratio_min=0.8, ratio_max=1.25)
+    bs_frames = []
+    for i in range(16):
+        kp = noisy(i)
+        if i == 6:
+            kp["right_elbow"] = kp["right_shoulder"] + 2.0 * (kp["right_elbow"] - kp["right_shoulder"])
+        if i == 9:
+            kp["left_elbow"] = np.zeros(3)
+        if i == 11:
+            del kp["right_wrist"]
+        if i == 12:
+            kp["left_wrist"] = kp["left_elbow"] + 0.4 * (kp["left_wrist"] - kp["left_elbow"])
+        out = bs(kp)
+        bs_frames.append({"input": enc_kp(kp), "expected": enc_kp(out)})
+
+    gp = {"history": 12, "ratio_tol": 0.35, "confirm_frames": 3, "min_history": 4}
+    gate = SegmentConsistencyGate(ARM_SEGMENTS, **gp)
+    gate_frames = []
+    for i in range(30):
+        kp = noisy(0)
+        if i == 6:   # lone right upper-arm spike -> held
+            kp["right_elbow"] = kp["right_shoulder"] + 2.0 * (kp["right_elbow"] - kp["right_shoulder"])
+        if 9 <= i <= 13:  # persistent left forearm scale change -> confirmed after 3
+            kp["left_wrist"] = kp["left_elbow"] + 1.6 * (kp["left_wrist"] - kp["left_elbow"])
+        if i == 14:
+            kp["right_wrist"] = np.zeros(3)
+        if i == 15:
+            del kp["right_shoulder"]
+        if i in (21, 22):  # inconsistent spikes -> pending restarts, both held
+            s = 2.2 if i == 21 else 0.3
+            kp["right_wrist"] = kp["right_elbow"] + s * (kp["right_wrist"] - kp["right_elbow"])
+        out = gate(kp)
+        gate_frames.append({"input": enc_kp(kp), "expected": enc_kp(out),
+                            "rejected": int(gate.rejected)})
+
+    return {
+        "height": H,
+        "width": W,
+        "depth_scale": scale,
+        "depth_max_m": dmax,
+        "images": [[int(x) for x in img.ravel()] for img in images],
+        "foreground": fg_cases,
+        "lifter": {"params": lp, "frames": lift_frames},
+        "temporal_median": tm_cases,
+        "bone_stabilizer": {"params": {"history": 5, "ratio_min": 0.8, "ratio_max": 1.25},
+                            "frames": bs_frames},
+        "segment_gate": {"params": gp, "frames": gate_frames},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generation, manifest, --check
+# ---------------------------------------------------------------------------
+
+TOL = 1e-12  # --check: |a-b| <= TOL * max(1, |a|, |b|)
+
+
+def generate_all() -> dict:
+    return {
         "mathutil.json": gen_mathutil(),
         "one_euro.json": gen_one_euro(),
+        "filter.json": gen_filter(),
         "gravity.json": gen_gravity(),
         "aligner.json": gen_aligner(),
         "retarget.json": gen_retarget(),
+        "calibration.json": gen_calibration(),
+        "depth_lift.json": gen_depth_lift(),
         "publisher.json": gen_publisher(),
         "safety.json": gen_safety(),
+        # Needs `mujoco` (same version as the C++ MuJoCo SDK). Golden data is
+        # committed, so a partial regeneration is an error, not a skip.
+        "numik.json": gen_numik(),
     }
-    # numik needs the optional `mujoco` dependency; skip cleanly if unavailable.
-    try:
-        data["numik.json"] = gen_numik()
-    except Exception as exc:  # noqa: BLE001
-        print(f"skipping numik golden (mujoco unavailable?): {exc}")
-    for fname, payload in data.items():
-        (OUT / fname).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"wrote {OUT / fname}")
+
+
+def canonical_hash(payload) -> str:
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def versions() -> dict:
+    from importlib import metadata
+
+    def ver(pkg: str):
+        try:
+            return metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            return None
+
+    return {"python": platform.python_version(), "numpy": np.__version__,
+            "mujoco": ver("mujoco"), "pyyaml": ver("PyYAML")}
+
+
+def write_all(out_dir: Path, data: dict) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for fname in sorted(data):
+        text = json.dumps(data[fname], indent=2, allow_nan=False) + "\n"
+        (out_dir / fname).write_text(text, encoding="utf-8", newline="\n")
+        files[fname] = {"sha256": canonical_hash(data[fname]), "bytes": len(text.encode("utf-8"))}
+    manifest = {
+        "generator": "cpp/tools/golden/gen_golden.py",
+        "hash": "sha256 of json.dumps(payload, sort_keys=True, separators=(',', ':'))",
+        "versions": versions(),
+        "files": files,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                           encoding="utf-8", newline="\n")
+    return manifest
+
+
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def diff(a, b, path: str, out: list) -> None:
+    """Collect differences between regenerated `a` and committed `b`."""
+    if _num(a) and _num(b):
+        if not abs(a - b) <= TOL * max(1.0, abs(a), abs(b)):
+            out.append(f"{path}: committed {b!r} -> regenerated {a!r} (|d|={abs(a - b):.3g})")
+    elif isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in b:
+                out.append(f"{path}.{k}: only in regenerated")
+            elif k not in a:
+                out.append(f"{path}.{k}: only in committed")
+            else:
+                diff(a[k], b[k], f"{path}.{k}", out)
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            out.append(f"{path}: length committed {len(b)} -> regenerated {len(a)}")
+        for i, (x, y) in enumerate(zip(a, b)):
+            diff(x, y, f"{path}[{i}]", out)
+    elif type(a) is not type(b) or a != b:
+        out.append(f"{path}: committed {b!r} -> regenerated {a!r}")
+
+
+def check(data_dir: Path) -> int:
+    problems: list[str] = []
+    man_path = data_dir / "manifest.json"
+    committed_man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else None
+    if committed_man is None:
+        problems.append(f"{man_path}: missing manifest")
+    with tempfile.TemporaryDirectory() as td:
+        regen_man = write_all(Path(td), generate_all())
+        if committed_man is not None and committed_man.get("versions") != regen_man["versions"]:
+            print(f"note: generator versions differ: committed {committed_man.get('versions')} "
+                  f"vs this environment {regen_man['versions']}")
+        committed = {p.name for p in data_dir.glob("*.json") if p.name != "manifest.json"}
+        regen = set(regen_man["files"])
+        for name in sorted(committed - regen):
+            problems.append(f"{name}: committed but no longer generated")
+        for name in sorted(regen - committed):
+            problems.append(f"{name}: generated but not committed")
+        for name in sorted(regen & committed):
+            cur = json.loads((data_dir / name).read_text(encoding="utf-8"))
+            if committed_man is not None:
+                want = committed_man.get("files", {}).get(name, {}).get("sha256")
+                if want != canonical_hash(cur):
+                    problems.append(f"{name}: content hash != manifest (hand-edited or "
+                                    f"manifest stale)")
+            new = json.loads((Path(td) / name).read_text(encoding="utf-8"))
+            drift: list[str] = []
+            diff(new, cur, name, drift)
+            if drift:
+                problems.append(f"{name}: {len(drift)} value(s) drifted beyond tol {TOL:g}")
+                problems.extend("    " + d for d in drift[:20])
+                if len(drift) > 20:
+                    problems.append(f"    ... {len(drift) - 20} more")
+            else:
+                same = regen_man["files"][name]["sha256"] == canonical_hash(cur)
+                print(f"ok   {name}{'' if same else ' (within tolerance, not bit-identical)'}")
+    total = sum(p.stat().st_size for p in data_dir.glob("*.json"))
+    print(f"golden data: {len(committed)} files + manifest, {total} bytes in {data_dir}")
+    if problems:
+        print("GOLDEN CHECK FAILED:")
+        for p in problems:
+            print("  " + p)
+        return 1
+    print("GOLDEN CHECK OK (regenerated == committed within tol "
+          f"{TOL:g})")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--check", action="store_true",
+                    help="regenerate into a temp dir and diff against the committed data")
+    ap.add_argument("--data-dir", type=Path, default=OUT,
+                    help=f"golden data directory (default: {OUT})")
+    args = ap.parse_args()
+    # The reference modules log expected warnings (velocity violation, stale
+    # input, E-stop, missing slew reference ...) while the scripted scenarios run;
+    # they are pinned behaviour, not generator errors (those raise).
+    logging.disable(logging.CRITICAL)
+    if args.check:
+        return check(args.data_dir)
+    manifest = write_all(args.data_dir, generate_all())
+    for fname, info in manifest["files"].items():
+        print(f"wrote {args.data_dir / fname} ({info['bytes']} bytes)")
+    print(f"wrote {args.data_dir / 'manifest.json'}  versions={manifest['versions']}")
     return 0
 
 

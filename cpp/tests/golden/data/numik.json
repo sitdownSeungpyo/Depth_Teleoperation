@@ -1,0 +1,243 @@
+{
+  "config": {
+    "model_path": "models/upperbody_sim.xml",
+    "operator_to_robot_R": [
+      [
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        -1
+      ],
+      [
+        0,
+        1,
+        0
+      ]
+    ],
+    "ik": {
+      "damping": 0.08,
+      "max_iters": 16,
+      "pos_tol": 0.002,
+      "step_clip": 0.35,
+      "max_target_step_m": 0.08
+    },
+    "joint_limits": {
+      "r_shoulder_pitch": [
+        -3.14,
+        3.14
+      ],
+      "r_shoulder_roll": [
+        -3.14,
+        3.14
+      ],
+      "r_shoulder_yaw": [
+        -1.57,
+        1.57
+      ],
+      "r_elbow": [
+        0.0,
+        2.79
+      ],
+      "l_shoulder_pitch": [
+        -3.14,
+        3.14
+      ],
+      "l_shoulder_roll": [
+        -3.14,
+        3.14
+      ],
+      "l_shoulder_yaw": [
+        -1.57,
+        1.57
+      ],
+      "l_elbow": [
+        0.0,
+        2.79
+      ]
+    },
+    "arms": {
+      "right": {
+        "joints": [
+          "r_shoulder_pitch_joint",
+          "r_shoulder_roll_joint",
+          "r_shoulder_yaw_joint",
+          "r_elbow_joint"
+        ],
+        "shoulder_body": "r_shoulder_pitch_link",
+        "elbow_body": "r_elbow_link",
+        "wrist_body": "r_hand_link"
+      },
+      "left": {
+        "joints": [
+          "l_shoulder_pitch_joint",
+          "l_shoulder_roll_joint",
+          "l_shoulder_yaw_joint",
+          "l_elbow_joint"
+        ],
+        "shoulder_body": "l_shoulder_pitch_link",
+        "elbow_body": "l_elbow_link",
+        "wrist_body": "l_hand_link"
+      }
+    }
+  },
+  "link_lengths": {
+    "right": [
+      0.2599999999999999,
+      0.23999999999999994
+    ],
+    "left": [
+      0.2599999999999999,
+      0.23999999999999994
+    ]
+  },
+  "calls": [
+    {
+      "side": "right",
+      "shoulder": [
+        -0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        -0.18,
+        -0.26,
+        0.0
+      ],
+      "wrist": [
+        -0.18,
+        -0.52,
+        0.0
+      ],
+      "expected": {
+        "r_shoulder_pitch_joint": 0.0,
+        "r_shoulder_roll_joint": 0.0,
+        "r_shoulder_yaw_joint": 0.0,
+        "r_elbow_joint": 0.0
+      }
+    },
+    {
+      "side": "right",
+      "shoulder": [
+        -0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        -0.18,
+        0.0,
+        0.26
+      ],
+      "wrist": [
+        -0.18,
+        0.0,
+        0.52
+      ],
+      "expected": {
+        "r_shoulder_pitch_joint": 0.0,
+        "r_shoulder_roll_joint": 0.0,
+        "r_shoulder_yaw_joint": 0.0,
+        "r_elbow_joint": 0.2991451590177746
+      }
+    },
+    {
+      "side": "right",
+      "shoulder": [
+        -0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        -0.18,
+        -0.26,
+        0.0
+      ],
+      "wrist": [
+        -0.18,
+        -0.26,
+        0.26
+      ],
+      "expected": {
+        "r_shoulder_pitch_joint": 0.0,
+        "r_shoulder_roll_joint": 0.0,
+        "r_shoulder_yaw_joint": 0.0,
+        "r_elbow_joint": 0.7282774339621523
+      }
+    },
+    {
+      "side": "left",
+      "shoulder": [
+        0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        0.18,
+        -0.26,
+        0.0
+      ],
+      "wrist": [
+        0.18,
+        -0.52,
+        0.0
+      ],
+      "expected": {
+        "l_shoulder_pitch_joint": 0.0,
+        "l_shoulder_roll_joint": 0.0,
+        "l_shoulder_yaw_joint": 0.0,
+        "l_elbow_joint": 0.0
+      }
+    },
+    {
+      "side": "left",
+      "shoulder": [
+        0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        0.18,
+        0.0,
+        0.26
+      ],
+      "wrist": [
+        0.18,
+        0.0,
+        0.52
+      ],
+      "expected": {
+        "l_shoulder_pitch_joint": 0.0,
+        "l_shoulder_roll_joint": 0.0,
+        "l_shoulder_yaw_joint": 0.0,
+        "l_elbow_joint": 0.29914515901777455
+      }
+    },
+    {
+      "side": "left",
+      "shoulder": [
+        0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        0.18,
+        -0.26,
+        0.0
+      ],
+      "wrist": [
+        0.18,
+        -0.26,
+        0.26
+      ],
+      "expected": {
+        "l_shoulder_pitch_joint": 0.0,
+        "l_shoulder_roll_joint": 0.0,
+        "l_shoulder_yaw_joint": 0.0,
+        "l_elbow_joint": 0.728277433962152
+      }
+    }
+  ]
+}

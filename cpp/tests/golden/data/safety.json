@@ -1,0 +1,1460 @@
+{
+  "scenarios": [
+    {
+      "name": "main",
+      "config": {
+        "confidence_threshold": 0.5,
+        "loss_grace_period_s": 0.1,
+        "ramp_to_safe_s": 0.3,
+        "watchdog_factor": 3,
+        "cycle_dt_s": 0.05,
+        "max_output_velocity_rad_s": 1.5,
+        "safe_pose": {
+          "a": 0.0,
+          "b": 0.2
+        },
+        "require_reference": false,
+        "allow_without_deadman": false
+      },
+      "pose": {
+        "a": 0.3
+      },
+      "hotkey": true,
+      "steps": [
+        {
+          "t": 0.05,
+          "ops": [
+            [
+              "press",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.375,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.1,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.45,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.15000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.525,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.2,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.6,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.25,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.6749999999999999,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.3,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.7499999999999999,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.35,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.8249999999999998,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.39999999999999997,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.8999999999999998,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.44999999999999996,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.9749999999999998,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.49999999999999994,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 1.0,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.5499999999999999,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 1.0,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.6,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 1.0,
+              "b": -0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.65,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.9330127018922192,
+              "b": -0.45310889132455345
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.7000000000000001,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.8580127018922191,
+              "b": -0.3781088913245534
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.7500000000000001,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.783012701892219,
+              "b": -0.3031088913245533
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.8000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.708012701892219,
+              "b": -0.22810889132455325
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.8500000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.6330127018922189,
+              "b": -0.1531088913245532
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.9000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.5580127018922189,
+              "b": -0.07810889132455312
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.9500000000000003,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              0.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.4830127018922188,
+              "b": -0.0031088913245530536
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.0000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              "nan"
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.4080127018922189,
+              "b": 0.07189110867544685
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.0500000000000003,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              "nan"
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.3330127018922188,
+              "b": 0.1468911086754469
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.1000000000000003,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.4080127018922189,
+              "b": 0.07189110867544685
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.1500000000000004,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.48301270189221895,
+              "b": -0.00310889132455322
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.2000000000000004,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.558012701892219,
+              "b": -0.07810889132455329
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.2500000000000004,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.633012701892219,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.3000000000000005,
+          "ops": [
+            [
+              "release",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.633012701892219,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.3500000000000005,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.633012701892219,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.4000000000000006,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.633012701892219,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.4500000000000006,
+          "ops": [
+            [
+              "press",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.558012701892219,
+              "b": -0.07810889132455329
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.5000000000000007,
+          "ops": [
+            [
+              "update",
+              {
+                "a": "nan",
+                "b": 0.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.558012701892219,
+              "b": -0.07810889132455329
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.5500000000000007,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 0.0,
+                "b": "inf"
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.558012701892219,
+              "b": -0.07810889132455329
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.6000000000000008,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 1.0
+              },
+              "inf"
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.4830127018922189,
+              "b": -0.00310889132455322
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.6500000000000008,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.40801270189221883,
+              "b": -0.00310889132455322
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.7000000000000008,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.33301270189221877,
+              "b": -0.00310889132455322
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.7500000000000009,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.2580127018922187,
+              "b": -0.00310889132455322
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.800000000000001,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": -1.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.18301270189221863,
+              "b": -0.07810889132455329
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.850000000000001,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": -1.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.10801270189221857,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 1.900000000000001,
+          "ops": [
+            [
+              "estop"
+            ],
+            [
+              "update",
+              {
+                "a": 2.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.10801270189221857,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": true,
+          "estop_calls": 1,
+          "resets": []
+        },
+        {
+          "t": 1.950000000000001,
+          "ops": [
+            [
+              "reset"
+            ],
+            [
+              "update",
+              {
+                "a": 2.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.10801270189221857,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": true,
+          "estop_calls": 1,
+          "resets": [
+            false
+          ]
+        },
+        {
+          "t": 2.000000000000001,
+          "ops": [
+            [
+              "release",
+              "space"
+            ],
+            [
+              "reset"
+            ],
+            [
+              "update",
+              {
+                "a": 2.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.10801270189221857,
+              "b": -0.15310889132455335
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 1,
+          "resets": [
+            true
+          ]
+        },
+        {
+          "t": 2.0500000000000007,
+          "ops": [
+            [
+              "press",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": 2.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.1830127018922183,
+              "b": -0.07810889132455362
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 1,
+          "resets": []
+        },
+        {
+          "t": 2.1000000000000005,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 2.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.25801270189221803,
+              "b": -0.0031088913245538863
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 1,
+          "resets": []
+        },
+        {
+          "t": 3.1000000000000005,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -2.0,
+                "b": -2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.033012701892218,
+              "b": -0.22810889132455392
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 1,
+          "resets": []
+        },
+        {
+          "t": 3.1500000000000004,
+          "ops": [
+            [
+              "press",
+              "esc"
+            ],
+            [
+              "update",
+              {
+                "a": 0.0,
+                "b": 0.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.033012701892218,
+              "b": -0.22810889132455392
+            }
+          ],
+          "estopped": true,
+          "estop_calls": 2,
+          "resets": []
+        },
+        {
+          "t": 3.2,
+          "ops": [
+            [
+              "release",
+              "esc"
+            ],
+            [
+              "release",
+              "space"
+            ],
+            [
+              "reset"
+            ],
+            [
+              "press",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": 0.0,
+                "b": 0.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.0,
+              "b": -0.15310889132455419
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 2,
+          "resets": [
+            true
+          ]
+        },
+        {
+          "t": 4.2,
+          "ops": [
+            [
+              "tick"
+            ]
+          ],
+          "sent": [],
+          "estopped": true,
+          "estop_calls": 3,
+          "resets": []
+        }
+      ]
+    },
+    {
+      "name": "require_reference",
+      "config": {
+        "confidence_threshold": 0.5,
+        "loss_grace_period_s": 0.1,
+        "ramp_to_safe_s": 0.3,
+        "watchdog_factor": 3,
+        "cycle_dt_s": 0.05,
+        "max_output_velocity_rad_s": 1.5,
+        "safe_pose": {
+          "a": 0.0,
+          "b": 0.2
+        },
+        "require_reference": true,
+        "allow_without_deadman": false
+      },
+      "pose": {
+        "a": 0.0,
+        "c": "nan"
+      },
+      "hotkey": true,
+      "steps": [
+        {
+          "t": 0.05,
+          "ops": [
+            [
+              "press",
+              "space"
+            ],
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": 1.0,
+                "c": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.07500000000000001
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.1,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": 1.0,
+                "c": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.15000000000000002
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.15000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": 1.0,
+                "c": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.22500000000000003
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.2,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": 1.0,
+                "c": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.30000000000000004
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.25,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": 1.0,
+                "c": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.375
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.3,
+          "ops": [
+            [
+              "update",
+              {
+                "b": 1.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.375
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        }
+      ]
+    },
+    {
+      "name": "no_hotkey_fail_closed",
+      "config": {
+        "confidence_threshold": 0.5,
+        "loss_grace_period_s": 0.1,
+        "ramp_to_safe_s": 0.3,
+        "watchdog_factor": 3,
+        "cycle_dt_s": 0.05,
+        "max_output_velocity_rad_s": 1.5,
+        "safe_pose": {
+          "a": 0.0,
+          "b": 0.2
+        },
+        "require_reference": false,
+        "allow_without_deadman": false
+      },
+      "pose": {
+        "a": 0.3
+      },
+      "hotkey": false,
+      "steps": [
+        {
+          "t": 0.05,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.1,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.15000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.2,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 1.0,
+                "b": -0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        }
+      ]
+    },
+    {
+      "name": "no_hotkey_allowed",
+      "config": {
+        "confidence_threshold": 0.5,
+        "loss_grace_period_s": 0.1,
+        "ramp_to_safe_s": 0.3,
+        "watchdog_factor": 3,
+        "cycle_dt_s": 0.05,
+        "max_output_velocity_rad_s": 1.5,
+        "safe_pose": {
+          "a": 0.0,
+          "b": 0.2
+        },
+        "require_reference": false,
+        "allow_without_deadman": true
+      },
+      "pose": null,
+      "hotkey": false,
+      "steps": [
+        {
+          "t": 0.05,
+          "ops": [
+            [
+              "update",
+              {
+                "a": 0.5,
+                "b": 0.5
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.5,
+              "b": 0.5
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.1,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.425,
+              "b": 0.575
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.15000000000000002,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.35,
+              "b": 0.65
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.2,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.275,
+              "b": 0.725
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        },
+        {
+          "t": 0.25,
+          "ops": [
+            [
+              "update",
+              {
+                "a": -1.0,
+                "b": 2.0
+              },
+              1.0
+            ]
+          ],
+          "sent": [
+            {
+              "a": 0.20000000000000004,
+              "b": 0.7999999999999999
+            }
+          ],
+          "estopped": false,
+          "estop_calls": 0,
+          "resets": []
+        }
+      ]
+    }
+  ]
+}

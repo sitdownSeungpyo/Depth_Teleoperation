@@ -55,14 +55,18 @@ vcpkg base packages above.
 
 ## Golden tests (C++ == Python numeric equality)
 
-Dump the Python reference output to JSON, then have the C++ tests assert they
-match.
+The Python reference output is dumped to JSON (committed under
+`tests/golden/data/`, with `manifest.json` recording generator versions + hashes)
+and the C++ tests assert they match. Missing golden data fails under ctest.
 
 ```powershell
-# 1) generate golden data in your 3.11 venv (independent of this machine)
-python tools\golden\gen_golden.py        # -> tests/golden/data/*.json
+# verify the committed golden data still matches the Python reference (venv)
+python tools\golden\gen_golden.py --check
 
-# 2) C++ tests read that JSON and compare
+# regenerate only intentionally (reference change / dependency bump; say why in the commit)
+python tools\golden\gen_golden.py        # -> tests/golden/data/*.json + manifest.json
+
+# C++ tests read that JSON and compare
 ctest --preset ninja-release
 ```
 

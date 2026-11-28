@@ -18,8 +18,9 @@ keypoint level** (narrowest Python surface).
 
 Verification strategy: **golden tests**. `cpp/tools/golden/gen_golden.py` (run in
 a Python venv) dumps the Python reference I/O to JSON; GoogleTest reads it and
-asserts C++ == Python numerically. So the port is pinned to the reference without
-the C++ build needing Python at runtime.
+asserts C++ == Python numerically. The JSON is **committed** (with a version +
+hash manifest), so the port is pinned to a fixed reference without the C++ build
+needing Python at runtime — see §5.
 
 ## 2. Status (commits on `feature/c++`)
 
@@ -29,8 +30,11 @@ the C++ build needing Python at runtime.
 | 694bad6 | verify fixes (foreground-depth test, MSVC /utf-8 /EHsc) |
 | 526ddbd | numik + robot_model (MuJoCo C API) + golden test |
 | fbd4da4 | publishers (base/mock/udp/dxl-conv/mujoco-headless) + golden tests |
+| 1fe5cb0 | review fixes (config include, MuJoCo restart/leak, UDP returns, DXL NaN, log hook) |
+| 9a148f3 | SafetyLayer redesign (E-stop hold, deadman fail-closed, watchdog, slew) + golden |
+| (next) | golden data committed + manifest / `--check`; missing golden fails under ctest; sequence goldens for depth_lift, filter pipeline, KeypointSmoother, retarget hands + calibration, gravity, publisher timing |
 
-Done + verified (**ctest 26/26 green**):
+Done + verified (**ctest 98/98 green**, NUMIK + MuJoCo build, VS2022 Build Tools):
 - [x] types, config (yaml-cpp), mathutil (numpy-faithful), filter (OneEuro +
       limiter), gravity, aligner, depth_lift, retarget, safety
 - [x] numik (DLS IK) + robot_model (MuJoCo C API)
@@ -38,6 +42,24 @@ Done + verified (**ctest 26/26 green**):
       Dynamixel rad→unit, headless MuJoCoPublisher
 
 Tolerances: 1e-9 for closed-form modules, 1e-6 for numik (iterative DLS).
+
+Golden coverage (`cpp/tests/golden/data/*.json`, ~0.54 MB total): mathutil,
+aligner, retarget (incl. hand keypoints -> wrist yaw/pitch, degenerate hand
+exits, a failing arm, rest offsets), calibration (CalibrationCollector eviction +
+circular-mean rest offsets, estimate_arm_length), one_euro + filter
+(multi-channel OneEuro with varying / repeated / backward dt + reset,
+KeypointSmoother, FilterAndLimiter pipeline: velocity violations, NaN/inf incl.
+the first frame, joint drop-out / reappear, max_dt_s gap, ±π unwrap, soft clamps,
+default_limits_from_mechanical), depth_lift (seeded synthetic depth: foreground
+depth, RobustDepthLifter hole-fill / stale / spike / confirm,
+TemporalMedianFilter, BoneLengthStabilizer, SegmentConsistencyGate), gravity
+(sequences + tilt), publisher (interpolation timing sequence incl. stale hold),
+safety, numik.
+
+Not golden-covered because not ported: `core/aligner.resolve_gravity_up`
+(tracker-object dispatch), `core/lower_body.PassThroughLowerBody`, the device
+trackers / backends under `tracker/` (RealSense, RTMPose, MediaPipe, HMR2, HaMeR,
+mock tracker), and the Dynamixel SDK / PyBullet / MuJoCo-viewer publishers (§3).
 
 ## 3. Remaining work (next steps)
 
@@ -82,12 +104,34 @@ Tolerances: 1e-9 for closed-form modules, 1e-6 for numik (iterative DLS).
 
 ## 5. Build + test recipe
 
-Golden data is **gitignored** (so it never drifts from the reference) — you MUST
-regenerate it on each machine before tests, else the golden tests SKIP:
+Golden data is **committed** under `cpp/tests/golden/data/` together with
+`manifest.json` (python / numpy / mujoco / pyyaml versions of the generating env
+and a sha256 per file over the canonical JSON — sort_keys, compact — so git
+autocrlf does not matter). A fresh clone builds and tests without Python.
 
-```powershell
-.\.venv\Scripts\python cpp\tools\golden\gen_golden.py   # -> cpp/tests/golden/data/*.json
-```
+- **Verify** that the committed baseline still matches the Python reference in
+  your env. `--check` regenerates into a temp dir, diffs at tolerance 1e-12
+  (mixed abs/rel), lists every drifted file/key, flags hand-edited files whose
+  hash != manifest and missing/extra files, and exits nonzero on any problem:
+  ```powershell
+  .\.venv\Scripts\python cpp\tools\golden\gen_golden.py --check
+  # point it at another copy with --data-dir <dir>
+  ```
+  When your numpy/mujoco versions differ from the manifest it prints a note; a
+  value drift then means the dependency moved the reference — investigate, do
+  not just regenerate.
+- **Regenerate only intentionally** (the Python reference changed on purpose, or
+  a deliberate dependency bump), state the reason in the commit message, and
+  review the JSON diff like code:
+  ```powershell
+  .\.venv\Scripts\python cpp\tools\golden\gen_golden.py   # rewrites data/*.json + manifest.json
+  ```
+  numik.json needs `mujoco` (same version as the C++ SDK); generation fails
+  instead of writing a partial set.
+- **Missing golden data FAILS** under ctest: the CMake option
+  `ITU_REQUIRE_GOLDEN` (default ON) puts `ITU_REQUIRE_GOLDEN=1` into every
+  discovered test's environment. Only an explicit `-DITU_REQUIRE_GOLDEN=OFF` (or
+  running `itu_tests.exe` directly without that env var) turns it into a SKIP.
 
 Configure + build + test. The Ninja+MSVC build must run inside the `vcvars64`
 environment so `cl.exe` is found. **Critical ordering gotcha**: prepend the venv
@@ -95,14 +139,21 @@ Scripts to `PATH` *before* calling `vcvars64.bat`, because `cmd` expands `%PATH%
 at parse time — if you `set PATH=...;%PATH%` *after* vcvars, you wipe the MSVC
 paths and CMake can't find the compiler.
 
+**VS2022 gotcha**: VS2022's `vcvars64.bat` sets `VCPKG_ROOT` to its *bundled*
+vcpkg, which then errors with "requires a manifest with a specified baseline".
+Set `VCPKG_ROOT` **after** vcvars and pass the toolchain explicitly with
+`-DCMAKE_TOOLCHAIN_FILE=<vcpkg>\scripts\buildsystems\vcpkg.cmake`. The recipe
+below does both, so it works for VS2019 and VS2022:
+
 ```powershell
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 $venv   = "<repo>\.venv\Scripts"
 $vcpkg  = "$env:USERPROFILE\vcpkg"
 $mjdir  = "$env:USERPROFILE\mujoco-3.9.0"
 $cpp    = "<repo>\cpp"
-$cfg = "cmake --preset ninja-release -DITU_BUILD_NUMIK=ON -DMUJOCO_DIR=`"$mjdir`""
-$cmd = "set `"PATH=$venv;%PATH%`" && set `"VCPKG_ROOT=$vcpkg`" && `"$vcvars`" && " +
+$cfg = "cmake --preset ninja-release -DITU_BUILD_NUMIK=ON -DMUJOCO_DIR=`"$mjdir`" " +
+       "-DCMAKE_TOOLCHAIN_FILE=`"$vcpkg\scripts\buildsystems\vcpkg.cmake`""
+$cmd = "set `"PATH=$venv;%PATH%`" && `"$vcvars`" && set `"VCPKG_ROOT=$vcpkg`" && " +
        "cd /d `"$cpp`" && $cfg && cmake --build --preset ninja-release && ctest --preset ninja-release"
 cmd /c $cmd
 ```
@@ -117,6 +168,13 @@ CMake feature flags: `ITU_BUILD_NUMIK` (MuJoCo numik + mujoco publisher),
 ## 6. Gotchas already hit (don't re-debug these)
 
 - `cmd` `%PATH%` parse-time expansion — set venv PATH *before* vcvars (see above).
+- VS2022 vcvars overwrites `VCPKG_ROOT` with its bundled vcpkg ("requires a
+  manifest with a specified baseline") — set `VCPKG_ROOT` *after* vcvars and pass
+  `-DCMAKE_TOOLCHAIN_FILE` (see §5).
+- The root `.gitignore` has a global `data/` rule (SMPL weights);
+  `!cpp/tests/golden/data/` re-includes the golden directory — keep it.
+- numik.json stores `model_path` repo-relative; the C++ test resolves it against
+  the repo root (`GOLDEN_REPO_ROOT`), so the committed file is machine-independent.
 - `<windows.h>` defines `min`/`max` macros that break `std::max` → `#define
   NOMINMAX` before including it (done in interpolating_publisher.cpp).
 - yaml-cpp exports `yaml-cpp::yaml-cpp` (new) or `yaml-cpp` (old) — CMakeLists
@@ -132,6 +190,6 @@ cpp/
 ├── CMakeLists.txt, CMakePresets.json (ninja-release/debug), vcpkg.json
 ├── include/itu/*.hpp     # public headers
 ├── src/*.cpp             # implementations
-├── tests/                # GoogleTest + golden tests; golden/data/*.json (gitignored)
-└── tools/golden/gen_golden.py   # run in venv to (re)generate golden data
+├── tests/                # GoogleTest + golden tests; golden/data/*.json + manifest.json (committed)
+└── tools/golden/gen_golden.py   # venv: regenerate golden data, or `--check` for drift
 ```
