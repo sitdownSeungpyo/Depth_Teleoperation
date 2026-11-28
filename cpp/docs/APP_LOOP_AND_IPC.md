@@ -608,6 +608,39 @@ seg_gate → stabilizer → neck/torso → hand merge) through a pure function e
 `infer_ms`) p95 > 5 ms, **and** inference runs out-of-process-safe (ORT CUDA EP
 crash-isolated?, 모름). Otherwise keep it deferred.
 
+### 4.13 P5.2 implementation clarifications [D]
+
+Pinned down while implementing P5.2 (code: `cpp/src/ipc_frame_source.cpp`,
+`itu_sidecar/connection.py`; summary in `cpp/HANDOFF.md` §8.6):
+
+- **Credit release vs reordering.** A `dropped` RESULT is sent by the sidecar's rx thread
+  and can overtake the `ok` RESULT of the frame still in inference. Releasing every
+  in-flight frame_id ≤ the RESULT's frame_id then also frees that frame's credit (so
+  in_flight rarely reaches `max_in_flight`). The overtaken RESULT is still delivered if
+  its frame_id is newer than the last delivered one and fresh (C++ keeps the capture time
+  of the last 64 sent frame_ids); otherwise it counts as `late`. A RESULT for a frame_id
+  never sent in this session is a protocol error (session loss).
+- **Staleness** uses C++'s own capture time of the frame_id, never the echoed
+  `capture_ns`.
+- **No valid HELLO by the READY deadline**: with at least one rejected HELLO (bad token /
+  major) the source goes `Stopped` (config bug, no respawn; `itu_replay` exits **4** —
+  exit code 3 was already taken by control-thread errors); with none it goes `Lost`
+  without E-stop. If the spawned process exits before a valid HELLO, the same rule applies
+  at once (no other process knows the token, so waiting is pointless).
+- **Crash before READY** (process exit / EOF while Loading) is a session loss and latches
+  E-stop, like after READY (fail-closed; table row 1 has no READY condition).
+- **Handler before cleanup**: the E-stop is latched first; `state()` turns `Lost` only once
+  every process of the session is gone. Windows: a venv `python.exe` is a launcher that
+  runs the real interpreter as a child, so the pid reported in HELLO is opened at once,
+  put into the job if it is not there, and terminated/waited with the launcher.
+- **Respawn on a refused reset**: the reset edge requests the respawn even when
+  `reset_estop()` refuses (deadman held); the new session comes up with the E-stop still
+  latched.
+- **Sidecar threads**: sends from rx / heartbeat / inference are serialised by one lock
+  (no separate TxThread); the C→S heartbeat-loss exit (2 s) counts any message from C++.
+- **C++ sends** have `SO_SNDTIMEO` = 0.5 s: a peer that stops reading turns into a session
+  loss instead of blocking the tx thread (and the heartbeat sends behind it).
+
 ---
 
 ## 5. C++ app structure

@@ -32,6 +32,20 @@
 //   --publisher mujoco only when built with ITU_BUILD_NUMIK (model:
 //   publisher.mujoco.model_path, default ./models/ubp.xml).
 //
+// Sidecar source (P5.2, APP_LOOP_AND_IPC.md §4; no camera yet):
+//
+//   itu_replay --realtime --source ipc --sidecar-cmd "<python> -m itu_sidecar --fake-from R.jsonl"
+//       --config CFG [--sidecar-cwd DIR] [--publisher ...] [--duration S] [--log-level L]
+//
+//   IpcFrameSource listens on 127.0.0.1, spawns the command with
+//   " --host 127.0.0.1 --port N" appended (token in env ITU_SIDECAR_TOKEN) and
+//   feeds it synthetic gray RGB8 frames (camera.color_resolution at camera.fps)
+//   — the fake sidecar answers with the recording's skeletons. --replay is not
+//   used. A lost session latches E-stop; there is no respawn here (no operator
+//   reset input in this app). Timeouts: config ipc.* (see HANDOFF.md §8.6).
+//   Extra summary fields: source=ipc session= state= sent= results= dropped_results=
+//   stale= drop_tx= rejected= loss="...".
+//
 // Exit codes:
 //   0  ok. Realtime: end of replay, --duration or Ctrl+C — also when the safety
 //      layer latched an E-stop on the way (the summary line says estopped=...).
@@ -40,8 +54,12 @@
 //      more than 1 % malformed replay lines (§6, reported after the run).
 //   3  realtime only: the control thread threw; E-stop("control error: ...")
 //      was latched and the shutdown still ran in order.
+//   4  --source ipc: the sidecar's HELLO was rejected (bad token / major
+//      mismatch) and no valid one came before the READY deadline: a config
+//      bug, no respawn (§4.8 says "exit code 3"; 3 was already taken).
 #include "itu/app_runner.hpp"
 #include "itu/config.hpp"
+#include "itu/ipc_frame_source.hpp"
 #include "itu/log.hpp"
 #include "itu/mock_publisher.hpp"
 #include "itu/replay_runner.hpp"
@@ -81,7 +99,9 @@ void usage(std::ostream& o) {
        "                  [--deadman-script] [--proc-delay S] [--log-level DEBUG|INFO|WARNING|ERROR]\n"
        "       itu_replay --realtime --config CFG --replay REPLAY.jsonl\n"
        "                  [--publisher mock|udp|mujoco] [--udp-host H] [--udp-port P]\n"
-       "                  [--duration S] [--loop] [--deadman-script] [--log-level L]\n";
+       "                  [--duration S] [--loop] [--deadman-script] [--log-level L]\n"
+       "       itu_replay --realtime --source ipc --sidecar-cmd CMD [--sidecar-cwd DIR]\n"
+       "                  --config CFG [--publisher ...] [--duration S] [--log-level L]\n";
 }
 
 bool parse_level(const std::string& s, itu::LogLevel& out) {
@@ -162,6 +182,8 @@ struct RealtimeArgs {
   std::optional<double> duration_s;
   bool loop = false;
   bool allow_no_deadman = false;
+  std::string source = "replay";  // replay | ipc
+  std::string sidecar_cmd, sidecar_cwd;
 };
 
 // cfg["publisher"][a][b]; an undefined node when any level is missing.
@@ -267,6 +289,79 @@ int run_realtime(const YAML::Node& cfg, itu::ReplayData data, const RealtimeArgs
   return 0;
 }
 
+int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
+  itu::IpcSourceConfig ic;
+  try {
+    ic = itu::ipc_source_config_from_yaml(cfg);
+  } catch (const std::exception& e) {
+    std::cerr << "error: config: " << e.what() << "\n";
+    return 2;
+  }
+  ic.sidecar_cmd = ra.sidecar_cmd;
+  ic.working_dir = ra.sidecar_cwd;
+  if (ic.capture_fps <= 0.0) ic.capture_fps = 30.0;
+
+  itu::AppConfig ac;
+  ac.cfg = cfg;
+  ac.publisher_kind = ra.publisher;
+  ac.with_hotkey = false;  // no operator input here: sim -> no deadman, else required
+  ac.allow_no_deadman = ra.allow_no_deadman;
+  ac.stop_at_end_of_source = true;  // Stopped = handshake rejected (config bug)
+
+  std::unique_ptr<itu::Publisher> pub;
+  try {
+    pub = build_publisher(cfg, ra);
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "error: publisher: " << e.what() << "\n";
+    return 2;
+  } catch (const YAML::Exception& e) {
+    std::cerr << "error: config: " << e.what() << "\n";
+    return 2;
+  }
+  itu::IpcFrameSource* ipc = nullptr;
+  std::unique_ptr<itu::AppRunner> runner;
+  try {
+    runner = std::make_unique<itu::AppRunner>(
+        std::move(ac), std::move(pub), [&](std::function<void()> on_overflow) {
+          auto src = std::make_unique<itu::IpcFrameSource>(ic, std::move(on_overflow));
+          ipc = src.get();
+          return src;
+        });
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 2;
+  } catch (const std::runtime_error& e) {
+    std::cerr << "error: config: " << e.what() << "\n";
+    return 2;
+  }
+  const bool deadman = runner->deadman_required();
+  const itu::AppRunResult r = runner->run(&g_stop.flag(), ra.duration_s);
+  const itu::IpcStats st = ipc->stats();
+  const std::uint64_t session = ipc->session_id();
+  const itu::SourceState state = ipc->state();
+  runner.reset();
+  static const char* kStates[] = {"connecting", "loading", "ready", "lost", "stopped"};
+  std::cout << "realtime: source=ipc stop=" << itu::to_string(r.reason)
+            << " frames=" << r.stats.frames << " cmds=" << r.stats.cmds
+            << " source_timeouts=" << r.stats.source_timeouts << " wakeups=" << r.stats.wakeups
+            << " estopped=" << (r.estopped ? "true" : "false")
+            << " deadman=" << (deadman ? "required" : "off") << " session=" << session
+            << " state=" << kStates[static_cast<int>(state)] << " sent=" << st.frames_sent
+            << " results=" << st.results << " dropped_results=" << st.results_dropped
+            << " stale=" << st.stale << " drop_tx=" << st.drop_tx
+            << " rejected=" << st.rejected_hellos << " loss=\"" << st.last_loss_reason << "\""
+            << std::endl;
+  if (r.reason == itu::StopReason::ControlError) {
+    std::cerr << "error: control thread: " << r.error << "\n";
+    return 3;
+  }
+  if (r.reason == itu::StopReason::EndOfSource && st.rejected_hellos > 0) {
+    std::cerr << "error: sidecar handshake rejected (bad token / major mismatch)\n";
+    return 4;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -329,6 +424,15 @@ int main(int argc, char** argv) {
     } else if (a == "--loop") {
       ra.loop = true;
       realtime_only = true;
+    } else if (a == "--source") {
+      ok = value(ra.source) && (ra.source == "replay" || ra.source == "ipc");
+      realtime_only = true;
+    } else if (a == "--sidecar-cmd") {
+      ok = value(ra.sidecar_cmd);
+      realtime_only = true;
+    } else if (a == "--sidecar-cwd") {
+      ok = value(ra.sidecar_cwd);
+      realtime_only = true;
     } else if (a == "--allow-no-deadman") {
       ra.allow_no_deadman = true;
       realtime_only = true;
@@ -345,7 +449,8 @@ int main(int argc, char** argv) {
     }
   }
   itu::LogLevel min_level{};
-  bool bad = config.empty() || replay.empty() || mode != "analytic" ||
+  const bool ipc_source = ra.source == "ipc";
+  bool bad = config.empty() || (replay.empty() && !ipc_source) || mode != "analytic" ||
              (feedback != "none" && feedback != "zeros") || !parse_level(log_level, min_level);
   if (realtime) {
     if (lockstep_flag || lockstep_only) {
@@ -365,13 +470,22 @@ int main(int argc, char** argv) {
                 << "\n";
       bad = true;
     }
+    if (ipc_source && (ra.sidecar_cmd.empty() || ra.loop || opt.deadman_script)) {
+      std::cerr << "itu_replay: --source ipc needs --sidecar-cmd (no --loop / --deadman-script)\n";
+      bad = true;
+    }
+    if (!ipc_source && !ra.sidecar_cmd.empty()) {
+      std::cerr << "itu_replay: --sidecar-cmd needs --source ipc\n";
+      bad = true;
+    }
     if (ra.publisher == "udp" && ra.udp_host.empty()) {
       std::cerr << "itu_replay: --publisher udp needs an explicit --udp-host\n";
       bad = true;
     }
   } else {
     if (realtime_only) {
-      std::cerr << "itu_replay: --publisher/--udp-*/--duration/--loop need --realtime\n";
+      std::cerr << "itu_replay: --publisher/--udp-*/--duration/--loop/--source/--sidecar-* need "
+                   "--realtime\n";
       bad = true;
     }
     bad = bad || out.empty();
@@ -401,6 +515,7 @@ int main(int argc, char** argv) {
       std::cerr << "error: config: " << e.what() << "\n";
       return 2;
     }
+    if (ipc_source) return run_realtime_ipc(cfg, ra);
     itu::ReplayData data;
     try {
       data = itu::load_replay(replay);

@@ -1,0 +1,634 @@
+// IpcFrameSource vs the fake Python sidecar (APP_LOOP_AND_IPC.md §4.6-§4.9, §7
+// P5.2). Every test spawns `python -m itu_sidecar --fake-from <fixture> --fault ...`
+// on 127.0.0.1 and checks: state transitions, session loss -> handler (E-stop in
+// AppRunner) or not, detection within the §4.6 bounds, no automatic respawn, and
+// that no sidecar process (spawned launcher or the interpreter pid from HELLO)
+// outlives its session.
+//
+// Python: ITU_IPC_PYTHON (CMake: the E2E interpreter, ITU_E2E_PYTHON); stdlib only.
+#include "itu/app_runner.hpp"
+#include "itu/config.hpp"
+#include "itu/interpolating_publisher.hpp"
+#include "itu/ipc_frame_source.hpp"
+#include "itu/ipc_protocol.hpp"
+#include "itu/mock_publisher.hpp"
+
+#include "log_capture.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <signal.h>
+#endif
+
+namespace {
+
+using itu::IpcFrameSource;
+using itu::IpcSourceConfig;
+using itu::LogLevel;
+using itu::SourceState;
+using itu::test_support::LogCapture;
+
+const std::string kRepo = GOLDEN_REPO_ROOT;
+#ifdef ITU_IPC_PYTHON
+const std::string kPython = ITU_IPC_PYTHON;
+#else
+const std::string kPython;
+#endif
+const std::string kFixture = kRepo + "/tests/fixtures/arm_circle.jsonl";
+
+double now_s() { return itu::perf_now_seconds(); }
+
+bool wait_for(const std::function<bool()>& pred, double timeout_s) {
+  const double end = now_s() + timeout_s;
+  while (now_s() < end) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return pred();
+}
+
+bool process_gone(std::uint32_t pid) {
+  if (pid == 0) return true;
+#ifdef _WIN32
+  HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (h == nullptr) return true;  // no such process
+  const bool gone = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+  CloseHandle(h);
+  return gone;
+#else
+  return ::kill(static_cast<pid_t>(pid), 0) != 0;
+#endif
+}
+
+std::string sidecar_cmd(const std::vector<std::string>& faults) {
+  std::string c = "\"" + kPython + "\" -m itu_sidecar --fake-from \"" + kFixture + "\"";
+  for (const auto& f : faults) c += " --fault " + f;
+  return c;
+}
+
+IpcSourceConfig test_config(const std::vector<std::string>& faults) {
+  IpcSourceConfig c;
+  c.sidecar_cmd = sidecar_cmd(faults);
+  c.working_dir = kRepo;
+  c.ready_timeout_s = 20.0;  // python start-up on a loaded CI box
+  c.heartbeat_timeout_s = 1.0;
+  c.image_w = 8;
+  c.image_h = 6;
+  c.capture_fps = 30.0;
+  return c;
+}
+
+struct LossLog {
+  std::mutex m;
+  std::vector<std::pair<double, std::string>> v;
+  void add(const std::string& r) {
+    std::lock_guard<std::mutex> lk(m);
+    v.emplace_back(now_s(), r);
+  }
+  std::size_t size() {
+    std::lock_guard<std::mutex> lk(m);
+    return v.size();
+  }
+  std::pair<double, std::string> first() {
+    std::lock_guard<std::mutex> lk(m);
+    return v.empty() ? std::pair<double, std::string>{0.0, ""} : v.front();
+  }
+};
+
+bool contains(const std::string& s, const std::string& needle) {
+  return s.find(needle) != std::string::npos;
+}
+
+class IpcFaults : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (kPython.empty()) {
+      const char* req = std::getenv("ITU_REQUIRE_GOLDEN");
+      if (req != nullptr && std::string(req) == "1")
+        FAIL() << "no Python for the sidecar (configure with ITU_E2E_PYTHON)";
+      GTEST_SKIP() << "no Python for the sidecar (ITU_IPC_PYTHON)";
+    }
+  }
+  void TearDown() override {
+    if (src_) {
+      const auto spawn = src_->sidecar_pid(), hello = src_->hello_pid();
+      const double t0 = now_s();
+      src_.reset();
+      EXPECT_LT(now_s() - t0, 4.0) << "stop() must be bounded (BYE + drain + exit wait)";
+      EXPECT_TRUE(process_gone(spawn)) << "orphan sidecar launcher pid " << spawn;
+      EXPECT_TRUE(process_gone(hello)) << "orphan sidecar interpreter pid " << hello;
+    }
+  }
+
+  IpcFrameSource& make(const std::vector<std::string>& faults,
+                       const std::function<void(IpcSourceConfig&)>& tweak = {}) {
+    IpcSourceConfig c = test_config(faults);
+    if (tweak) tweak(c);
+    src_ = std::make_unique<IpcFrameSource>(c);
+    src_->set_session_loss_handler([this](const std::string& r) { losses_.add(r); });
+    src_->start();
+    return *src_;
+  }
+
+  // Frames delivered within `seconds`.
+  std::vector<itu::FrameItem> collect(double seconds) {
+    std::vector<itu::FrameItem> out;
+    const double end = now_s() + seconds;
+    while (now_s() < end) {
+      if (auto f = src_->next_frame(0.02)) out.push_back(std::move(*f));
+    }
+    return out;
+  }
+
+  // Lost + handler once + the process (both pids) gone.
+  void expect_session_loss(IpcFrameSource& s, const std::string& reason_part, double timeout_s) {
+    ASSERT_TRUE(s.wait_state(SourceState::Lost, timeout_s))
+        << "state " << static_cast<int>(s.state()) << ", loss: " << s.stats().last_loss_reason;
+    ASSERT_EQ(losses_.size(), 1u);
+    EXPECT_TRUE(contains(losses_.first().second, reason_part)) << losses_.first().second;
+    EXPECT_TRUE(process_gone(s.sidecar_pid()));
+    EXPECT_TRUE(process_gone(s.hello_pid()));
+    EXPECT_EQ(s.stats().in_flight, 0u) << "session end clears every credit";
+    EXPECT_FALSE(s.next_frame(0.0).has_value()) << "no frame of a dead session reaches control";
+  }
+
+  LogCapture log_;  // first: outlives the source's threads
+  LossLog losses_;
+  std::unique_ptr<IpcFrameSource> src_;
+};
+
+TEST_F(IpcFaults, HappyPathDeliversSkeletonsAndShutsDownInOrder) {
+  auto& s = make({});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  EXPECT_EQ(s.session_id(), 1u);
+  EXPECT_NE(s.hello_pid(), 0u);
+  const double t0 = now_s();
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 20u);
+  std::uint64_t prev = 0;
+  for (const auto& f : frames) {
+    ASSERT_FALSE(f.no_body);
+    EXPECT_GT(f.frame_id, prev) << "no reordering";
+    prev = f.frame_id;
+    ASSERT_EQ(f.frame.keypoints.count("right_wrist"), 1u);
+    EXPECT_DOUBLE_EQ(f.frame.confidence.at("right_wrist"), 0.95);
+    EXPECT_LE(t0 - f.frame.timestamp, 1.0) << "timestamp = our capture time";
+  }
+  const auto st = s.stats();
+  EXPECT_LE(st.max_in_flight_seen, 2u);
+  EXPECT_EQ(st.stale, 0u);
+  EXPECT_GT(st.heartbeats_rx, 3u);
+  EXPECT_EQ(losses_.size(), 0u);
+  const auto spawn = s.sidecar_pid(), hello = s.hello_pid();
+  s.stop();
+  EXPECT_EQ(s.state(), SourceState::Stopped);
+  EXPECT_TRUE(process_gone(spawn));
+  EXPECT_TRUE(process_gone(hello));
+  EXPECT_EQ(losses_.size(), 0u) << "an ordered shutdown is not a session loss";
+  EXPECT_EQ(log_.count(LogLevel::Info, "session closed (sidecar BYE: yes)"), 1);
+}
+
+TEST_F(IpcFaults, CrashIsSessionLossAtOnceAndNotRespawned) {
+  auto& s = make({"crash_after=20"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  double last_frame = 0.0;
+  const double deadline = now_s() + 10.0;
+  while (losses_.size() == 0 && now_s() < deadline) {
+    if (s.next_frame(0.02)) last_frame = now_s();
+  }
+  ASSERT_TRUE(wait_for([&] { return losses_.size() > 0; }, 2.0));
+  EXPECT_LT(losses_.first().first - last_frame, 0.3) << "EOF detection is immediate";
+  expect_session_loss(s, "sidecar", 3.0);
+  // No automatic respawn (§4.9).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_EQ(s.state(), SourceState::Lost);
+  EXPECT_EQ(s.session_id(), 1u);
+  EXPECT_EQ(s.stats().sessions, 1u);
+}
+
+TEST_F(IpcFaults, HangAfterReadyIsKilledByTheHeartbeatWatchdog) {
+  auto& s = make({"hang_after=15"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  double last_frame = 0.0;
+  const double deadline = now_s() + 10.0;
+  while (losses_.size() == 0 && now_s() < deadline) {
+    if (s.next_frame(0.02)) last_frame = now_s();
+  }
+  ASSERT_GT(losses_.size(), 0u);
+  const double dt = losses_.first().first - last_frame;
+  // The last heartbeat came <= 200 ms before the last result; timeout 1.0 s, poll 20 ms.
+  EXPECT_GE(dt, 0.75);
+  EXPECT_LE(dt, 1.5);
+  expect_session_loss(s, "heartbeat timeout", 3.0);
+}
+
+TEST_F(IpcFaults, NoReadyBeforeTheDeadlineIsLostWithoutEstop) {
+  const double t0 = now_s();
+  auto& s = make({"no_ready"}, [](IpcSourceConfig& c) { c.ready_timeout_s = 2.5; });
+  ASSERT_TRUE(s.wait_state(SourceState::Loading, 20.0));
+  ASSERT_TRUE(s.wait_state(SourceState::Lost, 6.0));
+  const double dt = now_s() - t0;
+  EXPECT_GE(dt, 2.4);
+  EXPECT_LE(dt, 4.5);
+  EXPECT_EQ(losses_.size(), 0u) << "nothing was commanded from this session (§4.8)";
+  EXPECT_TRUE(contains(s.stats().last_loss_reason, "no READY"));
+  EXPECT_TRUE(process_gone(s.sidecar_pid()));
+  EXPECT_TRUE(process_gone(s.hello_pid()));
+}
+
+TEST_F(IpcFaults, NoHeartbeatTimeoutBeforeReady) {
+  // A GIL-blocking load: no heartbeats for 2.5 s, 5x the heartbeat timeout.
+  auto& s = make({"no_heartbeat_during_load", "load_ms=2500"},
+                 [](IpcSourceConfig& c) { c.heartbeat_timeout_s = 0.5; });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(collect(0.5).size(), 5u);
+}
+
+TEST_F(IpcFaults, ExitDuringLoadIsSessionLoss) {
+  auto& s = make({"exit_during_load"});
+  expect_session_loss(s, "sidecar", 20.0);
+}
+
+TEST_F(IpcFaults, FatalErrorIsSessionLoss) {
+  auto& s = make({"error_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  expect_session_loss(s, "fatal ERROR injected", 5.0);
+}
+
+TEST_F(IpcFaults, BadMagicIsSessionLoss) {
+  auto& s = make({"bad_magic_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  expect_session_loss(s, "bad_magic", 5.0);
+}
+
+TEST_F(IpcFaults, SeqGapIsSessionLoss) {
+  auto& s = make({"seq_gap_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  expect_session_loss(s, "seq_gap", 5.0);
+}
+
+TEST_F(IpcFaults, NoBodyResultsAreUnusableFramesNotSessionLoss) {
+  auto& s = make({"no_body_after=5"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 15u);
+  EXPECT_TRUE(frames.back().no_body);
+  EXPECT_EQ(s.state(), SourceState::Ready);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GT(s.stats().results_no_body, 5u);
+}
+
+TEST_F(IpcFaults, NonFatalErrorResultsAreUnusableFramesNotSessionLoss) {
+  auto& s = make({"result_error_after=5"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 15u);
+  EXPECT_TRUE(frames.back().no_body);
+  EXPECT_EQ(s.state(), SourceState::Ready);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GT(s.stats().results_error, 5u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "sidecar frame error"), 1);
+}
+
+TEST_F(IpcFaults, NanKeypointsGetConfidenceZero) {
+  auto& s = make({"nan_after=5"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  const auto frames = collect(1.0);
+  ASSERT_GE(frames.size(), 15u);
+  const auto& f = frames.back();
+  ASSERT_FALSE(f.no_body);
+  EXPECT_FALSE(f.frame.keypoints.at("left_wrist").allFinite());
+  EXPECT_EQ(f.frame.confidence.at("left_wrist"), 0.0);
+  EXPECT_DOUBLE_EQ(f.frame.confidence.at("right_wrist"), 0.95);
+  EXPECT_GT(s.stats().nonfinite_keypoints, 0u);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "non-finite keypoint 'left_wrist'"), 1);
+  EXPECT_LE(log_.count(LogLevel::Warn, "non-finite keypoint"), 2) << "rate-limited to 1/s";
+}
+
+TEST_F(IpcFaults, BadTokenIsRejectedAsConfigErrorWithoutEstop) {
+  auto& s = make({"bad_token"});
+  ASSERT_TRUE(s.wait_state(SourceState::Stopped, 20.0)) << static_cast<int>(s.state());
+  EXPECT_GE(s.stats().rejected_hellos, 1u);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_TRUE(process_gone(s.sidecar_pid()));
+  s.request_respawn();  // config bug: no respawn
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(s.session_id(), 1u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "rejected connection: bad token"), 1);
+}
+
+TEST_F(IpcFaults, MajorMismatchIsRejectedAsConfigErrorWithoutEstop) {
+  auto& s = make({"bad_version"});
+  ASSERT_TRUE(s.wait_state(SourceState::Stopped, 20.0));
+  EXPECT_GE(s.stats().rejected_hellos, 1u);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "rejected connection: major mismatch"), 1);
+}
+
+#ifdef _WIN32
+// Raw loopback client for the stray-connection test.
+SOCKET connect_to(int port) {
+  SOCKET c = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<u_short>(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    closesocket(c);
+    return INVALID_SOCKET;
+  }
+  return c;
+}
+
+TEST_F(IpcFaults, StrayClientsDoNotBlockTheRealSidecar) {
+  auto& s = make({"connect_delay_ms=1500"});
+  ASSERT_TRUE(wait_for([&] { return s.port() != 0; }, 5.0));
+  const int port = s.port();
+  // (1) a bad-token HELLO: rejected with HELLO_ACK{accepted:false}, then closed.
+  SOCKET bad = connect_to(port);
+  ASSERT_NE(bad, INVALID_SOCKET);
+  const nlohmann::json hello = {{"proto", "itu-ipc"},         {"major", 1},
+                                {"minor", 0},                 {"token", std::string(32, 'a')},
+                                {"sidecar_version", "stray"}, {"pid", 1},
+                                {"python", "x"},              {"body_backend", "x"},
+                                {"hand_backend", "x"},        {"body_kind", "camera3d_model"},
+                                {"caps", nlohmann::json::array()}};
+  const auto hb = itu::ipc::encode_json(itu::ipc::MsgType::Hello, 0, hello);
+  ASSERT_EQ(::send(bad, reinterpret_cast<const char*>(hb.data()), static_cast<int>(hb.size()), 0),
+            static_cast<int>(hb.size()));
+  std::vector<std::uint8_t> reply(512);
+  DWORD tmo = 3000;
+  setsockopt(bad, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tmo), sizeof(tmo));
+  int got = 0;
+  for (int k; (k = ::recv(bad, reinterpret_cast<char*>(reply.data()) + got,
+                          static_cast<int>(reply.size()) - got, 0)) > 0;)
+    got += k;
+  ASSERT_GT(got, 16);
+  const auto ack = itu::ipc::decode_message(reply.data(), static_cast<std::size_t>(got));
+  EXPECT_EQ(ack.type, itu::ipc::MsgType::HelloAck);
+  EXPECT_FALSE(ack.body.at("accepted").get<bool>());
+  closesocket(bad);
+  // (2) a silent connection that never sends anything, held open.
+  SOCKET silent = connect_to(port);
+  ASSERT_NE(silent, INVALID_SOCKET);
+  // (3) garbage instead of a HELLO.
+  SOCKET junk = connect_to(port);
+  ASSERT_NE(junk, INVALID_SOCKET);
+  const char garbage[32] = "GET / HTTP/1.1\r\n\r\nxxxxxxxxxxxx";
+  ::send(junk, garbage, sizeof(garbage), 0);
+  // The real sidecar (connecting 1.5 s after spawn) still gets in.
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  EXPECT_GE(s.stats().rejected_hellos, 2u);
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(collect(0.5).size(), 5u);
+  closesocket(silent);
+  closesocket(junk);
+}
+#endif
+
+TEST_F(IpcFaults, SlowSidecarResultsAreStaleAndDiscarded) {
+  auto& s = make({"slow_ms=150"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  const auto frames = collect(2.5);
+  EXPECT_EQ(frames.size(), 0u) << "every result is older than max_result_age_s = 0.1 s";
+  const auto st = s.stats();
+  EXPECT_GE(st.stale, 8u);
+  EXPECT_EQ(st.delivered, 0u);
+  EXPECT_EQ(s.state(), SourceState::Ready) << "slow is not a session loss";
+  EXPECT_EQ(losses_.size(), 0u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "sidecar too slow"), 1);
+}
+
+TEST_F(IpcFaults, StaleAfterNStopsDelivery) {
+  auto& s = make({"stale_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  const auto frames = collect(2.0);
+  EXPECT_GE(frames.size(), 8u);
+  EXPECT_LE(frames.size(), 10u);
+  EXPECT_GE(s.stats().stale, 3u);
+}
+
+TEST_F(IpcFaults, CreditsNeverLeakUnderAFloodWithDroppedResults) {
+  // max_in_flight 4 + a slow sidecar: the sidecar inbox gets overwritten, so
+  // "dropped" RESULTs arrive (and may overtake older results on the wire).
+  auto& s = make({"slow_ms=20"}, [](IpcSourceConfig& c) {
+    c.max_in_flight = 4;
+    c.capture_fps = 0.0;  // the test floods instead
+    c.max_result_age_s = 10.0;
+  });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  std::atomic<bool> drain{true};
+  std::thread consumer([&] {
+    while (drain.load()) (void)s.next_frame(0.01);
+  });
+  const double end = now_s() + 5.0;
+  std::uint64_t submitted = 0;
+  while (now_s() < end) {
+    ASSERT_TRUE(s.submit_frame(8, 6, std::vector<std::uint8_t>(8 * 6 * 3, 7)));
+    ++submitted;
+    // ~1 kHz without relying on the OS timer resolution (sleep_for may be 15.6 ms).
+    const double next = now_s() + 0.001;
+    while (now_s() < next) std::this_thread::yield();
+  }
+  // Flood over: every sent FRAME gets exactly one RESULT and in_flight returns to 0.
+  EXPECT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 2.0)) << s.stats().in_flight;
+  EXPECT_TRUE(wait_for([&] {
+    const auto st = s.stats();
+    return st.results == st.frames_sent;
+  }, 2.0));
+  drain.store(false);
+  consumer.join();
+  const auto st = s.stats();
+  EXPECT_GT(st.results_dropped, 0u) << "the inbox was never overwritten";
+  EXPECT_GT(st.results_ok, 50u);
+  // Credits were the limit: <= max_in_flight. (A "dropped" RESULT for frame k also
+  // releases the frame still in inference, so 4 is rarely reached.)
+  EXPECT_LE(st.max_in_flight_seen, 4u);
+  EXPECT_GE(st.max_in_flight_seen, 2u);
+  EXPECT_EQ(st.frames_submitted, submitted);
+  EXPECT_EQ(st.results, st.results_ok + st.results_dropped);
+  EXPECT_EQ(losses_.size(), 0u);
+}
+
+TEST_F(IpcFaults, CaptureToTxIsDropOldestWhenOutOfCredit) {
+  auto& s = make({"slow_ms=100"}, [](IpcSourceConfig& c) {
+    c.max_in_flight = 1;
+    c.capture_fps = 0.0;
+    c.max_result_age_s = 10.0;
+  });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(s.submit_frame(8, 6, std::vector<std::uint8_t>(8 * 6 * 3, 1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 2.0));
+  const auto st = s.stats();
+  EXPECT_GT(st.drop_tx, 30u) << "frames replaced while waiting for the one credit";
+  EXPECT_EQ(st.frames_sent + st.drop_tx, 50u);
+  EXPECT_EQ(st.max_in_flight_seen, 1u);
+  EXPECT_EQ(st.results, st.frames_sent);
+}
+
+TEST_F(IpcFaults, RespawnOnlyWhenRequestedAfterLoss) {
+  auto& s = make({"crash_after=10"});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  s.request_respawn();  // Ready: no-op
+  expect_session_loss(s, "sidecar", 5.0);
+  const auto old_spawn = s.sidecar_pid(), old_hello = s.hello_pid();
+  EXPECT_EQ(s.session_id(), 1u);
+  s.request_respawn();
+  ASSERT_TRUE(wait_for([&] { return s.session_id() == 2; }, 2.0));
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  EXPECT_NE(s.sidecar_pid(), old_spawn);
+  EXPECT_TRUE(process_gone(old_spawn));
+  EXPECT_TRUE(process_gone(old_hello));
+  EXPECT_GE(collect(0.2).size(), 2u);
+  EXPECT_EQ(s.stats().sessions, 2u);
+}
+
+TEST_F(IpcFaults, DestructorWithoutStopLeavesNoOrphan) {
+  auto& s = make({});
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
+  // TearDown destroys it without stop() and checks both pids.
+}
+
+// ---- through AppRunner (E-stop wiring, cmd stage, operator reset) ----------
+
+class IpcApp : public IpcFaults {
+ protected:
+  std::unique_ptr<itu::AppRunner> make_runner(const std::vector<std::string>& faults,
+                                              bool with_hotkey, double source_estop_s = 3.0) {
+    itu::AppConfig ac;
+    ac.cfg = itu::load_config(kRepo + "/config/default.yaml");
+    ac.cfg["safety"]["source_estop_s"] = source_estop_s;
+    ac.publisher_kind = "mock";
+    ac.with_hotkey = with_hotkey;
+    ac.stop_at_end_of_source = true;
+    itu::AppHooks hooks;
+    hooks.after_frame = [this](const itu::StepResult& r) {
+      if (r.stage == itu::StepResult::Stage::Cmd) ++cmds_;
+    };
+    IpcSourceConfig c = test_config(faults);
+    return std::make_unique<itu::AppRunner>(
+        std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
+        [this, c](std::function<void()> on_overflow) {
+          auto src = std::make_unique<IpcFrameSource>(c, std::move(on_overflow));
+          ipc_ = src.get();
+          return src;
+        },
+        std::move(hooks));
+  }
+  void push(const std::string& key, bool pressed) {
+    ipc_->push_event({key, pressed, now_s()});
+  }
+  int estops(const std::string& reason_part) {
+    return log_.count(LogLevel::Warn, "E-STOP triggered (sidecar session lost: " + reason_part);
+  }
+
+  std::atomic<int> cmds_{0};
+  IpcFrameSource* ipc_ = nullptr;
+};
+
+TEST_F(IpcApp, HappyPathReachesTheCmdStage) {
+  auto runner = make_runner({}, /*with_hotkey=*/false);
+  runner->start();
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 30; }, 5.0)) << cmds_.load();
+  EXPECT_FALSE(runner->safety().estopped());
+  const auto spawn = ipc_->sidecar_pid(), hello = ipc_->hello_pid();
+  runner->stop();
+  EXPECT_EQ(log_.count(LogLevel::Warn, "E-STOP triggered"), 0);
+  EXPECT_TRUE(process_gone(spawn));
+  EXPECT_TRUE(process_gone(hello));
+}
+
+TEST_F(IpcApp, SessionLossLatchesEstopAndOnlyAnOperatorResetRespawns) {
+  // source_estop_s large: this test is about the session-loss latch, not D8.
+  auto runner = make_runner({"crash_after=40"}, /*with_hotkey=*/true, 60.0);
+  runner->start();
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  push("deadman", true);
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 10; }, 5.0));
+  // Session 1 crashes -> E-stop latched at once, Lost, no respawn on its own.
+  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 5.0));
+  EXPECT_EQ(estops(""), 1);
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 3.0));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_EQ(ipc_->session_id(), 1u);
+  const auto pid1 = ipc_->hello_pid();
+  EXPECT_TRUE(process_gone(pid1));
+  // Reset while the deadman is held: refused (E-stop stays), but it respawns.
+  push("reset", true);
+  push("reset", false);
+  ASSERT_TRUE(wait_for([&] { return ipc_->session_id() == 2; }, 2.0));
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  EXPECT_TRUE(runner->safety().estopped()) << "a new session never resumes motion by itself";
+  EXPECT_GE(log_.count(LogLevel::Warn, "E-stop reset refused"), 1);
+  // Session 2 crashes too; release the deadman, reset -> cleared + session 3.
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 10.0));
+  push("deadman", false);
+  push("reset", true);
+  push("reset", false);
+  ASSERT_TRUE(wait_for([&] { return ipc_->session_id() == 3; }, 2.0));
+  ASSERT_TRUE(wait_for([&] { return !runner->safety().estopped(); }, 1.0));
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  const int before = cmds_.load();
+  push("deadman", true);
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= before + 10; }, 5.0));
+  EXPECT_FALSE(runner->safety().estopped());
+  runner->stop();
+  EXPECT_TRUE(process_gone(ipc_->hello_pid()));
+}
+
+TEST_F(IpcApp, HangLatchesEstopViaTheHeartbeatWatchdog) {
+  auto runner = make_runner({"hang_after=20"}, /*with_hotkey=*/false, 60.0);
+  runner->start();
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 5.0));
+  EXPECT_EQ(estops("heartbeat timeout"), 1);
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 3.0));
+  EXPECT_TRUE(process_gone(ipc_->hello_pid()));
+  runner->stop();
+}
+
+TEST_F(IpcApp, ProtocolErrorLatchesEstop) {
+  auto runner = make_runner({"bad_magic_after=20"}, /*with_hotkey=*/false, 60.0);
+  runner->start();
+  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 20.0));
+  EXPECT_EQ(estops("protocol error: bad_magic"), 1);
+  runner->stop();
+}
+
+TEST_F(IpcApp, BadTokenEndsTheRunAsEndOfSourceWithoutEstop) {
+  auto runner = make_runner({"bad_token"}, /*with_hotkey=*/false);
+  const auto r = runner->run(nullptr, 25.0);
+  EXPECT_EQ(r.reason, itu::StopReason::EndOfSource);
+  EXPECT_FALSE(r.estopped);
+  EXPECT_GE(ipc_->stats().rejected_hellos, 1u);
+}
+
+}  // namespace

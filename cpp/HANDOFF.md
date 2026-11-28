@@ -35,7 +35,8 @@ needing Python at runtime — see §5.
 | 9a148f3 | SafetyLayer redesign (E-stop hold, deadman fail-closed, watchdog, slew) + golden |
 | 1eac2a1 | golden data committed + manifest / `--check`; missing golden fails under ctest; sequence goldens for depth_lift, filter pipeline, KeypointSmoother, retarget hands + calibration, gravity, publisher timing |
 | a3f8f0d … cb6b5b1 | P4.1–P4.3 + P5.1: `core/teleop_step.py`, E2E tools + fixtures + D8 back-port, C++ replay infra, IPC v1 codec, NaN rules |
-| (next) | P4.4: `ControlPipeline`, `itu_replay --lockstep`, E2E vs Python (ctest `e2e.*`), perf baseline — §8 |
+| 4bc00a6 … 98a02d7 | P4.4 + P4.5: `ControlPipeline`, `itu_replay --lockstep`, E2E vs Python (ctest `e2e.*`), perf baseline, threaded `AppRunner` — §8 |
+| (next) | P5.2: `itu_sidecar` connection/fake/`__main__`, C++ `IpcFrameSource`, `itu_replay --source ipc`, fault tests — §8.6 |
 
 Done + verified (**ctest 172/172 green** after P4.4, NUMIK + MuJoCo build, VS2022 Build Tools):
 - [x] types, config (yaml-cpp), mathutil (numpy-faithful), filter (OneEuro +
@@ -71,7 +72,8 @@ mock tracker), and the Dynamixel SDK / PyBullet / MuJoCo-viewer publishers (§3)
 2. **Device layer**: librealsense2 capture (color/depth/IMU + deproject) + OpenCV
    viz. Wraps a `cv::Mat` depth into `DepthImageView` (already defined).
 3. **Python sidecar + IPC**: designed in `docs/APP_LOOP_AND_IPC.md` §4 (localhost
-   TCP v1; codec done in P5.1). Next: P5.2 `IpcFrameSource` + fake sidecar.
+   TCP v1; codec P5.1; `IpcFrameSource` + fake sidecar P5.2, §8.6). Next: P5.3 fault →
+   safety lockstep tests, P5.4 real backends, P5.5 `SkeletonAssembler`.
 4. **App main loop**: Mode A lockstep done (P4.4, §8). Next: P4.5 threaded
    `AppRunner` (`--realtime`, shutdown order, soak/stall tests); Mode N (numik +
    safety) after P5.
@@ -389,3 +391,103 @@ inja-release\itu_replay.exe --realtime --publisher mock --loop --duration 60 `
 - Known noise (pre-existing, not P4.5): while E-stopped / deadman released, SafetyLayer
   re-sends the held command with its original timestamp, so the interpolating publisher
   logs "publisher input is stale" on every hold (output correctly holds the pose).
+
+
+### 8.6 Sidecar IPC: IpcFrameSource + fake sidecar (P5.2)
+
+Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
+
+- **Python** (`itu_sidecar/`, stdlib only): `connection.py` (`Session`: connect,
+  HELLO → HELLO_ACK, rx thread draining the socket into a capacity-1 latest-wins
+  `Inbox` — an overwritten frame gets an immediate `RESULT status:"dropped"` —,
+  heartbeat thread every `heartbeat_ms` that also exits the process when nothing came
+  from C++ for 2 s, inference loop on the caller thread; sends are serialised by one
+  lock instead of a separate TxThread), `fake.py` (`FakeEngine`: answers the k-th FRAME
+  with line k mod n of a replay JSONL → `ok` / `camera3d_model`, or of a RESULT JSONL
+  used as templates; `Faults`), `__main__.py` (`python -m itu_sidecar --port N
+  [--host 127.0.0.1] --fake-from F [--fault name[=v]]...`; token from env
+  `ITU_SIDECAR_TOKEN`, popped after reading; SIGINT/SIGBREAK ignored; exit 0 graceful,
+  1 lost/protocol, 2 usage, 3 handshake rejected, 4 C++ heartbeat lost, 13 injected
+  crash). Real backends (`--config`) are P5.4.
+- Fault flags: `crash_after=N hang_after=N slow_ms=M stale_after=N bad_magic_after=N
+  seq_gap_after=N error_after=N result_error_after=N no_body_after=N nan_after=N
+  bad_version bad_token exit_during_load no_ready no_heartbeat_during_load
+  connect_delay_ms=M load_ms=M` (docstring of `itu_sidecar/fake.py`).
+- **C++** `IpcFrameSource` (`include/itu/ipc_frame_source.hpp`,
+  `src/ipc_frame_source.cpp`, lib `itu_ipc_source` → ws2_32, bcrypt): listen
+  127.0.0.1:0 → spawn `<sidecar_cmd> --host 127.0.0.1 --port N` (Windows:
+  `CreateProcessW` suspended, `CREATE_NEW_PROCESS_GROUP`, only NUL/stdout/stderr
+  inherited via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, own Job object with
+  `KILL_ON_JOB_CLOSE`; POSIX fork/exec fallback is compile-only, never built here) →
+  select()-based accept loop (≤ 8 pending connections, HELLO ≤ 64 KiB within
+  `hello_timeout_s`; bad token / major → `HELLO_ACK{accepted:false}` + close; garbage
+  / silent → closed; keeps accepting) → HELLO_ACK → Loading → READY → Ready.
+  Threads: supervisor (accept, rx, heartbeat tx, watchdogs, process supervision), tx
+  (FRAME when a frame is queued and `in_flight < max_in_flight`), optional synthetic
+  capture (`capture_fps > 0`: gray `image_w × image_h` frames; there is no camera yet).
+- State machine (`state()`, `session_id()` 1, 2, …):
+
+  | From | Event | To | Session-loss handler (→ E-stop) |
+  |---|---|---|---|
+  | (start / respawn) | spawn | Connecting | — |
+  | Connecting | valid HELLO → HELLO_ACK | Loading | — |
+  | Loading | READY | Ready | — |
+  | Connecting/Loading | process exits (crash, `exit_during_load`) | Lost | yes |
+  | Connecting/Loading | READY deadline, no rejected HELLO | Lost | **no** (nothing commanded) |
+  | Connecting | READY deadline or process exit after only rejected HELLOs | Stopped | no (config bug, no respawn) |
+  | Ready | EOF/RST, process exit, no HEARTBEAT for `heartbeat_timeout_s`, protocol error (magic, reserved, type, size, seq, JSON, RESULT for an unsent frame, duplicate READY), fatal ERROR, BYE, send failure/timeout | Lost | yes |
+  | Lost | `request_respawn()` (operator reset edge in AppRunner) | Connecting | — |
+  | any | `stop()` | Stopped | no |
+
+  The handler runs first (E-stop latched before cleanup); `state()` turns Lost only
+  after the job is empty (launcher **and** the interpreter pid from HELLO — a venv
+  `python.exe` is a launcher; that pid is opened at HELLO and killed/waited too).
+- `AppRunner` wiring: `FrameSource::set_session_loss_handler` →
+  `trigger_estop("sidecar session lost: <reason>")`; on a reset press edge it calls
+  `reset_estop()` and, if the source is Lost, `request_respawn()` (also when the reset
+  was refused because the deadman is held: the new session comes up E-stopped). No
+  automatic respawn. Interaction with D8 (P5.3 territory): while Lost the D8 rule keeps
+  running, so a reset more than `source_estop_s` after the last usable frame is
+  re-latched ("source lost") on the next wake-up until frames flow again; the
+  respawn tests use a large `source_estop_s`.
+- RESULT → `FrameItem` (P5.2 bridge until the P5.5 assembler): `ok` + `camera3d_model`
+  → `SkeletonFrame` keypoints 1:1 (null → NaN; a non-finite keypoint gets confidence 0,
+  logged ≤ 1/s), timestamp = our capture time of that frame_id; `pixel2d` /
+  `world3d_hip` → `no_body` (logged ≤ 1/s); `no_body` / `error` → `no_body`; `dropped`
+  → credit only. The fake sends the replay's keypoints as they are (incl. neck/torso),
+  so the §4.5 "no synthetic neck/torso" rule is only enforced from P5.5.
+- Config (all optional; none are in `config/*.yaml` yet): `ipc.ready_timeout_s` (60),
+  `ipc.heartbeat_timeout_s` (1.0), `ipc.heartbeat_ms` (200), `ipc.max_in_flight` (2),
+  `ipc.max_result_age_s` (0.100, provisional until P5.7); image size / fps from
+  `camera.color_resolution` / `camera.fps`. `IpcSourceConfig` also has
+  `hello_timeout_s` 5, `drain_s` 0.5, `exit_wait_s` 2, `send_timeout_s` 0.5 (code only).
+- Stats (`IpcFrameSource::stats()`): sessions, frames_submitted, drop_tx, frames_sent,
+  results (ok / no_body / error / dropped), delivered, stale, late, nonfinite_keypoints,
+  unsupported_kind, rejected_hellos, heartbeats_rx, in_flight, max_in_flight_seen,
+  last_loss_reason. A ≥ 50 % stale share over 1 s logs "sidecar too slow: p95 infer …".
+- **App**: `itu_replay --realtime --source ipc --sidecar-cmd "<python> -m itu_sidecar
+  --fake-from tests/fixtures/arm_circle.jsonl" --config config/default.yaml
+  [--sidecar-cwd DIR] [--publisher mock|udp|mujoco] [--duration S]` (no `--replay`, no
+  `--loop` / `--deadman-script`; no operator input, so no respawn in this app). Summary
+  line `realtime: source=ipc stop=… cmds=… estopped=… session=… state=… sent=… results=…
+  dropped_results=… stale=… drop_tx=… rejected=… loss="…"`. Exit 4 = handshake rejected
+  (bad token / major) — the design's "exit code 3" was already taken by control errors.
+  A separate `itu_teleop` stays P6 (device capture).
+- Tests: pytest `tests/test_sidecar_fake.py` (engine, faults, inbox) and
+  `tests/test_sidecar_session.py` (the real sidecar process against a Python stand-in
+  server: handshake/READY/BYE, loading→ready heartbeats, inbox overwrite → exactly one
+  RESULT per FRAME, rejected ACK → exit 3, C++-silent → exit 4 in 1.5–3.5 s, EOF → 1,
+  every wire fault). gtest `IpcFaults.*` / `IpcApp.*` (`tests/test_ipc_faults.cpp`;
+  Python = `ITU_E2E_PYTHON`, compiled in as `ITU_IPC_PYTHON`; no Python → FAIL under
+  ctest, SKIP when run by hand) — every fault row with state, handler (E-stop) or not,
+  detection bound, no auto-respawn, and both pids gone after every session; stray
+  clients (bad token, silent, garbage) before the real sidecar; credits under a 5 s
+  ~1 kHz flood with `dropped` RESULTs → `in_flight` back to 0 and results == frames sent;
+  drop-oldest capture→tx; stale discard; respawn only on request; AppRunner: cmd stage
+  reached, E-stop on crash / hang / protocol error, reset with deadman held → refused but
+  respawned (still E-stopped), release + reset → cleared, new session, cmds again;
+  bad token → run ends `end_of_source`, no E-stop. ctest `app.ipc_fake_sidecar` (3 s,
+  cmds > 0, no E-stop) and `app.ipc_bad_token_exit4`.
+- Host-only verification (dev PC, no robot/camera/GPU): the fault tests ran ×10
+  (`--gtest_repeat=10`) green. The 5 s flood replaces the §7 "10 s flood" to keep ctest
+  time down.

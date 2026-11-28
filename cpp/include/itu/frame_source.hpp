@@ -6,6 +6,7 @@
 
 #include <Eigen/Core>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -43,6 +44,14 @@ class FrameSource {
   virtual SourceState state() const = 0;
   virtual std::uint64_t session_id() const { return 0; }  // changes per sidecar session
   virtual bool lockstep() const { return false; }  // true: deterministic replay mode
+  // Session-based sources (IPC, §4.8): called from a source thread, at once,
+  // when a session is lost (crash, hang, protocol error, fatal ERROR).
+  // AppRunner wires it to trigger_estop("sidecar session lost: <reason>"). Set
+  // before start(); must outlive the source's threads.
+  virtual void set_session_loss_handler(std::function<void(const std::string&)>) {}
+  // Operator reset while state() == Lost: start a new session (§4.9). Must not
+  // block (the control thread calls it); no-op for sources without sessions.
+  virtual void request_respawn() {}
 };
 
 }  // namespace itu

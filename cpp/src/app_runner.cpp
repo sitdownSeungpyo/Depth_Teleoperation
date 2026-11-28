@@ -74,6 +74,11 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   if (!source_) throw std::invalid_argument("AppRunner: source factory returned null");
   if (source_->lockstep())
     throw std::invalid_argument("AppRunner: lockstep sources run through run_lockstep_replay");
+  // §4.8: a lost sidecar session latches E-stop at once (from the source's
+  // supervisor thread). Same lifetime argument as the overflow callback.
+  source_->set_session_loss_handler([this](const std::string& reason) {
+    safety_->trigger_estop("sidecar session lost: " + reason);
+  });
   pipeline_ = std::make_unique<ControlPipeline>(config_.cfg, *safety_, cycle_dt);
 }
 
@@ -273,8 +278,13 @@ void AppRunner::control_main() {
 
 void AppRunner::apply_event(const OperatorEvent& e) {
   ++events_;
-  // reset press edge -> reset_estop() (it logs, and refuses while the deadman is held)
-  if (hotkey_ && hotkey_->apply(e)) safety_->reset_estop();
+  // reset press edge -> reset_estop() (it logs, and refuses while the deadman is
+  // held); if the source lost its session, the same edge requests a new one
+  // (§4.9: operator-driven respawn only; the E-stop stays latched if refused).
+  if (hotkey_ && hotkey_->apply(e)) {
+    safety_->reset_estop();
+    if (source_->state() == SourceState::Lost) source_->request_respawn();
+  }
   if (e.key == "estop" && e.pressed) safety_->trigger_estop("estop hotkey");
   if (hooks_.after_event) hooks_.after_event(e);
 }

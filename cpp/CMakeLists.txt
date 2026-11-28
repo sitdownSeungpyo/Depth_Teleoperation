@@ -114,6 +114,15 @@ if(ITU_BUILD_APPS)
   add_library(itu_ipc src/ipc_protocol.cpp)
   target_include_directories(itu_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_ipc PUBLIC nlohmann_json::nlohmann_json)
+
+  # IpcFrameSource (P5.2, §4.6-§4.9): listen + spawn + supervise the Python sidecar.
+  add_library(itu_ipc_source src/ipc_frame_source.cpp)
+  target_include_directories(itu_ipc_source PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(itu_ipc_source PUBLIC itu_ipc itu_core itu_publisher)
+  if(WIN32)
+    target_link_libraries(itu_ipc_source PRIVATE ws2_32 bcrypt)
+  endif()
+  target_link_libraries(itu_replay PRIVATE itu_ipc_source)
 endif()
 
 if(ITU_BUILD_TESTS)

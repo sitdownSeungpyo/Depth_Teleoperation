@@ -35,8 +35,9 @@ if(ITU_BUILD_APPS)
     test_ipc_protocol.cpp
     test_control_pipeline.cpp
     test_app_runner.cpp
+    test_ipc_faults.cpp
   )
-  target_link_libraries(itu_tests PRIVATE itu_app itu_ipc)
+  target_link_libraries(itu_tests PRIVATE itu_app itu_ipc itu_ipc_source)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
   # the hand-written vectors in tests/vectors/ (same schema; tests/data/ is gitignored).
   target_compile_definitions(itu_tests PRIVATE
@@ -142,6 +143,28 @@ if(ITU_BUILD_APPS)
                        --repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." --runs 20
                        --min-delay 0.3 --max-delay 1.5)
       set_tests_properties(app.signal_shutdown PROPERTIES TIMEOUT 120)
+      # P5.2: IpcFaults.* / IpcApp.* (test_ipc_faults.cpp) spawn the fake sidecar
+      # with this interpreter (stdlib + itu_sidecar only; cwd = repo root).
+      file(TO_CMAKE_PATH "${ITU_E2E_PYTHON}" _itu_ipc_py)
+      target_compile_definitions(itu_tests PRIVATE ITU_IPC_PYTHON="${_itu_ipc_py}")
+      # Process level: itu_replay --source ipc end to end (exit 0, cmds flow, no E-stop).
+      add_test(NAME app.ipc_fake_sidecar
+               COMMAND itu_replay --realtime --source ipc --publisher mock --duration 3
+                       --sidecar-cmd "${_itu_ipc_py} -m itu_sidecar --fake-from ${_itu_repo}/tests/fixtures/arm_circle.jsonl"
+                       --config "${_itu_repo}/config/default.yaml" --log-level WARNING
+               WORKING_DIRECTORY "${_itu_repo}")
+      set_tests_properties(app.ipc_fake_sidecar PROPERTIES
+        PASS_REGULAR_EXPRESSION "source=ipc stop=duration frames=[0-9]+ cmds=[1-9]"
+        FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;session lost" TIMEOUT 60)
+      # Handshake rejected (bad token) -> exit 4, no E-stop, no 60 s wait.
+      add_test(NAME app.ipc_bad_token_exit4
+               COMMAND itu_replay --realtime --source ipc --publisher mock --duration 30
+                       --sidecar-cmd "${_itu_ipc_py} -m itu_sidecar --fake-from ${_itu_repo}/tests/fixtures/arm_circle.jsonl --fault bad_token"
+                       --config "${_itu_repo}/config/default.yaml" --log-level WARNING
+               WORKING_DIRECTORY "${_itu_repo}")
+      set_tests_properties(app.ipc_bad_token_exit4 PROPERTIES
+        PASS_REGULAR_EXPRESSION "error: sidecar handshake rejected"
+        FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;stop=duration" TIMEOUT 60)
     else()
       message(WARNING "ITU_E2E=ON but no Python found: e2e.python_missing will fail")
       add_test(NAME e2e.python_missing COMMAND "${CMAKE_COMMAND}" -E false)

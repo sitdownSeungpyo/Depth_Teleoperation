@@ -19,9 +19,12 @@
 //
 // Operator events (ScriptedHotkey, created iff AppConfig::with_hotkey): the
 // event updates the hotkey state; a reset press edge calls reset_estop() (which
-// refuses while the deadman is held); an estop press latches
+// refuses while the deadman is held) and, when the source is Lost, also
+// request_respawn() (IPC, §4.9); an estop press latches
 // E-stop("estop hotkey") immediately (SafetyLayer::update would also latch it
 // on its next call — this just does not wait for one).
+// Session loss (FrameSource::set_session_loss_handler, IPC sources) latches
+// E-stop("sidecar session lost: <reason>") at once, from the source's thread.
 //
 // Shutdown (normative order, §5.6), done by stop() and guarded again in the
 // destructor:
