@@ -29,6 +29,11 @@ class InterpolatingPublisherBase : public Publisher {
   std::optional<JointCommand> current();
   int rate_hz() const { return rate_hz_; }
 
+  // True once emit() has thrown and the worker thread has exited (no further
+  // commands are sent). Stays true after stop() so callers can inspect it; the
+  // next successful start() clears it. To recover: stop(), then start().
+  bool faulted() const { return faulted_.load(); }
+
   // Pure interpolation at time `now` (seconds). Public so it can be golden-tested
   // independently of the worker thread.
   std::optional<JointCommand> interpolate(double now);
@@ -39,6 +44,10 @@ class InterpolatingPublisherBase : public Publisher {
 
   // Join the worker thread without virtual dispatch — safe to call from dtors.
   void stop_internal();
+
+  // True between start() and stop() (also after a worker that hit an emit
+  // error has exited but has not yet been joined by stop(); see faulted()).
+  bool running() const { return running_.load(); }
 
  private:
   void loop();
@@ -53,7 +62,8 @@ class InterpolatingPublisherBase : public Publisher {
   bool stale_warned_ = false;
   std::atomic<bool> stop_{false};
   std::thread thread_;
-  bool running_ = false;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> faulted_{false};
 };
 
 }  // namespace itu

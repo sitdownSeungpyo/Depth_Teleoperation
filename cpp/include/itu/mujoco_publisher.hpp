@@ -29,6 +29,11 @@ class MuJoCoPublisher : public InterpolatingPublisherBase {
   // Current MuJoCo joint positions {canonical_name: qpos} (tests/diagnostics).
   JointMap current_joint_state();
   std::vector<std::string> actuator_names() const;
+  // Number of successful model loads (diagnostics/tests: start() while running
+  // must not reload).
+  int load_count() const;
+  // Current simulation time (data->time), 0 if not loaded.
+  double sim_time() const;
 
  protected:
   void emit(const JointCommand& command) override;
@@ -43,6 +48,7 @@ class MuJoCoPublisher : public InterpolatingPublisherBase {
   std::map<std::string, int> actuator_idx_;  // canonical joint name -> actuator index
   mutable std::mutex sim_mtx_;
   int steps_per_emit_ = 1;
+  int load_count_ = 0;  // guarded by sim_mtx_
 };
 
 }  // namespace itu

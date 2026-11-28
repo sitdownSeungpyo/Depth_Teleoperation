@@ -6,6 +6,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,9 @@ class FilterAndLimiter {
   JointLimiterConfig limiter_;
   std::map<std::string, OneEuroFilter> filters_;
   std::optional<JointCommand> last_;
+  // Joints currently in a velocity-violation episode (warned once; re-armed when
+  // the joint passes the velocity check again).
+  std::set<std::string> velocity_warned_;
 };
 
 // Build a JointLimiterConfig from per-joint mechanical (min,max) bounds.

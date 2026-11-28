@@ -1,8 +1,13 @@
+#include "itu/mujoco_publisher.hpp"
 #include "itu/robot_model.hpp"
 
 #include "golden_common.hpp"
 
 #include <gtest/gtest.h>
+
+#include <chrono>
+#include <stdexcept>
+#include <thread>
 
 using namespace itu;
 
@@ -70,4 +75,60 @@ TEST(NumIK, SolveArmSequenceGolden) {
     }
     ++i;
   }
+}
+
+TEST(NumIK, EmptyArmJointsThrows) {
+  RobotConfig cfg;
+  cfg.model_path = "unused-validation-happens-first.xml";
+  ArmConfig arm;
+  arm.shoulder_body = "s";
+  arm.elbow_body = "e";
+  arm.wrist_body = "w";
+  cfg.arms["right"] = arm;  // joints left empty
+  EXPECT_THROW(RobotModel rm(cfg), std::invalid_argument);
+}
+
+TEST(NumIK, BadBodyNameThrowsWithoutLeak) {
+  LOAD_GOLDEN_OR_SKIP("numik.json", data);
+  RobotConfig cfg = config_from_json(data["config"]);
+  ASSERT_FALSE(cfg.arms.empty());
+  cfg.arms.begin()->second.wrist_body = "no_such_body";
+  // ArmPositionIK throws after the model is loaded; the ctor must free it and
+  // rethrow (leak itself is not observable here; this pins the error path).
+  EXPECT_THROW(RobotModel rm(cfg), std::invalid_argument);
+}
+
+TEST(MuJoCoPublisher, DoubleStartIsIdempotentAndRestartReloads) {
+  LOAD_GOLDEN_OR_SKIP("numik.json", data);
+  const std::string model_path = data["config"]["model_path"].get<std::string>();
+  MuJoCoPublisher pub(model_path, /*rate_hz=*/100);
+  JointCommand c;
+  c.timestamp = perf_now_seconds();
+  c.positions = {{"__none__", 0.0}};  // no matching actuator; still steps the sim
+  pub.set_target(c);
+
+  pub.start();
+  EXPECT_EQ(pub.load_count(), 1);
+  const auto names = pub.actuator_names();
+  EXPECT_FALSE(names.empty());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const double t1 = pub.sim_time();
+  EXPECT_GT(t1, 0.0);
+
+  pub.start();  // no-op while running: no reload, sim state keeps advancing
+  EXPECT_EQ(pub.load_count(), 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_GT(pub.sim_time(), t1);  // a reload would have reset data->time to 0
+  pub.stop();
+
+  pub.start();  // restart after stop reloads (old model/data freed first)
+  EXPECT_EQ(pub.load_count(), 2);
+  EXPECT_EQ(pub.actuator_names(), names);
+  EXPECT_FALSE(pub.current_joint_state().empty());
+  pub.stop();
+}
+
+TEST(MuJoCoPublisher, MissingModelThrows) {
+  MuJoCoPublisher pub("definitely/not/a/model.xml");
+  EXPECT_THROW(pub.start(), std::runtime_error);
 }

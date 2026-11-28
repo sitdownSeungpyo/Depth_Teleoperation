@@ -67,6 +67,7 @@ class RobotModel {
   };
 
   Eigen::Vector3d limit_step(const std::string& key, const Eigen::Vector3d& target);
+  void build_arms(const RobotConfig& cfg);  // ctor helper; may throw
 
   mjModel* model_ = nullptr;
   mjData* data_ = nullptr;

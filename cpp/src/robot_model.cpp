@@ -30,14 +30,40 @@ RobotModel::RobotModel(const RobotConfig& cfg)
     : frame_R_(cfg.operator_to_robot_R),
       max_target_step_(cfg.ik.max_target_step_m),
       joint_limits_(cfg.joint_limits) {
+  // Validate before loading so a bad config cannot leak the mjModel; solve_arm
+  // relies on qadr().back() (elbow joint listed last).
+  for (const auto& [side, c] : cfg.arms) {
+    if (c.joints.empty())
+      throw std::invalid_argument("robot arm '" + side + "' has no joints configured");
+  }
   if (!std::filesystem::exists(cfg.model_path))
     throw std::runtime_error("robot model not found: " + cfg.model_path);
   char error[1024] = {0};
   model_ = mj_loadXML(cfg.model_path.c_str(), nullptr, error, sizeof(error));
   if (model_ == nullptr) throw std::runtime_error(std::string("mj_loadXML failed: ") + error);
   data_ = mj_makeData(model_);
+  if (data_ == nullptr) {
+    mj_deleteModel(model_);
+    model_ = nullptr;
+    throw std::runtime_error("mj_makeData failed for " + cfg.model_path);
+  }
   mj_forward(model_, data_);  // rest pose for length measurement
 
+  // The destructor does not run if the constructor throws, so free the MuJoCo
+  // model/data ourselves when arm setup fails (e.g. unknown body/joint names).
+  try {
+    build_arms(cfg);
+  } catch (...) {
+    arms_.clear();
+    mj_deleteData(data_);
+    data_ = nullptr;
+    mj_deleteModel(model_);
+    model_ = nullptr;
+    throw;
+  }
+}
+
+void RobotModel::build_arms(const RobotConfig& cfg) {
   for (const auto& [side, c] : cfg.arms) {
     ArmPositionIK ik(model_, c.joints, c.shoulder_body, c.elbow_body, c.wrist_body, cfg.ik.damping,
                      cfg.ik.max_iters, cfg.ik.pos_tol, cfg.ik.step_clip, &joint_limits_);

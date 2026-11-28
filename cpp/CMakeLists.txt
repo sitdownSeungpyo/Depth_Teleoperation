@@ -43,6 +43,7 @@ add_library(itu_core
   src/depth_lift.cpp
   src/retarget.cpp
   src/safety.cpp
+  src/log.cpp
 )
 target_include_directories(itu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(itu_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp)

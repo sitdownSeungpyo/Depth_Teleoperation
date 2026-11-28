@@ -3,6 +3,9 @@
 #include <Eigen/Core>
 #include <algorithm>  // std::max, std::min
 #include <cmath>
+#include <string>
+
+#include "itu/log.hpp"
 
 namespace itu {
 
@@ -93,6 +96,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     }
   }
   if (any_nonfinite) {
+    log_message(LogLevel::Warn, "non-finite joint value, holding last command");
     if (last_.has_value()) return *last_;
     for (auto& [j, v] : raw_positions) v = 0.0;
   }
@@ -122,11 +126,16 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
       if (pit != prev_positions->end()) {
         if (std::abs(target - pit->second) >
             limits->max_velocity * dt * limiter_.velocity_violation_factor) {
+          // Python logs on every violating sample; at control rate that floods a
+          // blocking stderr sink, so warn once per joint per violation episode.
+          if (velocity_warned_.insert(joint).second)
+            log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
           out_positions[joint] = pit->second;
           continue;
         }
       }
     }
+    velocity_warned_.erase(joint);  // in-limit sample ends the violation episode
 
     double smoothed = filter_for(joint).update(target, timestamp);
 

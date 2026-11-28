@@ -3,6 +3,9 @@
 #include <algorithm>  // std::max, std::min
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+
+#include "itu/log.hpp"
 
 namespace itu {
 
@@ -38,7 +41,12 @@ void SafetyLayer::stop() {
   if (hotkey_ != nullptr) hotkey_->stop();
 }
 
-void SafetyLayer::trigger_estop(const std::string& /*reason*/) { estopped_ = true; }
+void SafetyLayer::trigger_estop(const std::string& reason) {
+  // Latch first so the stop takes effect even if building/logging the message throws.
+  const bool was_estopped = estopped_;
+  estopped_ = true;
+  if (!was_estopped) log_message(LogLevel::Warn, "E-STOP triggered (" + reason + ")");
+}
 
 bool SafetyLayer::deadman_held() {
   if (hotkey_ == nullptr) return true;  // tests / headless default to allowing flow
@@ -58,6 +66,10 @@ JointCommand SafetyLayer::maybe_ramp(const JointCommand& command, double mean_co
       loss_.ramping = true;
       loss_.ramp_start = now;
       loss_.ramp_from = command.positions;
+      char msg[96];
+      std::snprintf(msg, sizeof(msg), "tracking loss > %.2fs; ramping to safe pose",
+                    cfg_.loss_grace_period_s);
+      log_message(LogLevel::Warn, msg);
     }
   } else {
     loss_ = LossState{};

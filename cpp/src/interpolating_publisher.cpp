@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
+#include <string>
+
+#include "itu/log.hpp"
 
 #ifdef _WIN32
 #define NOMINMAX  // keep windows.h from defining min/max macros (breaks std::max)
@@ -33,6 +37,7 @@ void InterpolatingPublisherBase::start() {
   if (running_) return;
   raise_windows_timer_resolution();
   stop_ = false;
+  faulted_ = false;
   thread_ = std::thread(&InterpolatingPublisherBase::loop, this);
   running_ = true;
 }
@@ -89,6 +94,10 @@ std::optional<JointCommand> InterpolatingPublisherBase::interpolate(double now) 
   const double age = now - nxt->timestamp;
   if (age > kStaleInputThresholdS) {
     if (!stale_warned) {
+      log_message(LogLevel::Warn,
+                  "publisher input is stale (>" +
+                      std::to_string(static_cast<int>(kStaleInputThresholdS * 1000)) +
+                      "ms), holding last value");
       std::lock_guard<std::mutex> lk(mtx_);
       stale_warned_ = true;
     }
@@ -115,7 +124,22 @@ void InterpolatingPublisherBase::loop() {
     const double now = perf_now_seconds();
     auto cmd = interpolate(now);
     if (cmd.has_value()) {
-      emit(*cmd);
+      // Python: an exception in _emit ends the worker thread (reported by
+      // threading.excepthook) and no further commands are sent. Mirror that,
+      // but report through the log hook instead of std::terminate. current()
+      // keeps returning the last successfully emitted command.
+      try {
+        emit(*cmd);
+      } catch (const std::exception& e) {
+        faulted_ = true;
+        log_message(LogLevel::Error,
+                    std::string("publisher emit failed, stopping worker: ") + e.what());
+        return;
+      } catch (...) {
+        faulted_ = true;
+        log_message(LogLevel::Error, "publisher emit failed (unknown exception), stopping worker");
+        return;
+      }
       std::lock_guard<std::mutex> lk(mtx_);
       latest_emit_ = cmd;
     }

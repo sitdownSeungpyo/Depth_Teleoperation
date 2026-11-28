@@ -10,6 +10,7 @@ add_executable(itu_tests
   test_retarget.cpp
   test_depth_lift.cpp
   test_publisher.cpp
+  test_log.cpp
 )
 target_link_libraries(itu_tests PRIVATE
   itu_core
