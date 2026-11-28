@@ -896,6 +896,461 @@
    }
   },
   {
+   "name": "event_window_before_first_malformed",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"deadman\", \"pressed\": true, \"t\": -59.5}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 0,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 1,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_at_first_minus_60_kept",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"deadman\", \"pressed\": true, \"t\": -59.0}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "key": "deadman",
+      "kind": "event",
+      "pressed": true,
+      "raw_t": -59.0,
+      "t": -60.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 1,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 0,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_after_last_malformed",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"deadman\", \"pressed\": true, \"t\": 62.0}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 0,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 1,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_at_last_plus_60_kept",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"deadman\", \"pressed\": true, \"t\": 61.5}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     },
+     {
+      "key": "deadman",
+      "kind": "event",
+      "pressed": true,
+      "raw_t": 61.5,
+      "t": 60.5
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 1,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 0,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_gap_end_past_limit_malformed",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"gap\", \"t\": 61.0, \"duration_s\": 1.0}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 0,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 1,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_gap_end_at_limit_kept",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"gap\", \"t\": 61.0, \"duration_s\": 0.5}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     },
+     {
+      "duration_s": 0.5,
+      "kind": "gap",
+      "raw_t": 61.0,
+      "t": 60.0
+     }
+    ],
+    "stats": {
+     "data_lines": 3,
+     "events": 0,
+     "frames": 2,
+     "gaps": 1,
+     "ignored_events": 0,
+     "malformed": 0,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
+   "name": "event_window_huge_t_malformed",
+   "lines": [
+    "{\"timestamp\": 1.0, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"timestamp\": 1.5, \"keypoints\": {\"a\": [1, 2, 3]}, \"confidence\": {\"a\": 0.5}}",
+    "{\"event\": \"deadman\", \"pressed\": true, \"t\": 1e300}",
+    "{\"event\": \"gap\", \"t\": 1.0, \"duration_s\": 1e300}"
+   ],
+   "expected": {
+    "first_ts": 1.0,
+    "header": {
+     "fps": null,
+     "kind": "skeleton3d",
+     "source": "",
+     "version": 0
+    },
+    "items": [
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 0,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.0,
+      "t": 0.0
+     },
+     {
+      "confidence": {
+       "a": 0.5
+      },
+      "frame_id": 1,
+      "gravity_up": null,
+      "keypoints": {
+       "a": [
+        1.0,
+        2.0,
+        3.0
+       ]
+      },
+      "kind": "frame",
+      "raw_t": 1.5,
+      "t": 0.5
+     }
+    ],
+    "stats": {
+     "data_lines": 4,
+     "events": 0,
+     "frames": 2,
+     "gaps": 0,
+     "ignored_events": 0,
+     "malformed": 2,
+     "nonmonotonic": 0
+    }
+   }
+  },
+  {
    "name": "unknown_keys_ignored",
    "lines": [
     "{\"timestamp\": 0.0, \"keypoints\": {}, \"confidence\": {}, \"foo\": {\"bar\": [1]}}",

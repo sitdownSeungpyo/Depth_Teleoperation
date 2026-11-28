@@ -17,6 +17,8 @@ Reader rules (identical to cpp/src/replay_source.cpp):
   * default ``frame_id`` = 0-based index among frame lines (rejected frames
     included, event/gap/header lines excluded);
   * frame timestamp not strictly increasing -> rejected, counted;
+  * event/gap with t < first frame - 60 s, or t (+ duration_s for a gap) > last frame + 60 s
+    (raw times, bounds inclusive-keep) -> malformed, dropped;
   * every item is rebased by the first accepted frame's timestamp; merge order:
     raw time, events/gaps before frames on equal time, otherwise file order.
 
@@ -42,7 +44,8 @@ from core.types import JointCommand, SkeletonFrame
 log = logging.getLogger(__name__)
 
 EVENT_KEYS = ("deadman", "estop", "reset")
-_INT64_LIMIT = 2**63  # nlohmann: get<long long>() of an unsigned >= 2^63 wraps negative
+EVENT_WINDOW_S = 60.0  # C++ kReplayEventWindowS
+_INT64_LIMIT = 2**63 # nlohmann: get<long long>() of an unsigned >= 2^63 wraps negative
 
 
 class ReplayError(RuntimeError):
@@ -293,7 +296,32 @@ def parse_replay(raw_lines: Iterable[bytes | str]) -> ReplayData:
 
     if out.stats.frames == 0:
         raise ReplayError("no_frames", "replay: no frames")
-    out.first_ts = next(it.raw_t for it in parsed if it.kind == "frame")
+    frame_ts = [it.raw_t for it in parsed if it.kind == "frame"]
+    out.first_ts = frame_ts[0]
+    # Event / gap time window (§2.2): t < first - W, or t (+ duration for a gap) > last + W,
+    # both bounds inclusive-keep -> malformed (counted, dropped, warned once).
+    lo = out.first_ts - EVENT_WINDOW_S
+    hi = frame_ts[-1] + EVENT_WINDOW_S
+    kept: list[ReplayItem] = []
+    dropped = 0
+    for it in parsed:
+        if it.kind != "frame":
+            end = it.raw_t + (it.duration_s if it.kind == "gap" else 0.0)
+            if not (it.raw_t >= lo and end <= hi):
+                dropped += 1
+                out.stats.malformed += 1
+                if it.kind == "gap":
+                    out.stats.gaps -= 1
+                else:
+                    out.stats.events -= 1
+                continue
+        kept.append(it)
+    if dropped:
+        log.warning(
+            "replay: %d event/gap line(s) outside the frames' time range +- %d s "
+            "(malformed, dropped)", dropped, int(EVENT_WINDOW_S),
+        )
+    parsed = kept
     # Stable: raw time, then events/gaps (0) before frames (1), then file order.
     parsed.sort(key=lambda it: (it.raw_t, 1 if it.kind == "frame" else 0))
     for it in parsed:
