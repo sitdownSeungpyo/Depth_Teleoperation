@@ -1,13 +1,19 @@
-// Safety Layer — deadman, E-stop, watchdog, ramp-to-safe. Mirrors core/safety.py.
+// Safety Layer — deadman, E-stop latch, watchdog thread, ramp-to-safe, output
+// slew limiter. Mirrors core/safety.py (same semantics and log messages).
 #pragma once
 
 #include "itu/publisher.hpp"
 #include "itu/types.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 
 namespace itu {
 
@@ -29,26 +35,78 @@ struct SafetyConfig {
   int watchdog_factor = 3;  // cycles
   double cycle_dt_s = 1.0 / 30.0;
   std::map<std::string, double> safe_pose;
+  // Fail-closed: with no hotkey backend the deadman counts as NOT held unless
+  // this is set explicitly (headless sim / CI only — never on real hardware).
+  bool allow_without_deadman = false;
+  // Run watchdog_tick() on an independent thread (period = cycle_dt_s) between
+  // start() and stop(). Tests with an injected clock set this false.
+  bool watchdog_thread = true;
+  // Output slew limit, last stage: per joint |out - ref| <= v * dt with
+  // dt = now - last_send_time capped at cycle_dt_s * watchdog_factor. The
+  // reference is the accumulated last-sent value of that joint, else the
+  // publisher's pose feedback. 3.0 rad/s sits below the filter's per-joint
+  // max_velocity (6-8 rad/s), so normal motion is not throttled but step jumps
+  // on state transitions are. <= 0 DISABLES it, re-allowing step jumps (UNSAFE
+  // on real hardware). (Python also accepts None.)
+  double max_output_velocity_rad_s = 3.0;
+  // A joint with no slew reference (never sent, no finite pose feedback):
+  // false -> pass it through unclamped (warning logged once per joint);
+  // true  -> do NOT send it (error logged once per joint). Use true on real
+  // hardware whose pose may be unknown.
+  bool require_reference = false;
 };
 
-// Wraps a Publisher; can override or zero commands at any time.
+inline constexpr double kNonfiniteLogIntervalS = 1.0;
+// While some joint still lacks a slew reference, pose feedback is re-read at most
+// this often (a dead servo makes every read hit bus timeouts under the lock).
+inline constexpr double kFeedbackRetryS = 0.5;
+inline constexpr double kFeedbackLogIntervalS = 5.0;
+
+// Wraps a Publisher; can override or hold commands at any time.
+//
+// Per update(): E-stop hotkey -> E-stop hold -> deadman hold -> non-finite hold
+// -> tracking-loss ramp -> output slew limiter -> publisher->set_target.
+//
+// Threading: mtx_ guards all mutable state and is held across
+// publisher->set_target(), and the E-stop latch is taken under the same mutex,
+// so no new command can be forwarded once trigger_estop() has returned. Lock
+// order is always safety -> publisher/hotkey (their own leaf mutexes); neither
+// calls back into SafetyLayer, so there is no cycle. publisher->on_estop() is
+// called OUTSIDE mtx_: a driver hook may block on bus I/O or read estopped(),
+// which must not deadlock or stall the watchdog thread.
+//
+// What is sent is always the accumulated per-joint pose: a joint is never
+// dropped once sent, so joints missing from the current command are re-sent at
+// their last value and slew from there when they come back.
+//
+// Lifetime: the Publisher (and HotkeyBackend, if any) must outlive the
+// SafetyLayer. The destructor only joins the watchdog thread (which uses both);
+// it does not stop the publisher — call stop() for that.
 class SafetyLayer {
  public:
-  // hotkey may be null (headless / tests default to allowing command flow).
+  // hotkey may be null (then fail-closed unless cfg.allow_without_deadman).
   // clock defaults to a monotonic perf-counter (seconds) when left empty.
   SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBackend* hotkey = nullptr,
               std::function<double()> clock = {});
+  ~SafetyLayer();
+  SafetyLayer(const SafetyLayer&) = delete;
+  SafetyLayer& operator=(const SafetyLayer&) = delete;
 
   void start();
   void stop();
 
-  bool estopped() const { return estopped_; }
+  bool estopped() const { return estopped_.load(); }
   void trigger_estop(const std::string& reason = "manual");
-  void reset_estop() { estopped_ = false; }
+  // Clears the latch only if the deadman is NOT held right now (operator must
+  // release and re-press). Returns false when refused. Output then resumes
+  // through the slew limiter from the held pose.
+  bool reset_estop();
 
   void update(const JointCommand& command, double mean_confidence = 1.0);
+  // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
+  // publisher fault. Called by the watchdog thread; public for tests.
   void watchdog_tick();
-  void note_alive() { last_update_ = clock_(); }
+  void note_alive();
 
  private:
   struct LossState {
@@ -58,18 +116,41 @@ class SafetyLayer {
     std::map<std::string, double> ramp_from;
   };
 
-  bool deadman_held();
+  // All *_locked helpers require mtx_ to be held.
+  bool deadman_held_locked();
   void check_estop_key();
-  JointCommand maybe_ramp(const JointCommand& command, double mean_confidence, double now);
+  JointCommand maybe_ramp_locked(const JointCommand& command, double mean_confidence,
+                                 double now);
+  JointMap slew_locked(const JointCommand& cmd, double now);
+  JointMap robot_pose_locked();
+  JointMap feedback_with_backoff_locked(const JointCommand& cmd, double now);
+  void hold_locked(double now);
+  void log_nonfinite_locked(double now);
+  void watchdog_loop();
+  void stop_watchdog();
 
   Publisher* pub_;
   SafetyConfig cfg_;
   HotkeyBackend* hotkey_;
   std::function<double()> clock_;
-  bool estopped_ = false;
+
+  std::mutex mtx_;
+  std::atomic<bool> estopped_{false};
   double last_update_ = 0.0;
+  bool armed_ = false;
   LossState loss_;
-  std::optional<JointCommand> last_cmd_;
+  JointMap sent_pose_;                     // accumulated per-joint last sent
+  std::optional<JointCommand> last_sent_;  // snapshot of sent_pose_
+  std::optional<double> last_send_time_;
+  std::set<std::string> noref_logged_;
+  std::optional<double> feedback_retry_at_;
+  std::optional<double> feedback_logged_at_;
+  std::optional<double> nonfinite_logged_at_;
+
+  std::mutex wd_mtx_;
+  std::condition_variable wd_cv_;
+  bool wd_stop_ = false;
+  std::thread wd_thread_;
 };
 
 }  // namespace itu

@@ -277,6 +277,172 @@ def gen_publisher() -> dict:
     }
 
 
+def _enc(v: float):
+    """JSON has no NaN/Inf: encode non-finite values as strings."""
+    if v != v:
+        return "nan"
+    if v in (float("inf"), float("-inf")):
+        return "inf" if v > 0 else "-inf"
+    return float(v)
+
+
+def gen_safety() -> dict:
+    """Scripted SafetyLayer scenarios (injected clock, no watchdog thread).
+
+    Each step sets the clock to ``t`` then applies ``ops`` in order:
+    ["press"|"release", key], ["update", positions, conf], ["estop"], ["reset"],
+    ["tick"]. Recorded per step: every set_target's positions, the estopped flag,
+    the on_estop call count and the result of each reset.
+    """
+    from core.safety import SafetyConfig, SafetyLayer
+    from core.types import JointCommand
+
+    class Hot:
+        def __init__(self) -> None:
+            self.held: set[str] = set()
+
+        def is_pressed(self, key: str) -> bool:
+            return key in self.held
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class Pub:
+        def __init__(self, pose: dict[str, float]) -> None:
+            self.sent: list[dict[str, float]] = []
+            self.estop_calls = 0
+            self.pose = pose
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def set_target(self, c: JointCommand) -> None:
+            self.sent.append(dict(c.positions))
+
+        def current(self):
+            return None
+
+        def on_estop(self) -> None:
+            self.estop_calls += 1
+
+        def current_joint_state(self) -> dict[str, float]:
+            return dict(self.pose)
+
+    def run(name: str, cfg_d: dict, pose: dict | None, use_hotkey: bool,
+            script: list) -> dict:
+        t = [0.0]
+        pub, hot = Pub(pose or {}), Hot()
+        cfg = SafetyConfig(watchdog_thread=False, **cfg_d)
+        s = SafetyLayer(publisher=pub, config=cfg, hotkey=hot if use_hotkey else None,
+                        clock=lambda: t[0])
+        steps = []
+        for ops in script:
+            dt = 0.05
+            if ops and ops[0] == "gap":
+                dt, ops = 1.0, ops[1:]
+            t[0] += dt
+            n0 = len(pub.sent)
+            resets = []
+            enc_ops = []
+            for op in ops:
+                kind = op[0]
+                if kind == "press":
+                    hot.held.add(op[1])
+                elif kind == "release":
+                    hot.held.discard(op[1])
+                elif kind == "update":
+                    s.update(JointCommand(timestamp=t[0], positions=dict(op[1]),
+                                          source_frame_ts=t[0]), mean_confidence=op[2])
+                elif kind == "estop":
+                    s.trigger_estop("golden")
+                elif kind == "reset":
+                    resets.append(bool(s.reset_estop()))
+                elif kind == "tick":
+                    s.watchdog_tick()
+                if kind == "update":
+                    enc_ops.append(["update", {k: _enc(v) for k, v in op[1].items()},
+                                    _enc(op[2])])
+                else:
+                    enc_ops.append(list(op))
+            steps.append({
+                "t": t[0],
+                "ops": enc_ops,
+                "sent": [{k: float(v) for k, v in p.items()} for p in pub.sent[n0:]],
+                "estopped": bool(s.estopped),
+                "estop_calls": pub.estop_calls,
+                "resets": resets,
+            })
+        return {
+            "name": name,
+            "config": cfg_d,
+            "pose": None if pose is None else {k: _enc(v) for k, v in pose.items()},
+            "hotkey": use_hotkey,
+            "steps": steps,
+        }
+
+    nan, inf = float("nan"), float("inf")
+    base = {
+        "confidence_threshold": 0.5, "loss_grace_period_s": 0.1, "ramp_to_safe_s": 0.3,
+        "watchdog_factor": 3, "cycle_dt_s": 0.05, "max_output_velocity_rad_s": 1.5,
+        "safe_pose": {"a": 0.0, "b": 0.2},
+        "require_reference": False, "allow_without_deadman": False,
+    }
+    track = {"a": 1.0, "b": -0.5}
+    U = lambda p, c=1.0: ["update", p, c]  # noqa: E731
+
+    # 1) main: feedback for "a" only -> "b" passes through first (require_reference
+    #    False); full deadman / loss / estop / reset / joint drop-out sequence.
+    script: list[list] = [[["press", "space"], U(track)]]
+    script += [[U(track)] for _ in range(8)]                    # converge under slew
+    script += [[U(track, 0.0)] for _ in range(10)]              # loss -> ramp to safe
+    script += [[U(track, nan)] for _ in range(2)]               # NaN conf == loss
+    script += [[U(track, 1.0)] for _ in range(4)]               # recovery: slewed
+    script += [[["release", "space"], U({"a": -1.0, "b": 1.0})]]
+    script += [[U({"a": -1.0, "b": 1.0})] for _ in range(2)]    # deadman released: hold
+    script += [[["press", "space"], U({"a": -1.0, "b": 1.0})]]  # re-press: slewed
+    script += [[U({"a": nan, "b": 0.0})], [U({"a": 0.0, "b": inf})]]  # non-finite: hold
+    script += [[U({"a": -1.0, "b": 1.0}, inf)]]                 # inf conf (>= thr): ok
+    script += [[U({"a": -1.0})] for _ in range(3)]              # b drops out: held
+    script += [[U({"a": -1.0, "b": -1.5})] for _ in range(2)]   # b back far: slewed
+    script += [[["estop"], U({"a": 2.0, "b": 2.0})]]            # estop: hold last sent
+    script += [[["reset"], U({"a": 2.0, "b": 2.0})]]            # refused: deadman held
+    script += [[["release", "space"], ["reset"], U({"a": 2.0, "b": 2.0})]]
+    script += [[["press", "space"], U({"a": 2.0, "b": 2.0})]]   # resume: slewed
+    script += [[U({"a": 2.0, "b": 2.0})]]
+    script += [["gap", U({"a": -2.0, "b": -2.0})]]              # dt capped
+    script += [[["press", "esc"], U({"a": 0.0, "b": 0.0})]]     # estop hotkey
+    script += [[["release", "esc"], ["release", "space"], ["reset"], ["press", "space"],
+                U({"a": 0.0, "b": 0.0})]]
+    script += [["gap", ["tick"]]]                               # stall -> watchdog
+    scenarios = [run("main", base, {"a": 0.3}, True, script)]
+
+    # 2) require_reference: "a" has feedback, "c" has NaN feedback (== none), "b"
+    #    has none -> only "a" is ever sent; "b"/"c" omitted.
+    rr = dict(base, require_reference=True)
+    script = [[["press", "space"], U({"a": 1.0, "b": 1.0, "c": 1.0})]]
+    script += [[U({"a": 1.0, "b": 1.0, "c": 1.0})] for _ in range(4)]
+    script += [[U({"b": 1.0})]]                                 # only no-ref joint: hold
+    scenarios.append(run("require_reference", rr, {"a": 0.0, "c": nan}, True, script))
+
+    # 3) no hotkey, allow_without_deadman False -> fail-closed: nothing sent.
+    script = [[U(track)] for _ in range(4)]
+    scenarios.append(run("no_hotkey_fail_closed", base, {"a": 0.3}, False, script))
+
+    # 4) no hotkey, allow_without_deadman True, no feedback at all -> first command
+    #    passes through, then slew-limited.
+    aw = dict(base, allow_without_deadman=True)
+    script = [[U({"a": 0.5, "b": 0.5})]]
+    script += [[U({"a": -1.0, "b": 2.0})] for _ in range(4)]
+    scenarios.append(run("no_hotkey_allowed", aw, None, False, script))
+    return {"scenarios": scenarios}
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     data = {
@@ -286,6 +452,7 @@ def main() -> int:
         "aligner.json": gen_aligner(),
         "retarget.json": gen_retarget(),
         "publisher.json": gen_publisher(),
+        "safety.json": gen_safety(),
     }
     # numik needs the optional `mujoco` dependency; skip cleanly if unavailable.
     try:

@@ -1,0 +1,726 @@
+// SafetyLayer semantics (mirrors tests/test_safety.py) + golden replay of the
+// scripted scenario produced by tools/golden/gen_golden.py (safety.json).
+#include "itu/mock_publisher.hpp"
+#include "itu/safety.hpp"
+
+#include "golden_common.hpp"
+#include "log_capture.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace itu;
+using itu::test_support::LogCapture;
+
+namespace {
+
+class FakeHotkey : public HotkeyBackend {
+ public:
+  void press(const std::string& k) {
+    std::lock_guard<std::mutex> lk(m_);
+    held_.insert(k);
+  }
+  void release(const std::string& k) {
+    std::lock_guard<std::mutex> lk(m_);
+    held_.erase(k);
+  }
+  bool is_pressed(const std::string& k) override {
+    std::lock_guard<std::mutex> lk(m_);
+    return held_.count(k) > 0;
+  }
+  void start() override {}
+  void stop() override {}
+
+ private:
+  std::mutex m_;
+  std::set<std::string> held_;
+};
+
+class RecordingPublisher : public Publisher {
+ public:
+  explicit RecordingPublisher(std::optional<JointMap> pose = std::nullopt)
+      : pose_(std::move(pose)) {}
+  void start() override {}
+  void stop() override {}
+  void set_target(const JointCommand& c) override {
+    std::lock_guard<std::mutex> lk(m_);
+    sent_.push_back(c.positions);
+  }
+  void on_estop() override { ++estop_calls; }
+  bool faulted() const override { return fault.load(); }
+  std::optional<JointMap> joint_state_feedback() override { return pose_; }
+
+  std::vector<JointMap> sent() {
+    std::lock_guard<std::mutex> lk(m_);
+    return sent_;
+  }
+
+  std::atomic<int> estop_calls{0};
+  std::atomic<bool> fault{false};
+
+ private:
+  std::mutex m_;
+  std::vector<JointMap> sent_;
+  std::optional<JointMap> pose_;
+};
+
+JointCommand cmd(JointMap p, double ts = 0.0) {
+  JointCommand c;
+  c.timestamp = ts;
+  c.source_frame_ts = ts;
+  c.positions = std::move(p);
+  return c;
+}
+
+SafetyConfig base_cfg() {
+  SafetyConfig c;
+  c.safe_pose = {{"r_shoulder_pitch", 1.4}, {"r_shoulder_roll", 0.1}, {"r_elbow", 0.2}};
+  c.watchdog_thread = false;
+  return c;
+}
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+bool wait_for(const std::function<bool()>& pred, double timeout_s) {
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!pred()) {
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout_s)
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
+}  // namespace
+
+// --- A: E-stop holds last sent, hook once, reset gated by deadman -----------
+
+TEST(Safety, EstopHoldsLastSentAndCallsOnEstopOnce) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.max_output_velocity_rad_s = 0.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.7}}));
+  s.trigger_estop("test");
+  s.trigger_estop("again");
+  EXPECT_EQ(pub.estop_calls.load(), 1);
+  for (int i = 0; i < 3; ++i) {
+    t += 0.03;
+    s.update(cmd({{"j", 2.0}}));
+  }
+  const auto sent = pub.sent();
+  ASSERT_EQ(sent.size(), 4u);
+  for (const auto& p : sent) EXPECT_EQ(p.at("j"), 0.7);  // never zero
+}
+
+TEST(Safety, EstopHotkeyBeforeAnythingSentSendsNothing) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  hot.press("space");
+  hot.press("esc");
+  s.update(cmd({{"j", 0.7}}));
+  EXPECT_TRUE(s.estopped());
+  EXPECT_TRUE(pub.sent().empty());
+  EXPECT_EQ(pub.estop_calls.load(), 1);
+}
+
+TEST(Safety, MockPublisherEstopHoldsNotZero) {
+  MockPublisher pub;  // not started: only set_target is exercised
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"r_elbow", 1.0}}));
+  hot.press("esc");
+  s.update(cmd({{"r_elbow", 0.3}}));
+  auto c = pub.interpolate(0.0);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(c->positions.at("r_elbow"), 1.0);
+  EXPECT_TRUE(s.estopped());
+}
+
+TEST(Safety, ResetRefusedWhileDeadmanHeldThenSlewsFromHold) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.1;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.0}}));
+  s.trigger_estop();
+  EXPECT_FALSE(s.reset_estop());
+  EXPECT_TRUE(s.estopped());
+  EXPECT_EQ(cap.count(LogLevel::Warn, "E-stop reset refused: release the deadman first"), 1);
+  hot.release("space");
+  EXPECT_TRUE(s.reset_estop());
+  EXPECT_FALSE(s.estopped());
+  hot.press("space");
+  t += 0.1;
+  s.update(cmd({{"j", 1.0}}));
+  EXPECT_NEAR(pub.sent().back().at("j"), 0.1, 1e-12);  // 1 rad/s * 0.1 s
+  s.trigger_estop();
+  EXPECT_EQ(pub.estop_calls.load(), 2);  // new latch -> hook again
+}
+
+// --- B: fail-closed deadman --------------------------------------------------
+
+TEST(Safety, NoHotkeyFailClosedSendsNothing) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), nullptr, [&t] { return t; });
+  s.start();
+  EXPECT_EQ(cap.count(LogLevel::Warn, "commands will not flow"), 1);
+  for (int i = 0; i < 5; ++i) {
+    t += 0.03;
+    s.update(cmd({{"j", 0.5}}));
+  }
+  EXPECT_TRUE(pub.sent().empty());
+  s.stop();
+}
+
+TEST(Safety, NoHotkeyAllowedFlagFlows) {
+  RecordingPublisher pub;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.allow_without_deadman = true;
+  SafetyLayer s(&pub, cfg, nullptr, [&t] { return t; });
+  s.start();
+  s.update(cmd({{"j", 0.5}}));
+  ASSERT_EQ(pub.sent().size(), 1u);
+  EXPECT_EQ(pub.sent()[0].at("j"), 0.5);
+  s.stop();
+}
+
+// --- C: watchdog thread -------------------------------------------------------
+
+TEST(Safety, WatchdogThreadFiresOnStall) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  hot.press("space");
+  SafetyConfig cfg;  // real clock + thread
+  cfg.cycle_dt_s = 0.01;
+  cfg.watchdog_factor = 3;
+  SafetyLayer s(&pub, cfg, &hot);
+  s.start();
+  s.update(cmd({{"j", 0.1}}));
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool fired = wait_for([&] { return s.estopped(); }, 1.0);
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  s.stop();
+  EXPECT_TRUE(fired);
+  EXPECT_LT(elapsed, 0.5);  // budget 0.03 s + one period; generous slack
+  EXPECT_EQ(pub.estop_calls.load(), 1);
+}
+
+TEST(Safety, WatchdogThreadQuietWhileLoopAlive) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  hot.press("space");
+  SafetyConfig cfg;
+  cfg.cycle_dt_s = 0.05;
+  cfg.watchdog_factor = 4;
+  SafetyLayer s(&pub, cfg, &hot);
+  s.start();
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 0.4) {
+    s.update(cmd({{"j", 0.1}}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(s.estopped());
+  s.stop();
+}
+
+TEST(Safety, WatchdogNotArmedBeforeFirstLiveness) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.01;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  s.start();
+  t += 5.0;
+  s.watchdog_tick();
+  EXPECT_FALSE(s.estopped());
+  s.note_alive();
+  t += 5.0;
+  s.watchdog_tick();
+  EXPECT_TRUE(s.estopped());
+  s.stop();
+}
+
+TEST(Safety, NonfiniteCommandDoesNotRefreshLiveness) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.01;
+  cfg.watchdog_factor = 3;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.0}}));
+  for (int i = 0; i < 10; ++i) {
+    t += 0.01;
+    s.update(cmd({{"j", kNaN}}));
+  }
+  s.watchdog_tick();
+  EXPECT_TRUE(s.estopped());
+}
+
+TEST(Safety, WatchdogEstopsOnPublisherFault) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  pub.fault = true;
+  s.watchdog_tick();
+  EXPECT_TRUE(s.estopped());
+  EXPECT_EQ(pub.estop_calls.load(), 1);
+  EXPECT_EQ(cap.count(LogLevel::Warn, "E-STOP triggered (publisher fault)"), 1);
+}
+
+namespace {
+class BrokenMock : public MockPublisher {
+ public:
+  ~BrokenMock() override { stop_internal(); }
+
+ protected:
+  void emit(const JointCommand&) override { throw std::runtime_error("bus gone"); }
+};
+}  // namespace
+
+TEST(Safety, InterpolatingPublisherFaultTripsWatchdogThread) {
+  LogCapture cap;  // before the publisher: outlives its worker thread
+  BrokenMock pub;
+  FakeHotkey hot;
+  hot.press("space");
+  SafetyConfig cfg;
+  cfg.cycle_dt_s = 0.01;
+  SafetyLayer s(&pub, cfg, &hot);
+  s.start();
+  s.update(cmd({{"j", 0.1}}));
+  const bool fired = wait_for(
+      [&] {
+        s.note_alive();  // loop alive: only the fault can trip it
+        return s.estopped();
+      },
+      1.0);
+  s.stop();
+  EXPECT_TRUE(pub.faulted());
+  EXPECT_TRUE(fired);
+}
+
+// --- D: output slew limiter --------------------------------------------------
+
+TEST(Safety, SlewAfterRampRecovery) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.05;
+  cfg.loss_grace_period_s = 0.1;
+  cfg.ramp_to_safe_s = 0.2;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"r_elbow", 0.2}}), 1.0);
+  for (int i = 0; i < 20; ++i) {
+    t += 0.05;
+    s.update(cmd({{"r_elbow", 1.5}}), 0.0);
+  }
+  EXPECT_NEAR(pub.sent().back().at("r_elbow"), 0.2, 1e-9);
+  t += 0.05;
+  s.update(cmd({{"r_elbow", 1.5}}), 1.0);  // recovery wants a 1.3 rad jump
+  EXPECT_NEAR(pub.sent().back().at("r_elbow"), 0.25, 1e-9);
+}
+
+TEST(Safety, SlewAfterDeadmanRepress) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.05;
+  cfg.max_output_velocity_rad_s = 2.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.0}}));
+  hot.release("space");
+  for (int i = 0; i < 10; ++i) {
+    t += 0.05;
+    s.update(cmd({{"j", 3.0}}));
+  }
+  EXPECT_EQ(pub.sent().back().at("j"), 0.0);
+  hot.press("space");
+  t += 0.05;
+  s.update(cmd({{"j", 3.0}}));
+  EXPECT_NEAR(pub.sent().back().at("j"), 0.1, 1e-12);
+}
+
+TEST(Safety, SlewDtCappedAfterGap) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.1;
+  cfg.watchdog_factor = 3;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.0}}));
+  t += 10.0;
+  s.update(cmd({{"j", 5.0}}));
+  EXPECT_NEAR(pub.sent().back().at("j"), 0.3, 1e-12);
+}
+
+TEST(Safety, FirstCommandSlewsFromReportedPose) {
+  RecordingPublisher pub(JointMap{{"j", 1.0}});
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.1;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", -1.0}}));
+  EXPECT_NEAR(pub.sent().back().at("j"), 0.9, 1e-12);
+}
+
+TEST(Safety, FirstCommandPassthroughWarnsWithoutPose) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", -1.0}}));
+  EXPECT_EQ(pub.sent().back().at("j"), -1.0);
+  EXPECT_EQ(cap.count(LogLevel::Warn, "passing it without slew limiting"), 1);
+}
+
+// --- E: non-finite inputs ----------------------------------------------------
+
+TEST(Safety, NanConfidenceTreatedAsLoss) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.loss_grace_period_s = 0.1;
+  cfg.ramp_to_safe_s = 0.5;
+  cfg.max_output_velocity_rad_s = 0.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  for (int i = 0; i < 40; ++i) {
+    t += 0.05;
+    s.update(cmd({{"r_elbow", 1.0}}), kNaN);
+  }
+  EXPECT_NEAR(pub.sent().back().at("r_elbow"), 0.2, 1e-9);
+}
+
+TEST(Safety, NonfiniteCommandHeldAndLogRateLimited) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.max_output_velocity_rad_s = 0.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.4}, {"k", 0.0}}));
+  for (double v : {kNaN, kInf, -kInf}) {
+    t += 0.03;
+    s.update(cmd({{"j", v}, {"k", 1.0}}));
+  }
+  const auto sent = pub.sent();
+  ASSERT_EQ(sent.size(), 4u);
+  for (const auto& p : sent) {
+    EXPECT_EQ(p.at("j"), 0.4);
+    EXPECT_EQ(p.at("k"), 0.0);
+  }
+  EXPECT_EQ(cap.count(LogLevel::Warn, "non-finite joint command; holding last sent command"), 1);
+}
+
+// --- Review round 2 ------------------------------------------------------------
+
+TEST(Safety, ThirtyFpsWithDroppedFramesNoEstop) {
+  // Real clock + watchdog thread at the app's settings (33 ms x 4).
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  hot.press("space");
+  SafetyConfig cfg;
+  cfg.cycle_dt_s = 1.0 / 30.0;
+  cfg.watchdog_factor = 4;
+  SafetyLayer s(&pub, cfg, &hot);
+  s.start();
+  for (int i = 0; i < 30; ++i) {
+    s.update(cmd({{"j", 0.1}}));
+    const double gap = (i % 7 == 6) ? 2.0 / 30.0 : 1.0 / 30.0;  // every 7th dropped
+    std::this_thread::sleep_for(std::chrono::duration<double>(gap));
+  }
+  EXPECT_FALSE(s.estopped());
+  s.stop();
+}
+
+TEST(Safety, MissingJointHeldAndSlewedOnReappearance) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.05;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"a", 0.0}, {"b", 0.0}}));
+  t += 0.05;
+  s.update(cmd({{"a", 0.05}}));  // b's IK failed this frame
+  auto last = pub.sent().back();
+  ASSERT_EQ(last.size(), 2u);
+  EXPECT_EQ(last.at("b"), 0.0);  // held at its last value
+  t += 0.05;
+  s.update(cmd({{"a", 0.05}, {"b", 2.0}}));  // reappears far away
+  EXPECT_NEAR(pub.sent().back().at("b"), 0.05, 1e-12);  // slewed, not a jump
+}
+
+TEST(Safety, RequireReferenceOmitsJointWithoutReference) {
+  LogCapture cap;
+  RecordingPublisher pub(JointMap{{"a", 0.5}});
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.1;
+  cfg.max_output_velocity_rad_s = 1.0;
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"a", 0.0}, {"b", 1.0}}));
+  t += 0.1;
+  s.update(cmd({{"a", 0.0}, {"b", 1.0}}));
+  const auto sent = pub.sent();
+  ASSERT_EQ(sent.size(), 2u);
+  EXPECT_EQ(sent[0].count("b"), 0u);
+  EXPECT_EQ(sent[1].count("b"), 0u);
+  EXPECT_NEAR(sent[0].at("a"), 0.4, 1e-12);
+  EXPECT_NEAR(sent[1].at("a"), 0.3, 1e-12);
+  EXPECT_EQ(cap.count(LogLevel::Error, "not sending it (require_reference)"), 1);
+}
+
+TEST(Safety, RequireReferenceWithoutFeedbackSendsNothing) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"a", 1.0}}));
+  EXPECT_TRUE(pub.sent().empty());
+}
+
+TEST(Safety, NonfiniteFeedbackIsNoReference) {
+  RecordingPublisher pub(JointMap{{"a", kNaN}, {"b", 0.0}});
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 0.1;
+  cfg.max_output_velocity_rad_s = 1.0;
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"a", 1.0}, {"b", 1.0}}));
+  const auto sent = pub.sent();
+  ASSERT_EQ(sent.size(), 1u);
+  ASSERT_EQ(sent[0].size(), 1u);
+  EXPECT_NEAR(sent[0].at("b"), 0.1, 1e-12);
+}
+
+namespace {
+class CountingFeedbackPublisher : public RecordingPublisher {
+ public:
+  using RecordingPublisher::RecordingPublisher;
+  std::optional<JointMap> joint_state_feedback() override {
+    ++feedback_calls;
+    return pose;
+  }
+  int feedback_calls = 0;
+  std::optional<JointMap> pose;
+};
+}  // namespace
+
+TEST(Safety, FeedbackReadBackoffWhileReferenceMissing) {
+  LogCapture cap;
+  CountingFeedbackPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  for (int i = 0; i < 30; ++i) {
+    t += 0.05;
+    s.update(cmd({{"a", 1.0}}));
+  }
+  EXPECT_TRUE(pub.sent().empty());
+  EXPECT_EQ(pub.feedback_calls, 3);
+  EXPECT_EQ(cap.count(LogLevel::Warn, "pose feedback unavailable for a"), 1);
+}
+
+TEST(Safety, FeedbackBackoffClearedOnceFeedbackCoversJoint) {
+  CountingFeedbackPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.require_reference = true;
+  cfg.cycle_dt_s = 0.1;
+  cfg.max_output_velocity_rad_s = 1.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  t += 0.05;
+  s.update(cmd({{"a", 1.0}}));
+  pub.pose = JointMap{{"a", 0.0}};
+  t += 0.05;
+  s.update(cmd({{"a", 1.0}}));
+  EXPECT_TRUE(pub.sent().empty());
+  EXPECT_EQ(pub.feedback_calls, 1);
+  t += 0.5;
+  s.update(cmd({{"a", 1.0}}));
+  EXPECT_EQ(pub.feedback_calls, 2);
+  ASSERT_EQ(pub.sent().size(), 1u);
+  EXPECT_NEAR(pub.sent()[0].at("a"), 0.1, 1e-12);
+}
+
+TEST(Safety, StartLogsWhenRequireReferenceWithoutFeedback) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  s.start();
+  s.stop();
+  EXPECT_EQ(cap.count(LogLevel::Error, "nothing will move"), 1);
+}
+
+TEST(Safety, DefaultsMatchPython) {
+  SafetyConfig c;
+  EXPECT_EQ(c.max_output_velocity_rad_s, 3.0);
+  EXPECT_FALSE(c.require_reference);
+  EXPECT_FALSE(c.allow_without_deadman);
+  EXPECT_TRUE(c.watchdog_thread);
+}
+
+// --- Golden: scripted scenario replayed against the Python reference ---------
+
+namespace {
+double dec(const golden::json& v) {
+  if (v.is_string()) {
+    const auto s = v.get<std::string>();
+    if (s == "nan") return kNaN;
+    if (s == "inf") return kInf;
+    if (s == "-inf") return -kInf;
+    throw std::runtime_error("bad encoded number: " + s);
+  }
+  return v.get<double>();
+}
+}  // namespace
+
+TEST(Safety, ScenarioGolden) {
+  LOAD_GOLDEN_OR_SKIP("safety.json", data);
+  ASSERT_FALSE(data["scenarios"].empty());
+  for (const auto& sc : data["scenarios"]) {
+    const std::string name = sc["name"].get<std::string>();
+    const auto& c = sc["config"];
+    SafetyConfig cfg;
+    cfg.confidence_threshold = c["confidence_threshold"].get<double>();
+    cfg.loss_grace_period_s = c["loss_grace_period_s"].get<double>();
+    cfg.ramp_to_safe_s = c["ramp_to_safe_s"].get<double>();
+    cfg.watchdog_factor = c["watchdog_factor"].get<int>();
+    cfg.cycle_dt_s = c["cycle_dt_s"].get<double>();
+    cfg.max_output_velocity_rad_s = c["max_output_velocity_rad_s"].get<double>();
+    cfg.require_reference = c["require_reference"].get<bool>();
+    cfg.allow_without_deadman = c["allow_without_deadman"].get<bool>();
+    for (auto it = c["safe_pose"].begin(); it != c["safe_pose"].end(); ++it)
+      cfg.safe_pose[it.key()] = it.value().get<double>();
+    cfg.watchdog_thread = false;
+
+    std::optional<JointMap> pose;
+    if (!sc["pose"].is_null()) {
+      JointMap p;
+      for (auto it = sc["pose"].begin(); it != sc["pose"].end(); ++it)
+        p[it.key()] = dec(it.value());
+      pose = p;
+    }
+    RecordingPublisher pub(pose);
+    FakeHotkey hot;
+    const bool use_hotkey = sc["hotkey"].get<bool>();
+    double t = 0.0;
+    SafetyLayer s(&pub, cfg, use_hotkey ? &hot : nullptr, [&t] { return t; });
+
+    std::size_t n_sent = 0;
+    const auto& steps = sc["steps"];
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      const auto& st = steps[i];
+      const std::string ctx = name + " step " + std::to_string(i);
+      t = st["t"].get<double>();
+      std::vector<bool> resets;
+      for (const auto& op : st["ops"]) {
+        const auto kind = op[0].get<std::string>();
+        if (kind == "press") {
+          hot.press(op[1].get<std::string>());
+        } else if (kind == "release") {
+          hot.release(op[1].get<std::string>());
+        } else if (kind == "update") {
+          JointMap p;
+          for (auto it = op[1].begin(); it != op[1].end(); ++it) p[it.key()] = dec(it.value());
+          s.update(cmd(p, t), dec(op[2]));
+        } else if (kind == "estop") {
+          s.trigger_estop("golden");
+        } else if (kind == "reset") {
+          resets.push_back(s.reset_estop());
+        } else if (kind == "tick") {
+          s.watchdog_tick();
+        } else {
+          FAIL() << ctx << " unknown op " << kind;
+        }
+      }
+      const auto sent = pub.sent();
+      const auto& exp_sent = st["sent"];
+      ASSERT_EQ(sent.size() - n_sent, exp_sent.size()) << ctx;
+      for (std::size_t k = 0; k < exp_sent.size(); ++k) {
+        const auto& got = sent[n_sent + k];
+        ASSERT_EQ(got.size(), exp_sent[k].size()) << ctx;
+        for (auto it = exp_sent[k].begin(); it != exp_sent[k].end(); ++it) {
+          ASSERT_TRUE(got.count(it.key())) << ctx << " missing " << it.key();
+          EXPECT_NEAR(got.at(it.key()), it.value().get<double>(), 1e-9) << ctx << " " << it.key();
+        }
+      }
+      n_sent = sent.size();
+      EXPECT_EQ(s.estopped(), st["estopped"].get<bool>()) << ctx;
+      EXPECT_EQ(pub.estop_calls.load(), st["estop_calls"].get<int>()) << ctx;
+      ASSERT_EQ(resets.size(), st["resets"].size()) << ctx;
+      for (std::size_t k = 0; k < resets.size(); ++k)
+        EXPECT_EQ(resets[k], st["resets"][k].get<bool>()) << ctx;
+    }
+  }
+}

@@ -49,6 +49,7 @@ TEST(Log, WatchdogEstopLogsReason) {
   MockPublisher pub;
   double t = 0.0;
   SafetyLayer safety(&pub, SafetyConfig{}, nullptr, [&t] { return t; });
+  safety.note_alive();  // the stall check is armed by the first liveness refresh
   t = 10.0;
   safety.watchdog_tick();
   EXPECT_EQ(cap.count(LogLevel::Warn, "E-STOP triggered (watchdog)"), 1);
@@ -60,6 +61,7 @@ TEST(Log, TrackingLossRampLogsOnce) {
   double t = 0.0;
   SafetyConfig cfg;
   cfg.loss_grace_period_s = 0.5;
+  cfg.allow_without_deadman = true;  // no hotkey: fail-closed unless opted in
   SafetyLayer safety(&pub, cfg, nullptr, [&t] { return t; });
   JointCommand c;
   c.positions = {{"j", 0.1}};

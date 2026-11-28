@@ -32,7 +32,7 @@ class InterpolatingPublisherBase : public Publisher {
   // True once emit() has thrown and the worker thread has exited (no further
   // commands are sent). Stays true after stop() so callers can inspect it; the
   // next successful start() clears it. To recover: stop(), then start().
-  bool faulted() const { return faulted_.load(); }
+  bool faulted() const override { return faulted_.load(); }
 
   // Pure interpolation at time `now` (seconds). Public so it can be golden-tested
   // independently of the worker thread.

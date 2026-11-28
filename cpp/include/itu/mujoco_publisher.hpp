@@ -8,6 +8,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ class MuJoCoPublisher : public InterpolatingPublisherBase {
 
   // Current MuJoCo joint positions {canonical_name: qpos} (tests/diagnostics).
   JointMap current_joint_state();
+  // SafetyLayer pose feedback: current_joint_state(), nullopt before load.
+  std::optional<JointMap> joint_state_feedback() override;
   std::vector<std::string> actuator_names() const;
   // Number of successful model loads (diagnostics/tests: start() while running
   // must not reload).

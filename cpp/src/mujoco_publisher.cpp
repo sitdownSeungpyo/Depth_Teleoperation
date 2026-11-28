@@ -114,6 +114,12 @@ JointMap MuJoCoPublisher::current_joint_state() {
   return out;
 }
 
+std::optional<JointMap> MuJoCoPublisher::joint_state_feedback() {
+  JointMap state = current_joint_state();
+  if (state.empty()) return std::nullopt;
+  return state;
+}
+
 std::vector<std::string> MuJoCoPublisher::actuator_names() const {
   std::vector<std::string> names;
   std::lock_guard<std::mutex> lk(sim_mtx_);

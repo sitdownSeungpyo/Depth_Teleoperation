@@ -144,6 +144,11 @@ class JointLimits:
 class JointLimiterConfig:
     limits: dict[str, JointLimits]
     velocity_violation_factor: float = 5.0
+    # Cap on the per-joint dt used by the velocity checks. Without it a joint that
+    # reappears after a long gap would get a huge dt and effectively bypass both
+    # the 5x violation check and the per-step clamp. 0.15 s ~ 4-5 frames at 30 fps;
+    # continuous joints (dt = one frame) are unaffected.
+    max_dt_s: float = 0.15
 
 
 @dataclass
@@ -158,6 +163,11 @@ class FilterAndLimiter:
     limiter: JointLimiterConfig
     _filters: dict[str, OneEuroFilter] = field(default_factory=dict)
     _last: JointCommand | None = None
+    # Per-joint (last output value, timestamp), accumulated: a joint that drops out
+    # of the input (e.g. one arm's IK failed) keeps its reference, so when it comes
+    # back it is velocity-checked/clamped against where it was last commanded
+    # instead of passing through unclamped.
+    _prev: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def _filter_for(self, joint: str) -> OneEuroFilter:
         f = self._filters.get(joint)
@@ -180,42 +190,44 @@ class FilterAndLimiter:
             # No prior command yet — substitute zeros (clamp will pull into limits below).
             raw_positions = {j: 0.0 for j in raw_positions}
 
-        prev_positions = self._last.positions if self._last is not None else None
-        prev_ts = self._last.timestamp if self._last is not None else timestamp
-        dt = max(timestamp - prev_ts, 1e-6)
+        prev = self._prev
 
         # Unwrap atan2-style discontinuities against the previous command.
-        if prev_positions is not None:
-            raw_positions = {
-                joint: _unwrap(target, prev_positions[joint]) if joint in prev_positions else target
-                for joint, target in raw_positions.items()
-            }
+        raw_positions = {
+            joint: _unwrap(target, prev[joint][0]) if joint in prev else target
+            for joint, target in raw_positions.items()
+        }
 
         out_positions: dict[str, float] = {}
         for joint, target in raw_positions.items():
             limits = self.limiter.limits.get(joint)
+            ref = prev.get(joint)
+            # dt is per joint (time since this joint was last output, capped at
+            # max_dt_s); for a joint present every sample it equals the global step.
+            dt = (
+                min(max(timestamp - ref[1], 1e-6), self.limiter.max_dt_s)
+                if ref is not None
+                else 1e-6
+            )
 
             # 5x velocity violation → drop *this joint's* update and hold its previous
             # value; let the other joints flow. (Per-joint instead of whole-command;
             # in practice, one noisy joint shouldn't freeze all of them.)
-            if prev_positions is not None and joint in prev_positions and limits is not None:
-                if abs(target - prev_positions[joint]) > limits.max_velocity * dt * (
+            if ref is not None and limits is not None:
+                if abs(target - ref[0]) > limits.max_velocity * dt * (
                     self.limiter.velocity_violation_factor
                 ):
                     log.warning("velocity violation on %s, holding that joint", joint)
-                    out_positions[joint] = prev_positions[joint]
+                    out_positions[joint] = ref[0]
                     continue
 
             smoothed = self._filter_for(joint).update(target, timestamp)
 
             if limits is not None:
                 # Per-step velocity clamp.
-                if prev_positions is not None and joint in prev_positions:
+                if ref is not None:
                     delta_max = limits.max_velocity * dt
-                    smoothed = max(
-                        prev_positions[joint] - delta_max,
-                        min(smoothed, prev_positions[joint] + delta_max),
-                    )
+                    smoothed = max(ref[0] - delta_max, min(smoothed, ref[0] + delta_max))
                 # Position clamp.
                 smoothed = max(limits.soft_min, min(smoothed, limits.soft_max))
 
@@ -227,6 +239,8 @@ class FilterAndLimiter:
             source_frame_ts=source_frame_ts,
         )
         self._last = cmd
+        for joint, value in out_positions.items():
+            self._prev[joint] = (value, timestamp)
         return cmd
 
 

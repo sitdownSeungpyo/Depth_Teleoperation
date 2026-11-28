@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 
 #include "itu/log.hpp"
 
@@ -16,6 +17,12 @@ double perf_counter_seconds() {
   using namespace std::chrono;
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+
+bool all_finite(const JointMap& positions) {
+  for (const auto& [j, v] : positions)
+    if (!std::isfinite(v)) return false;
+  return true;
+}
 }  // namespace
 
 SafetyLayer::SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBackend* hotkey,
@@ -25,14 +32,42 @@ SafetyLayer::SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBacken
   last_update_ = clock_();
 }
 
+SafetyLayer::~SafetyLayer() { stop_watchdog(); }
+
 void SafetyLayer::start() {
-  if (hotkey_ != nullptr) hotkey_->start();
+  if (hotkey_ != nullptr) {
+    hotkey_->start();
+  } else if (cfg_.allow_without_deadman) {
+    log_message(LogLevel::Warn,
+                "no deadman hotkey backend; allow_without_deadman=True -> "
+                "commands flow WITHOUT a deadman (sim/CI only)");
+  } else {
+    log_message(LogLevel::Warn,
+                "no deadman hotkey backend and allow_without_deadman=False; "
+                "commands will not flow");
+  }
   pub_->start();
-  last_update_ = clock_();
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    last_update_ = clock_();
+    armed_ = false;
+    if (cfg_.require_reference && robot_pose_locked().empty())
+      log_message(LogLevel::Error,
+                  "require_reference=True but the publisher reports no pose feedback: "
+                  "joints never sent before will NOT be sent (nothing will move)");
+  }
+  if (cfg_.watchdog_thread && !wd_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lk(wd_mtx_);
+      wd_stop_ = false;
+    }
+    wd_thread_ = std::thread(&SafetyLayer::watchdog_loop, this);
+  }
 }
 
 void SafetyLayer::stop() {
   try {
+    stop_watchdog();
     pub_->stop();
   } catch (...) {
     if (hotkey_ != nullptr) hotkey_->stop();
@@ -41,15 +76,72 @@ void SafetyLayer::stop() {
   if (hotkey_ != nullptr) hotkey_->stop();
 }
 
-void SafetyLayer::trigger_estop(const std::string& reason) {
-  // Latch first so the stop takes effect even if building/logging the message throws.
-  const bool was_estopped = estopped_;
-  estopped_ = true;
-  if (!was_estopped) log_message(LogLevel::Warn, "E-STOP triggered (" + reason + ")");
+void SafetyLayer::stop_watchdog() {
+  {
+    std::lock_guard<std::mutex> lk(wd_mtx_);
+    wd_stop_ = true;
+  }
+  wd_cv_.notify_all();
+  if (wd_thread_.joinable()) wd_thread_.join();
 }
 
-bool SafetyLayer::deadman_held() {
-  if (hotkey_ == nullptr) return true;  // tests / headless default to allowing flow
+void SafetyLayer::watchdog_loop() {
+  const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(std::max(cfg_.cycle_dt_s, 1e-3)));
+  std::unique_lock<std::mutex> lk(wd_mtx_);
+  while (!wd_cv_.wait_for(lk, period, [this] { return wd_stop_; })) {
+    lk.unlock();  // never hold wd_mtx_ while touching mtx_ / the publisher
+    try {
+      watchdog_tick();
+    } catch (const std::exception& e) {
+      // A broken watchdog must fail closed.
+      log_message(LogLevel::Error, std::string("watchdog tick failed: ") + e.what());
+      trigger_estop("watchdog error");
+    } catch (...) {
+      log_message(LogLevel::Error, "watchdog tick failed (unknown exception)");
+      trigger_estop("watchdog error");
+    }
+    lk.lock();
+  }
+}
+
+// Latch E-stop. on_estop() is called once per latch, outside mtx_; no driver
+// disables torque there by design (see Publisher::on_estop).
+void SafetyLayer::trigger_estop(const std::string& reason) {
+  bool was_estopped;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    was_estopped = estopped_.exchange(true);
+  }
+  if (was_estopped) return;
+  log_message(LogLevel::Warn, "E-STOP triggered (" + reason + ")");
+  try {
+    pub_->on_estop();  // outside mtx_: see class comment
+  } catch (const std::exception& e) {
+    log_message(LogLevel::Error, std::string("publisher on_estop hook failed: ") + e.what());
+  } catch (...) {
+    log_message(LogLevel::Error, "publisher on_estop hook failed");
+  }
+}
+
+bool SafetyLayer::reset_estop() {
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!estopped_.load()) return true;
+    if (deadman_held_locked()) {
+      log_message(LogLevel::Warn, "E-stop reset refused: release the deadman first");
+      return false;
+    }
+    estopped_ = false;
+    loss_ = LossState{};
+    last_update_ = clock_();
+  }
+  log_message(LogLevel::Warn, "E-stop reset");
+  return true;
+}
+
+bool SafetyLayer::deadman_held_locked() {
+  if (hotkey_ == nullptr) return cfg_.allow_without_deadman;  // fail-closed default
   return hotkey_->is_pressed(cfg_.deadman_key);
 }
 
@@ -57,8 +149,8 @@ void SafetyLayer::check_estop_key() {
   if (hotkey_ != nullptr && hotkey_->is_pressed(cfg_.estop_key)) trigger_estop("estop hotkey");
 }
 
-JointCommand SafetyLayer::maybe_ramp(const JointCommand& command, double mean_confidence,
-                                     double now) {
+JointCommand SafetyLayer::maybe_ramp_locked(const JointCommand& command, double mean_confidence,
+                                            double now) {
   if (mean_confidence < cfg_.confidence_threshold) {
     if (!loss_.started_at.has_value()) {
       loss_.started_at = now;
@@ -99,37 +191,157 @@ JointCommand SafetyLayer::maybe_ramp(const JointCommand& command, double mean_co
   return out;
 }
 
+JointMap SafetyLayer::robot_pose_locked() {
+  std::optional<JointMap> pose;
+  try {
+    pose = pub_->joint_state_feedback();
+  } catch (const std::exception& e) {
+    log_message(LogLevel::Error, std::string("publisher current_joint_state failed: ") + e.what());
+    return {};
+  } catch (...) {
+    log_message(LogLevel::Error, "publisher current_joint_state failed");
+    return {};
+  }
+  JointMap out;
+  if (!pose.has_value()) return out;
+  // A non-finite feedback value counts as "no reference" for that joint.
+  for (const auto& [j, v] : *pose)
+    if (std::isfinite(v)) out[j] = v;
+  return out;
+}
+
+JointMap SafetyLayer::feedback_with_backoff_locked(const JointCommand& cmd, double now) {
+  if (feedback_retry_at_.has_value() && now < *feedback_retry_at_) return {};
+  JointMap pose = robot_pose_locked();
+  std::string missing;
+  for (const auto& [j, v] : cmd.positions) {  // std::map: sorted like Python
+    if (sent_pose_.count(j) || pose.count(j)) continue;
+    if (!missing.empty()) missing += ",";
+    missing += j;
+  }
+  if (!missing.empty()) {
+    feedback_retry_at_ = now + kFeedbackRetryS;
+    if (!feedback_logged_at_.has_value() || now - *feedback_logged_at_ >= kFeedbackLogIntervalS) {
+      char tail[48];
+      std::snprintf(tail, sizeof(tail), "; retrying every %.1fs", kFeedbackRetryS);
+      log_message(LogLevel::Warn, "pose feedback unavailable for " + missing + tail);
+      feedback_logged_at_ = now;
+    }
+  } else {
+    feedback_retry_at_.reset();
+  }
+  return pose;
+}
+
+JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
+  const double vmax = cfg_.max_output_velocity_rad_s;
+  if (!(vmax > 0.0)) return cmd.positions;  // disabled (also catches NaN)
+  const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;
+  const double dt_sent = last_send_time_.has_value()
+                             ? std::min(std::max(now - *last_send_time_, 0.0), cap)
+                             : cfg_.cycle_dt_s;
+  std::optional<JointMap> feedback;
+  JointMap out;
+  for (const auto& [joint, value] : cmd.positions) {
+    std::optional<double> ref;
+    double dt = dt_sent;
+    if (auto it = sent_pose_.find(joint); it != sent_pose_.end()) {
+      ref = it->second;
+    } else {
+      if (!feedback.has_value()) feedback = feedback_with_backoff_locked(cmd, now);
+      if (auto f = feedback->find(joint); f != feedback->end()) ref = f->second;
+      dt = cfg_.cycle_dt_s;
+    }
+    if (!ref.has_value()) {
+      const bool first = noref_logged_.insert(joint).second;
+      if (cfg_.require_reference) {
+        if (first)
+          log_message(LogLevel::Error, "no slew reference for " + joint +
+                                           " (never sent, no pose feedback); "
+                                           "not sending it (require_reference)");
+        continue;
+      }
+      if (first)
+        log_message(LogLevel::Warn, "no slew reference for " + joint +
+                                        " (never sent, no pose feedback); "
+                                        "passing it without slew limiting");
+      out[joint] = value;
+      continue;
+    }
+    const double step = vmax * dt;
+    out[joint] = std::min(std::max(value, *ref - step), *ref + step);
+  }
+  return out;
+}
+
+void SafetyLayer::hold_locked(double now) {
+  // Re-send the accumulated last-sent pose (nothing if none was ever sent).
+  if (last_sent_.has_value()) {
+    pub_->set_target(*last_sent_);
+    last_send_time_ = now;
+  }
+}
+
+void SafetyLayer::log_nonfinite_locked(double now) {
+  if (!nonfinite_logged_at_.has_value() || now - *nonfinite_logged_at_ >= kNonfiniteLogIntervalS) {
+    log_message(LogLevel::Warn, "non-finite joint command; holding last sent command");
+    nonfinite_logged_at_ = now;
+  }
+}
+
 void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
+  check_estop_key();  // may latch (takes mtx_ itself) — must run before we lock
+  std::lock_guard<std::mutex> lk(mtx_);
   const double now = clock_();
-  check_estop_key();
-
-  if (estopped_) {
-    JointCommand zero;
-    zero.timestamp = command.timestamp;
-    for (const auto& [j, v] : command.positions) zero.positions[j] = 0.0;
-    zero.source_frame_ts = command.source_frame_ts;
-    pub_->set_target(zero);
-    last_update_ = now;
-    last_cmd_ = zero;
+  if (!all_finite(command.positions)) {
+    // Not a valid command: hold, and do NOT refresh liveness.
+    log_nonfinite_locked(now);
+    hold_locked(now);
     return;
   }
-
-  if (!deadman_held()) {
-    if (last_cmd_.has_value()) pub_->set_target(*last_cmd_);
-    last_update_ = now;
-    return;
-  }
-
-  JointCommand cmd = maybe_ramp(command, mean_confidence, now);
-  pub_->set_target(cmd);
   last_update_ = now;
-  last_cmd_ = cmd;
+  armed_ = true;
+  if (estopped_.load() || !deadman_held_locked()) {
+    // Hold the last command actually sent; never synthesise a pose.
+    hold_locked(now);
+    return;
+  }
+
+  const double conf = std::isfinite(mean_confidence) ? mean_confidence : 0.0;
+  const JointMap out = slew_locked(maybe_ramp_locked(command, conf, now), now);
+  if (!all_finite(out)) {  // e.g. a non-finite safe_pose
+    log_nonfinite_locked(now);
+    hold_locked(now);
+    return;
+  }
+  if (out.empty() && sent_pose_.empty()) return;  // no reference, nothing ever sent
+  for (const auto& [j, v] : out) sent_pose_[j] = v;
+  JointCommand cmd;
+  cmd.timestamp = command.timestamp;
+  cmd.source_frame_ts = command.source_frame_ts;
+  cmd.positions = sent_pose_;
+  pub_->set_target(cmd);
+  last_sent_ = std::move(cmd);
+  last_send_time_ = now;
 }
 
 void SafetyLayer::watchdog_tick() {
-  const double now = clock_();
-  const double budget = cfg_.cycle_dt_s * cfg_.watchdog_factor;
-  if (now - last_update_ > budget) trigger_estop("watchdog");
+  if (pub_->faulted()) {
+    trigger_estop("publisher fault");
+    return;
+  }
+  bool stalled;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    stalled = armed_ && clock_() - last_update_ > cfg_.cycle_dt_s * cfg_.watchdog_factor;
+  }
+  if (stalled) trigger_estop("watchdog");
+}
+
+void SafetyLayer::note_alive() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  last_update_ = clock_();
+  armed_ = true;
 }
 
 }  // namespace itu

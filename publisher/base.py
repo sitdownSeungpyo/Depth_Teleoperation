@@ -52,12 +52,14 @@ class InterpolatingPublisherBase:
         self._stop = threading.Event()
         self._stale_warned = False
         self._thread: threading.Thread | None = None
+        self._faulted = False
 
     def start(self) -> None:
         if self._thread is not None:
             return
         _raise_windows_timer_resolution()
         self._stop.clear()
+        self._faulted = False
         self._thread = threading.Thread(target=self._loop, name="publisher", daemon=True)
         self._thread.start()
 
@@ -76,6 +78,14 @@ class InterpolatingPublisherBase:
     def current(self) -> JointCommand | None:
         with self._lock:
             return self._latest_emit
+
+    @property
+    def faulted(self) -> bool:
+        """True once _emit has raised and the worker thread has exited (no further
+        commands are sent). Stays true after stop(). To recover: stop(), then
+        start() (start() alone is a no-op while the dead thread is still
+        referenced; start() clears the flag). Mirrors InterpolatingPublisherBase::faulted() in the C++ port."""
+        return self._faulted
 
     @property
     def rate_hz(self) -> int:
@@ -135,7 +145,12 @@ class InterpolatingPublisherBase:
             now = time.perf_counter()
             cmd = self._interpolate(now)
             if cmd is not None:
-                self._emit(cmd)
+                try:
+                    self._emit(cmd)
+                except Exception:  # noqa: BLE001
+                    self._faulted = True
+                    log.exception("publisher emit failed, stopping worker")
+                    return
                 with self._lock:
                     self._latest_emit = cmd
             next_tick += self._dt

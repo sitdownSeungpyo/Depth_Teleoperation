@@ -234,28 +234,76 @@ def _build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
         limiter=JointLimiterConfig(
             limits=limits,
             velocity_violation_factor=float(f_cfg.get("velocity_violation_factor", 5.0)),
+            max_dt_s=float(f_cfg.get("max_dt_s", 0.15)),
         ),
     )
 
 
+# Simulator publishers (no physical robot). Every OTHER publisher kind is treated
+# as real hardware: the safety layer then never sends a joint it has no slew
+# reference for (fail-closed default for any new hardware backend).
+_SIM_PUBLISHERS = {"mock", "mujoco", "pybullet"}
+
+
 def _build_safety(
-    cfg: dict[str, Any], publisher: Any, loop_dt: float, with_hotkey: bool
-) -> SafetyLayer:
+    cfg: dict[str, Any],
+    publisher: Any,
+    loop_dt: float,
+    with_hotkey: bool,
+    publisher_kind: str = "mock",
+) -> tuple[SafetyLayer, PynputHotkey | None, str]:
+    """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key)."""
     s_cfg = cfg["safety"]
+    # The main loop is paced by tracker.stream() (camera fps), not loop_rate_hz:
+    # the watchdog budget must be based on the slower of the two, otherwise a
+    # single dropped camera frame trips it.
+    cam_fps = float(cfg.get("tracker", {}).get("realsense", {}).get("fps", 0) or 0)
+    frame_dt = 1.0 / cam_fps if cam_fps > 0 else loop_dt
+    cycle_dt = max(loop_dt, frame_dt)
+    reset_key = str(s_cfg.get("reset_key", "r"))
     safety_cfg = SafetyConfig(
         deadman_key=str(s_cfg["deadman"]["key"]),
         estop_key=str(s_cfg["estop_key"]),
         confidence_threshold=float(s_cfg["confidence_threshold"]),
         loss_grace_period_s=float(s_cfg["loss_grace_period_s"]),
         ramp_to_safe_s=float(s_cfg["ramp_to_safe_s"]),
-        watchdog_factor=int(s_cfg["watchdog_factor"]),
-        cycle_dt_s=loop_dt,
+        # 4 x 33 ms = 133 ms at 30 fps: tolerates 2 consecutive dropped frames.
+        watchdog_factor=int(s_cfg.get("watchdog_factor", 4)),
+        cycle_dt_s=cycle_dt,
         safe_pose=dict(s_cfg["safe_pose"]),
+        # Without --deadman there is no hotkey backend; SafetyLayer is fail-closed
+        # by default, so opt in explicitly to keep the headless/sim behaviour.
+        allow_without_deadman=not with_hotkey,
+        max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
+        require_reference=publisher_kind not in _SIM_PUBLISHERS,
     )
+    if not with_hotkey:
+        log.warning(
+            "!!! DEADMAN DISABLED: running without a deadman switch "
+            "(allow_without_deadman=True). Sim/CI only — use --deadman on hardware. !!!"
+        )
     hotkey = (
-        PynputHotkey([safety_cfg.deadman_key, safety_cfg.estop_key]) if with_hotkey else None
+        PynputHotkey([safety_cfg.deadman_key, safety_cfg.estop_key, reset_key])
+        if with_hotkey
+        else None
     )
-    return SafetyLayer(publisher=publisher, config=safety_cfg, hotkey=hotkey)
+    safety = SafetyLayer(publisher=publisher, config=safety_cfg, hotkey=hotkey)
+    return safety, hotkey, reset_key
+
+
+def _poll_reset_key(safety: SafetyLayer, hotkey: Any, reset_key: str, was_pressed: bool) -> bool:
+    """Operator E-stop reset: on a press edge of ``reset_key`` while E-stopped,
+    call reset_estop() (which refuses while the deadman is held) and log the
+    outcome. Returns the current pressed state for the next call."""
+    if hotkey is None:
+        return False
+    pressed = bool(hotkey.is_pressed(reset_key))
+    if pressed and not was_pressed and safety.estopped:
+        if safety.reset_estop():
+            log.warning("E-stop reset by operator (%s); press the deadman to resume", reset_key)
+        else:
+            log.warning("E-stop reset refused (%s): release the deadman, then retry", reset_key)
+    return pressed
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -282,7 +330,10 @@ def run(
     tracker = _build_tracker(cfg, tracker_kind, replay)
     publisher = _build_publisher(cfg, publisher_kind)
     filt = _build_filter(cfg)
-    safety = _build_safety(cfg, publisher, loop_dt, with_hotkey=require_deadman)
+    safety, hotkey, reset_key = _build_safety(
+        cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
+    )
+    reset_was_pressed = False
 
     # Keypoint smoothing — IK 직선팔 singularity 노이즈 억제. retarget 전에 적용.
     kp_cfg = cfg["filter"].get("keypoint_smoother", {})
@@ -353,6 +404,7 @@ def run(
             now = time.perf_counter()
             if duration_s is not None and now - start > duration_s:
                 break
+            reset_was_pressed = _poll_reset_key(safety, hotkey, reset_key, reset_was_pressed)
             # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
             frame = kp_smoother.smooth(frame)
             try:

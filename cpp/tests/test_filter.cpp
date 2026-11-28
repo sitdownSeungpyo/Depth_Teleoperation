@@ -37,3 +37,27 @@ TEST(Filter, FilterAndLimiterHoldsOnNonFinite) {
   JointCommand cmd = fl({{"j", std::nan("")}}, 0.1, 0.1);
   EXPECT_NEAR(cmd.positions["j"], 0.3, 1e-9);  // held previous
 }
+
+TEST(Filter, JointDroppingOutKeepsReferenceAndIsClampedOnReturn) {
+  JointLimiterConfig cfg;
+  cfg.limits["b"] = JointLimits{-10.0, 10.0, 1.0};
+  cfg.velocity_violation_factor = 1000.0;
+  FilterAndLimiter fl(OneEuroParams{1000.0, 0.0, 1.0}, cfg);  // ~pass-through
+  fl({{"a", 0.0}, {"b", 0.0}}, 0.0, 0.0);
+  fl({{"a", 0.0}}, 0.1, 0.1);  // b missing this frame
+  JointCommand out = fl({{"a", 0.0}, {"b", 1.0}}, 0.2, 0.2);
+  // Clamped against b's last output (0.0) over its own dt (0.2 s), capped at
+  // max_dt_s = 0.15 s -> 1 rad/s * 0.15 s.
+  EXPECT_NEAR(out.positions["b"], 0.15, 1e-9);
+}
+
+TEST(Filter, PerJointDtCapKeepsViolationCheckAfterLongGap) {
+  JointLimiterConfig cfg;
+  cfg.limits["b"] = JointLimits{-10.0, 10.0, 1.0};
+  EXPECT_DOUBLE_EQ(cfg.max_dt_s, 0.15);
+  FilterAndLimiter fl(OneEuroParams{1000.0, 0.0, 1.0}, cfg);
+  fl({{"a", 0.0}, {"b", 0.0}}, 0.0, 0.0);
+  for (int i = 1; i < 60; ++i) fl({{"a", 0.0}}, i / 30.0, i / 30.0);  // b gone ~2 s
+  JointCommand out = fl({{"a", 0.0}, {"b", 1.0}}, 2.0, 2.0);
+  EXPECT_EQ(out.positions["b"], 0.0);  // 0.15 s * 1 rad/s * 5 = 0.75 < 1.0 -> held
+}

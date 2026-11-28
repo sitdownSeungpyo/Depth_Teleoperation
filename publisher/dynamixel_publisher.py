@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +29,9 @@ log = logging.getLogger(__name__)
 ADDR_TORQUE_ENABLE = 64
 ADDR_GOAL_POSITION = 116
 LEN_GOAL_POSITION = 4
+ADDR_PRESENT_POSITION = 132
+LEN_PRESENT_POSITION = 4
+FEEDBACK_ERROR_LOG_INTERVAL_S = 5.0
 
 DXL_RESOLUTION = 4096  # units per revolution
 DXL_CENTER = 2048  # unit at angle 0
@@ -36,6 +41,15 @@ def angle_rad_to_dxl_unit(angle_rad: float) -> int:
     """Convert radian to DXL unit, clamped to [0, 4095]."""
     unit = int(round(DXL_CENTER + angle_rad * DXL_RESOLUTION / (2.0 * math.pi)))
     return max(0, min(unit, DXL_RESOLUTION - 1))
+
+
+def dxl_unit_to_angle_rad(unit: int) -> float:
+    """Inverse of angle_rad_to_dxl_unit (no clamp). ``unit`` is the raw 4-byte
+    Present Position, interpreted as signed int32 (multi-turn modes go negative)."""
+    unit = int(unit) & 0xFFFFFFFF
+    if unit >= 0x80000000:
+        unit -= 0x100000000
+    return (unit - DXL_CENTER) * (2.0 * math.pi) / DXL_RESOLUTION
 
 
 @dataclass
@@ -69,6 +83,10 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         self._port_handler: Any = None
         self._packet_handler: Any = None
         self._group_sync_write: Any = None
+        # The SDK port is not thread-safe: the worker thread writes goals while
+        # the safety layer may read Present Position from the control thread.
+        self._bus_lock = threading.Lock()
+        self._feedback_error_logged_at: float | None = None
 
     def _open(self) -> None:
         try:
@@ -131,7 +149,67 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                 log.warning("port close failed: %s", exc)
             self._port_handler = None
 
+    def _feedback_error(self, msg: str, *args: Any) -> dict[str, float]:
+        """Log a Present-Position read failure (rate-limited) and return {}."""
+        now = time.monotonic()
+        last = self._feedback_error_logged_at
+        if last is None or now - last >= FEEDBACK_ERROR_LOG_INTERVAL_S:
+            log.error("present-position read failed: " + msg, *args)
+            self._feedback_error_logged_at = now
+        return {}
+
+    def _comm_str(self, rc: int) -> str:
+        try:
+            return str(self._packet_handler.getTxRxResult(rc))
+        except Exception:  # noqa: BLE001
+            return f"rc={rc}"
+
+    def current_joint_state(self) -> dict[str, float]:
+        """Read Present Position of every servo -> {joint: rad}.
+
+        Used by SafetyLayer as the slew reference before anything was sent.
+        All-or-nothing: returns {} if the port is closed, the SDK is missing, or
+        ANY comm/packet step fails (logged), so the safety layer treats it as
+        "no feedback" (and, with require_reference, sends nothing).
+        HOST-TESTED ONLY against a fake SDK — not verified on a real bus/servo.
+        """
+        if self._port_handler is None or self._packet_handler is None:
+            return {}
+        try:
+            from dynamixel_sdk import COMM_SUCCESS, GroupSyncRead
+        except ImportError:
+            log.error("dynamixel-sdk not installed; no position feedback")
+            return {}
+        with self._bus_lock:
+            try:
+                reader = GroupSyncRead(
+                    self._port_handler, self._packet_handler,
+                    ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION,
+                )
+                for joint, spec in self._servos.items():
+                    if not reader.addParam(spec.id):
+                        return self._feedback_error("addParam failed for %s (id=%d)",
+                                                    joint, spec.id)
+                rc = reader.txRxPacket()
+                if rc != COMM_SUCCESS:
+                    return self._feedback_error("sync read: %s (rc=%d, ids=%s)",
+                                                self._comm_str(rc), rc,
+                                                [s.id for s in self._servos.values()])
+                out: dict[str, float] = {}
+                for joint, spec in self._servos.items():
+                    if not reader.isAvailable(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION):
+                        return self._feedback_error("no data from %s (id=%d)", joint, spec.id)
+                    raw = reader.getData(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
+                    out[joint] = dxl_unit_to_angle_rad(raw)
+                return out
+            except Exception as exc:  # noqa: BLE001 - any bus error == no feedback
+                return self._feedback_error("%s: %s", type(exc).__name__, exc)
+
     def _emit(self, command: JointCommand) -> None:
+        with self._bus_lock:
+            self._emit_locked(command)
+
+    def _emit_locked(self, command: JointCommand) -> None:
         if self._port_handler is None or self._group_sync_write is None:
             return
         from dynamixel_sdk import COMM_SUCCESS

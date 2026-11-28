@@ -81,3 +81,36 @@ def test_velocity_violation_holds(caplog: pytest.LogCaptureFixture) -> None:
         )
     assert any("velocity violation" in rec.message for rec in caplog.records)
     assert cmd.positions["r_shoulder_pitch"] == pytest.approx(0.0)
+
+
+
+def test_joint_dropping_out_keeps_reference_and_is_clamped_on_return() -> None:
+    from core.filter import FilterAndLimiter, JointLimiterConfig, JointLimits, OneEuroParams
+
+    fl = FilterAndLimiter(
+        one_euro=OneEuroParams(min_cutoff=1000.0, beta=0.0, d_cutoff=1.0),  # ~pass-through
+        limiter=JointLimiterConfig(limits={"b": JointLimits(-10.0, 10.0, 1.0)},
+                                   velocity_violation_factor=1000.0),
+    )
+    fl({"a": 0.0, "b": 0.0}, timestamp=0.0, source_frame_ts=0.0)
+    fl({"a": 0.0}, timestamp=0.1, source_frame_ts=0.1)  # b missing this frame
+    out = fl({"a": 0.0, "b": 1.0}, timestamp=0.2, source_frame_ts=0.2)
+    # Clamped against b's last output (0.0) over its own dt (0.2 s), capped at
+    # max_dt_s = 0.15 s -> 1 rad/s * 0.15 s.
+    assert abs(out.positions["b"] - 0.15) < 1e-9
+
+
+def test_per_joint_dt_cap_keeps_violation_check_after_long_gap() -> None:
+    from core.filter import FilterAndLimiter, JointLimiterConfig, JointLimits, OneEuroParams
+
+    fl = FilterAndLimiter(
+        one_euro=OneEuroParams(min_cutoff=1000.0, beta=0.0, d_cutoff=1.0),
+        limiter=JointLimiterConfig(limits={"b": JointLimits(-10.0, 10.0, 1.0)}),
+    )
+    fl({"a": 0.0, "b": 0.0}, timestamp=0.0, source_frame_ts=0.0)
+    for i in range(1, 60):  # b gone for ~2 s
+        fl({"a": 0.0}, timestamp=i / 30.0, source_frame_ts=i / 30.0)
+    out = fl({"a": 0.0, "b": 1.0}, timestamp=2.0, source_frame_ts=2.0)
+    # Uncapped dt=2 s would allow 10 rad; capped 0.15 s * 1 rad/s * 5 = 0.75 < 1.0
+    # -> velocity violation -> held at its last value.
+    assert out.positions["b"] == 0.0

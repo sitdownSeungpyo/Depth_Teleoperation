@@ -101,16 +101,10 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     for (auto& [j, v] : raw_positions) v = 0.0;
   }
 
-  const JointMap* prev_positions = last_.has_value() ? &last_->positions : nullptr;
-  const double prev_ts = last_.has_value() ? last_->timestamp : timestamp;
-  const double dt = std::max(timestamp - prev_ts, 1e-6);
-
-  // Unwrap atan2-style discontinuities against the previous command.
-  if (prev_positions != nullptr) {
-    for (auto& [joint, target] : raw_positions) {
-      auto it = prev_positions->find(joint);
-      if (it != prev_positions->end()) target = unwrap(target, it->second);
-    }
+  // Unwrap atan2-style discontinuities against the previous output of each joint.
+  for (auto& [joint, target] : raw_positions) {
+    auto it = prev_.find(joint);
+    if (it != prev_.end()) target = unwrap(target, it->second.first);
   }
 
   JointMap out_positions;
@@ -119,20 +113,24 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     const JointLimits* limits = nullptr;
     if (auto it = limiter_.limits.find(joint); it != limiter_.limits.end())
       limits = &it->second;
+    auto pit = prev_.find(joint);
+    const bool has_ref = pit != prev_.end();
+    // dt is per joint (time since this joint was last output, capped at
+    // max_dt_s); for a joint present every sample it equals the global step.
+    const double dt =
+        has_ref ? std::min(std::max(timestamp - pit->second.second, 1e-6), limiter_.max_dt_s)
+                : 1e-6;
 
     // 5x velocity violation -> drop this joint's update, hold its previous value.
-    if (prev_positions != nullptr && limits != nullptr) {
-      auto pit = prev_positions->find(joint);
-      if (pit != prev_positions->end()) {
-        if (std::abs(target - pit->second) >
-            limits->max_velocity * dt * limiter_.velocity_violation_factor) {
-          // Python logs on every violating sample; at control rate that floods a
-          // blocking stderr sink, so warn once per joint per violation episode.
-          if (velocity_warned_.insert(joint).second)
-            log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
-          out_positions[joint] = pit->second;
-          continue;
-        }
+    if (has_ref && limits != nullptr) {
+      if (std::abs(target - pit->second.first) >
+          limits->max_velocity * dt * limiter_.velocity_violation_factor) {
+        // Python logs on every violating sample; at control rate that floods a
+        // blocking stderr sink, so warn once per joint per violation episode.
+        if (velocity_warned_.insert(joint).second)
+          log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
+        out_positions[joint] = pit->second.first;
+        continue;
       }
     }
     velocity_warned_.erase(joint);  // in-limit sample ends the violation episode
@@ -140,13 +138,10 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     double smoothed = filter_for(joint).update(target, timestamp);
 
     if (limits != nullptr) {
-      if (prev_positions != nullptr) {
-        auto pit = prev_positions->find(joint);
-        if (pit != prev_positions->end()) {
-          const double delta_max = limits->max_velocity * dt;
-          smoothed = std::max(pit->second - delta_max,
-                              std::min(smoothed, pit->second + delta_max));
-        }
+      if (has_ref) {
+        const double delta_max = limits->max_velocity * dt;
+        const double r = pit->second.first;
+        smoothed = std::max(r - delta_max, std::min(smoothed, r + delta_max));
       }
       smoothed = std::max(limits->soft_min, std::min(smoothed, limits->soft_max));
     }
@@ -158,6 +153,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
   cmd.positions = std::move(out_positions);
   cmd.source_frame_ts = source_frame_ts;
   last_ = cmd;
+  for (const auto& [joint, value] : cmd.positions) prev_[joint] = {value, timestamp};
   return cmd;
 }
 

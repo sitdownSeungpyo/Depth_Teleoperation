@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,9 @@ struct JointLimits {
 struct JointLimiterConfig {
   std::map<std::string, JointLimits> limits;
   double velocity_violation_factor = 5.0;
+  // Cap on the per-joint dt used by the velocity checks (a joint reappearing
+  // after a long gap must not bypass them). Mirrors JointLimiterConfig.max_dt_s.
+  double max_dt_s = 0.15;
 };
 
 // Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard.
@@ -72,6 +76,9 @@ class FilterAndLimiter {
   JointLimiterConfig limiter_;
   std::map<std::string, OneEuroFilter> filters_;
   std::optional<JointCommand> last_;
+  // Per-joint (last output value, timestamp), accumulated — a joint that drops
+  // out of the input keeps its reference (mirrors FilterAndLimiter._prev).
+  std::map<std::string, std::pair<double, double>> prev_;
   // Joints currently in a velocity-violation episode (warned once; re-armed when
   // the joint passes the velocity check again).
   std::set<std::string> velocity_warned_;

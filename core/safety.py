@@ -2,9 +2,15 @@
 
 Wraps a Publisher with:
 - Dead-man switch (pynput global hotkey on Windows; commands flow only when held).
-- E-stop hotkey (zero output, disable command flow).
-- Watchdog (E-stop if main loop misses > N cycles).
+  Fail-closed: with no hotkey backend the deadman is NOT held unless
+  ``allow_without_deadman`` is set explicitly.
+- E-stop latch (hotkey / watchdog / publisher fault): holds the last command
+  actually sent (never a synthesised pose) and calls the publisher's optional
+  ``on_estop()`` hook once per latch.
+- Watchdog thread (E-stop if the main loop misses > N cycles or the publisher
+  reports a fault).
 - Tracking-loss policy (ramp to a configured safe pose when confidence drops).
+- Output slew limiter as the last stage (no step jumps on state transitions).
 """
 
 from __future__ import annotations
@@ -90,6 +96,26 @@ class SafetyConfig:
     watchdog_factor: int = 3  # cycles
     cycle_dt_s: float = 1.0 / 30.0
     safe_pose: dict[str, float] = field(default_factory=dict)
+    # Fail-closed: with no hotkey backend the deadman counts as NOT held unless
+    # this is set explicitly (headless sim / CI only — never on real hardware).
+    allow_without_deadman: bool = False
+    # Run watchdog_tick() on an independent thread (period = cycle_dt_s) between
+    # start() and stop(). Tests with an injected clock set this False and call
+    # watchdog_tick() themselves.
+    watchdog_thread: bool = True
+    # Output slew limit, last stage: per joint |out - ref| <= v * dt with
+    # dt = now - last_send_time capped at cycle_dt_s * watchdog_factor. The
+    # reference is the accumulated last-sent value of that joint, else the
+    # publisher's pose feedback. 3.0 rad/s sits below the filter's per-joint
+    # max_velocity (6-8 rad/s), so normal motion is not throttled but step jumps
+    # on state transitions are. 0 or None DISABLES it, re-allowing step jumps
+    # (UNSAFE on real hardware).
+    max_output_velocity_rad_s: float | None = 3.0
+    # A joint with no slew reference (never sent, no finite pose feedback):
+    # False -> pass it through unclamped (warning logged once per joint);
+    # True  -> do NOT send it (error logged once per joint). Use True on real
+    # hardware whose pose may be unknown.
+    require_reference: bool = False
 
 
 @dataclass
@@ -100,8 +126,33 @@ class _LossState:
     ramp_from: dict[str, float] = field(default_factory=dict)
 
 
+NONFINITE_LOG_INTERVAL_S = 1.0
+# While some joint still lacks a slew reference, pose feedback is re-read at most
+# this often (a dead servo makes every read hit SDK timeouts under the lock).
+FEEDBACK_RETRY_S = 0.5
+FEEDBACK_LOG_INTERVAL_S = 5.0
+
+
+def _all_finite(positions: dict[str, float]) -> bool:
+    return all(math.isfinite(v) for v in positions.values())
+
+
 class SafetyLayer:
-    """Wraps a Publisher; can override or zero commands at any time."""
+    """Wraps a Publisher; can override or hold commands at any time.
+
+    Per update(): E-stop hotkey -> non-finite hold -> E-stop / deadman hold ->
+    tracking-loss ramp -> output slew limiter -> publisher.set_target. What is
+    sent is always the accumulated per-joint pose: joints missing from the
+    current command are re-sent at their last value.
+
+    Threading: ``_lock`` guards all mutable state and is held across
+    ``publisher.set_target`` so that no new command can be forwarded once
+    ``trigger_estop`` has returned (the latch is taken under the same lock).
+    Lock order is always safety -> publisher/hotkey, and neither calls back into
+    this object, so there is no cycle. ``publisher.on_estop()`` is invoked
+    OUTSIDE the lock: a driver hook may block on bus I/O or read ``estopped``,
+    which must not deadlock or stall the watchdog.
+    """
 
     def __init__(
         self,
@@ -114,39 +165,136 @@ class SafetyLayer:
         self._cfg = config
         self._hotkey = hotkey
         self._clock = clock
+        self._lock = threading.Lock()
         self._estopped = False
         self._last_update = clock()
+        # The stall check is armed by the first liveness refresh (update() /
+        # note_alive()) after start(): before that nothing has been commanded,
+        # so a slow tracker start-up must not latch an E-stop.
+        self._armed = False
         self._loss = _LossState()
-        self._last_cmd: JointCommand | None = None
+        # Accumulated per-joint last-sent pose: a joint is never removed once
+        # sent, so a joint that drops out of the input (e.g. one arm's IK failed)
+        # is held there and slews from there when it comes back.
+        self._sent_pose: dict[str, float] = {}
+        self._last_sent: JointCommand | None = None  # snapshot of _sent_pose
+        self._last_send_time: float | None = None
+        self._noref_logged: set[str] = set()
+        self._feedback_retry_at: float | None = None
+        self._feedback_logged_at: float | None = None
+        self._nonfinite_logged_at: float | None = None
+        self._wd_stop = threading.Event()
+        self._wd_thread: threading.Thread | None = None
 
+    # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
         if self._hotkey is not None:
             self._hotkey.start()
+        elif self._cfg.allow_without_deadman:
+            log.warning(
+                "no deadman hotkey backend; allow_without_deadman=True -> "
+                "commands flow WITHOUT a deadman (sim/CI only)"
+            )
+        else:
+            log.warning(
+                "no deadman hotkey backend and allow_without_deadman=False; "
+                "commands will not flow"
+            )
         self._pub.start()
-        self._last_update = self._clock()
+        with self._lock:
+            self._last_update = self._clock()
+            self._armed = False
+            if self._cfg.require_reference and not self._robot_pose():
+                log.error(
+                    "require_reference=True but the publisher reports no pose feedback: "
+                    "joints never sent before will NOT be sent (nothing will move)"
+                )
+        if self._wd_thread is not None:
+            # A previous stop() could not join it; never run two watchdogs.
+            raise RuntimeError("safety watchdog thread from a previous run is still alive")
+        if self._cfg.watchdog_thread:
+            self._wd_stop.clear()
+            self._wd_thread = threading.Thread(
+                target=self._watchdog_loop, name="safety-watchdog", daemon=True
+            )
+            self._wd_thread.start()
 
     def stop(self) -> None:
         try:
+            self._stop_watchdog()
             self._pub.stop()
         finally:
             if self._hotkey is not None:
                 self._hotkey.stop()
 
+    def _stop_watchdog(self) -> None:
+        self._wd_stop.set()
+        if self._wd_thread is not None:
+            self._wd_thread.join(timeout=1.0)
+            if self._wd_thread.is_alive():
+                # Keep the reference so start() refuses to spawn a second one.
+                log.error("safety watchdog thread did not stop within 1 s")
+            else:
+                self._wd_thread = None
+
+    def _watchdog_loop(self) -> None:
+        period = max(self._cfg.cycle_dt_s, 1e-3)
+        while not self._wd_stop.wait(period):
+            try:
+                self.watchdog_tick()
+            except Exception:  # noqa: BLE001 - a broken watchdog must fail closed
+                log.exception("watchdog tick failed")
+                self.trigger_estop("watchdog error")
+
+    # ------------------------------------------------------------------ E-stop
     @property
     def estopped(self) -> bool:
         return self._estopped
 
     def trigger_estop(self, reason: str = "manual") -> None:
-        if not self._estopped:
-            log.warning("E-STOP triggered (%s)", reason)
-        self._estopped = True
+        """Latch E-stop: output holds the last sent pose from now on.
 
-    def reset_estop(self) -> None:
-        self._estopped = False
+        On the latch transition the publisher's optional ``on_estop()`` hook is
+        called once (outside the lock). Deliberately, no driver disables torque
+        there: on position servos, holding torque at the last commanded pose is
+        safer than going limp (a raised arm would drop under gravity).
+        """
+        with self._lock:
+            was_estopped = self._estopped
+            self._estopped = True
+        if was_estopped:
+            return
+        log.warning("E-STOP triggered (%s)", reason)
+        hook = getattr(self._pub, "on_estop", None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:  # noqa: BLE001 - latch already holds; report only
+                log.exception("publisher on_estop hook failed")
 
+    def reset_estop(self) -> bool:
+        """Clear the E-stop latch.
+
+        Refused (returns False) while the deadman is held: the operator must
+        release it and press it again. Output then resumes through the slew
+        limiter starting from the held pose (no jump).
+        """
+        with self._lock:
+            if not self._estopped:
+                return True
+            if self._deadman_held():
+                log.warning("E-stop reset refused: release the deadman first")
+                return False
+            self._estopped = False
+            self._loss = _LossState()
+            self._last_update = self._clock()
+        log.warning("E-stop reset")
+        return True
+
+    # ------------------------------------------------------------------ helpers
     def _deadman_held(self) -> bool:
         if self._hotkey is None:
-            return True  # tests / headless mode default to allowing flow
+            return self._cfg.allow_without_deadman
         return self._hotkey.is_pressed(self._cfg.deadman_key)
 
     def _check_estop_key(self) -> None:
@@ -185,39 +333,150 @@ class SafetyLayer:
             source_frame_ts=command.source_frame_ts,
         )
 
+    def _robot_pose(self) -> dict[str, float]:
+        """Finite pose-feedback values ({} if unavailable). Lock held."""
+        getter = getattr(self._pub, "current_joint_state", None)
+        if not callable(getter):
+            return {}
+        try:
+            pose = getter()
+        except Exception:  # noqa: BLE001
+            log.exception("publisher current_joint_state failed")
+            return {}
+        # A non-finite feedback value counts as "no reference" for that joint.
+        return {j: float(v) for j, v in (pose or {}).items() if math.isfinite(v)}
+
+    def _feedback_with_backoff(self, cmd: JointCommand, now: float) -> dict[str, float]:
+        """Pose feedback, re-read at most every FEEDBACK_RETRY_S while it does not
+        cover every joint still lacking a reference. Lock held."""
+        if self._feedback_retry_at is not None and now < self._feedback_retry_at:
+            return {}
+        pose = self._robot_pose()
+        missing = sorted(j for j in cmd.positions if j not in self._sent_pose and j not in pose)
+        if missing:
+            self._feedback_retry_at = now + FEEDBACK_RETRY_S
+            last = self._feedback_logged_at
+            if last is None or now - last >= FEEDBACK_LOG_INTERVAL_S:
+                log.warning(
+                    "pose feedback unavailable for %s; retrying every %.1fs",
+                    ",".join(missing), FEEDBACK_RETRY_S,
+                )
+                self._feedback_logged_at = now
+        else:
+            self._feedback_retry_at = None
+        return pose
+
+    def _slew(self, cmd: JointCommand, now: float) -> dict[str, float]:
+        """Slew-limit ``cmd`` against each joint's reference. Lock held.
+
+        Returns the positions to merge into the sent pose; joints without a
+        reference are omitted under ``require_reference``.
+        """
+        vmax = self._cfg.max_output_velocity_rad_s
+        if vmax is None or vmax <= 0.0:
+            return dict(cmd.positions)
+        cap = self._cfg.cycle_dt_s * self._cfg.watchdog_factor
+        if self._last_send_time is not None:
+            dt_sent = min(max(now - self._last_send_time, 0.0), cap)
+        else:
+            dt_sent = self._cfg.cycle_dt_s
+        feedback: dict[str, float] | None = None
+        out: dict[str, float] = {}
+        for joint, value in cmd.positions.items():
+            ref = self._sent_pose.get(joint)
+            dt = dt_sent
+            if ref is None:
+                if feedback is None:
+                    feedback = self._feedback_with_backoff(cmd, now)
+                ref = feedback.get(joint)
+                dt = self._cfg.cycle_dt_s
+            if ref is None:
+                if self._cfg.require_reference:
+                    if joint not in self._noref_logged:
+                        log.error(
+                            "no slew reference for %s (never sent, no pose feedback); "
+                            "not sending it (require_reference)",
+                            joint,
+                        )
+                        self._noref_logged.add(joint)
+                    continue
+                if joint not in self._noref_logged:
+                    log.warning(
+                        "no slew reference for %s (never sent, no pose feedback); "
+                        "passing it without slew limiting",
+                        joint,
+                    )
+                    self._noref_logged.add(joint)
+                out[joint] = value
+                continue
+            step = vmax * dt
+            out[joint] = min(max(value, ref - step), ref + step)
+        return out
+
+    def _hold(self, now: float) -> None:
+        """Re-send the accumulated last-sent pose (nothing if none). Lock held."""
+        if self._last_sent is not None:
+            self._pub.set_target(self._last_sent)
+            self._last_send_time = now
+
+    def _log_nonfinite(self, now: float) -> None:
+        last = self._nonfinite_logged_at
+        if last is None or now - last >= NONFINITE_LOG_INTERVAL_S:
+            log.warning("non-finite joint command; holding last sent command")
+            self._nonfinite_logged_at = now
+
+    # ------------------------------------------------------------------ main path
     def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
         """Forward a (possibly safety-adjusted) command to the wrapped publisher."""
-        now = self._clock()
         self._check_estop_key()
+        with self._lock:
+            now = self._clock()
+            if not _all_finite(command.positions):
+                # Not a valid command: hold, and do NOT refresh liveness.
+                self._log_nonfinite(now)
+                self._hold(now)
+                return
+            self._last_update = now
+            self._armed = True
+            if self._estopped or not self._deadman_held():
+                # Hold the last command actually sent; never synthesise a pose.
+                self._hold(now)
+                return
 
-        if self._estopped:
-            zero = JointCommand(
+            conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
+            out = self._slew(self._maybe_ramp(command, conf, now), now)
+            if not _all_finite(out):  # e.g. a non-finite safe_pose
+                self._log_nonfinite(now)
+                self._hold(now)
+                return
+            if not out and not self._sent_pose:
+                return  # no joint has a reference and nothing was ever sent
+            self._sent_pose.update(out)
+            cmd = JointCommand(
                 timestamp=command.timestamp,
-                positions={j: 0.0 for j in command.positions},
+                positions=dict(self._sent_pose),
                 source_frame_ts=command.source_frame_ts,
             )
-            self._pub.set_target(zero)
-            self._last_update = now
-            self._last_cmd = zero
-            return
-
-        if not self._deadman_held():
-            # Hold the last command rather than send anything new.
-            if self._last_cmd is not None:
-                self._pub.set_target(self._last_cmd)
-            self._last_update = now
-            return
-
-        cmd = self._maybe_ramp(command, mean_confidence, now)
-        self._pub.set_target(cmd)
-        self._last_update = now
-        self._last_cmd = cmd
+            self._pub.set_target(cmd)
+            self._last_sent = cmd
+            self._last_send_time = now
 
     def watchdog_tick(self) -> None:
-        """Call periodically (e.g., from main loop). Triggers E-stop on stall."""
-        now = self._clock()
-        budget = self._cfg.cycle_dt_s * self._cfg.watchdog_factor
-        if now - self._last_update > budget:
+        """E-stop on a main-loop stall or a publisher fault.
+
+        Runs on the watchdog thread when ``watchdog_thread`` is enabled; also
+        callable directly (tests with an injected clock). Liveness is refreshed
+        only by update() with a finite command and by note_alive(); the stall
+        check is armed by the first such refresh.
+        """
+        if bool(getattr(self._pub, "faulted", False)):
+            self.trigger_estop("publisher fault")
+            return
+        with self._lock:
+            stalled = self._armed and self._clock() - self._last_update > (
+                self._cfg.cycle_dt_s * self._cfg.watchdog_factor
+            )
+        if stalled:
             self.trigger_estop("watchdog")
 
     def note_alive(self) -> None:
@@ -227,4 +486,6 @@ class SafetyLayer:
         we are processing frames but cannot yet emit valid joint targets — without
         this, the watchdog would fire because no ``update()`` has happened yet.
         """
-        self._last_update = self._clock()
+        with self._lock:
+            self._last_update = self._clock()
+            self._armed = True

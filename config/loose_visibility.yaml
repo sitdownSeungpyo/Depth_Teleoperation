@@ -59,7 +59,9 @@ safety:
   confidence_threshold: 0.5
   loss_grace_period_s: 0.5
   ramp_to_safe_s: 1.5
-  watchdog_factor: 3
+  watchdog_factor: 4          # x frame period (30 fps -> 133 ms)
+  reset_key: r                # E-stop reset (refused while deadman held)
+  max_output_velocity_rad_s: 3.0  # output slew limit; 0 disables (UNSAFE)
   safe_pose:
     r_shoulder_pitch: 1.4
     r_shoulder_roll: 0.1
