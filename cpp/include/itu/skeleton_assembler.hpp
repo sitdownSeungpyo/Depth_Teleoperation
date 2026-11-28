@@ -21,8 +21,8 @@
 //               hips) (HMR2 sets 1.0 = min of its all-1.0 confidences); any
 //               neck/torso the sidecar sent anyway is ignored (§4.5);
 //               hand merge (tracker/realsense_tracker.py::_inject_hand_keypoints):
-//               per hand in order, skipped when `{side}_wrist` is absent or
-//               ||wrist|| < 1e-6; `{side}_{suffix}` = wrist + rel, conf = hand
+//               per hand in order, skipped when `{side}_wrist` is absent,
+//               ||wrist|| < 1e-6, or (C++-only) the wrist is non-finite; `{side}_{suffix}` = wrist + rel, conf = hand
 //               confidence, for landmarks 0/5/9/17 only.
 //
 // Stateful (RobustDepthLifter + the temporal filters): one instance per sidecar

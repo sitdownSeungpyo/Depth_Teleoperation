@@ -164,6 +164,24 @@ TEST(Assembler, World3DHipSynthesizesNeckTorsoAndMergesHands) {
   EXPECT_EQ(f.keypoints.size(), 10u);  // 6 body + neck + torso + 2 left hand
 }
 
+// C++-only divergence: a non-finite body wrist (NaN after IPC sanitising, conf
+// 0) never anchors a hand (Python would merge NaN keys with the hand's conf).
+TEST(Assembler, HandNotMergedOntoNonFiniteWrist) {
+  KeypointFrame kf = kf_3d(BodyKind::Camera3DModel);
+  kf.body["left_wrist"] = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+  kf.body_conf["left_wrist"] = 0.0;
+  HandObservation lh;
+  lh.side = HandSide::Left;
+  lh.confidence = 0.9;
+  lh.landmarks = {{0, {0.0, 0.0, 0.0}}, {5, {0.01, 0.0, 0.0}}};
+  kf.hands = {lh};
+  SkeletonAssembler a;
+  const SkeletonFrame f = a.assemble(kf, std::nullopt);
+  EXPECT_EQ(f.keypoints.count("left_hand_wrist"), 0u);
+  EXPECT_EQ(f.keypoints.count("left_hand_index_mcp"), 0u);
+  EXPECT_EQ(f.confidence.at("left_wrist"), 0.0);
+}
+
 TEST(Assembler, Camera3DModelKeepsModelNeckAndAddsTorso) {
   KeypointFrame kf = kf_3d(BodyKind::Camera3DModel);
   kf.body["neck"] = {0.05, -0.35, 1.05};  // SMPL joint 12: a model output

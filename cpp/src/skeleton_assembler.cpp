@@ -255,7 +255,11 @@ SkeletonFrame SkeletonAssembler::assemble(const KeypointFrame& kf,
     const auto wit = kp.find(side + "_wrist");
     if (wit == kp.end()) continue;
     const Eigen::Vector3d wrist = wit->second;  // copy: the map grows below
-    if (wrist.norm() < 1e-6) continue;  // body wrist rejected: never anchor on (0,0,0)
+    // Body wrist rejected ((0,0,0), Python's rule) or non-finite (sanitised NaN at
+    // the IPC boundary): never anchor on it. The non-finite case is a C++-only
+    // divergence — Python would merge NaN keypoints carrying the hand's confidence,
+    // which inflates mean_confidence.
+    if (!wrist.allFinite() || wrist.norm() < 1e-6) continue;
     for (const auto& [idx, rel] : hand.landmarks) {
       const char* suffix = hand_suffix(idx);
       if (suffix == nullptr) continue;

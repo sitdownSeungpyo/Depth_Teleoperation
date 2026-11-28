@@ -499,7 +499,7 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
 - Config (all optional; none are in `config/*.yaml` yet): `ipc.ready_timeout_s` (60),
   `ipc.heartbeat_timeout_s` (1.0), `ipc.heartbeat_ms` (200), `ipc.max_in_flight` (2),
   `ipc.max_result_age_s` (0.100, provisional until P5.7), `ipc.max_keypoint_abs_m`
-  (10.0); image size / fps from
+  (10.0), `ipc.max_hand_rel_m` (0.3, P5.5); image size / fps from
   `camera.color_resolution` / `camera.fps`. `IpcSourceConfig` also has
   `hello_timeout_s` 5, `drain_s` 0.5, `exit_wait_s` 2, `send_timeout_s` 0.5 (code only).
 - Stats (`IpcFrameSource::stats()`): sessions, frames_submitted, drop_tx, frames_sent,
@@ -540,7 +540,8 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   safety watchdog thread; `AppRunner::step()` = one control wake-up, the same
   `wakeup()` the thread runs; the test ticks `safety().watchdog_tick()` after each)
   and `AppConfig::clock` (SafetyLayer + loop `now`; empty = perf counter, production
-  unchanged). `SimIpcSource` (test-only `FrameSource`) plays an IPC timeline: 30 fps
+  unchanged). Either hook with a NON-sim publisher → the constructor throws
+  `std::invalid_argument` (`FaultSafety.TestHooksRefusedForNonSimPublisher`). `SimIpcSource` (test-only `FrameSource`) plays an IPC timeline: 30 fps
   captures, RESULT arrival = capture + latency(capture) (in order), the
   `IpcFrameSource` stale rule (> `max_result_age_s` 0.1 s → discarded), session loss
   (handler → E-stop, then `Lost`), `request_respawn` → READY after 0.3 s (session + 1),
@@ -590,7 +591,11 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   - neck = mid-shoulders (conf min), torso = mid(neck, mid-hip) (conf min); a sent
     neck/torso is ignored (§4.5; HMR2 neck excepted). Hand merge as
     `_inject_hand_keypoints` (skip if `{side}_wrist` absent or ‖wrist‖ < 1e-6;
-    landmarks 0/5/9/17; a later hand of the same side overwrites).
+    landmarks 0/5/9/17; a later hand of the same side overwrites). **C++-only
+    divergence:** a non-finite body wrist (NaN after IPC sanitising, conf 0) is also
+    skipped — Python would merge NaN hand keys with the hand's confidence and inflate
+    `mean_confidence`. Golden wrists are finite (rejected = [0,0,0]), so parity holds
+    (`Assembler.HandNotMergedOntoNonFiniteWrist`).
   - `AssemblerConfig::from_yaml(cfg, body_backend)`: `tracker.pose.min_visibility`,
     `tracker.realsense.{depth_max_m, depth_lift}` with Python dict semantics
     (present-but-null key → falsy, `int()` truncation); backend "rtmpose" → robust
@@ -616,7 +621,9 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   sanitises: 3D kinds as before (non-finite / > `max_keypoint_abs_m` → NaN, conf 0);
   pixel2d non-finite u/v → conf 0; confidences clamped to [0, 1] (**divergence**:
   Python keeps RTMPose scores > 1 — revisit with P5.6 data); a hand with a
-  non-finite / out-of-range landmark or confidence is dropped (`stats.dropped_hands`).
+  non-finite landmark or confidence, or a wrist-relative landmark component >
+  `ipc.max_hand_rel_m` (default 0.3 m, finite > 0), is dropped (`stats.dropped_hands`;
+  `IpcSanitize.HandLandmarkBoundIsWristRelative`).
   Depth hook for the device layer (P6): `submit_frame(w, h, rgb, stride,
   std::shared_ptr<const DepthImage>)` (kept for the 8 newest sent frames, looked up by
   frame_id) + `IpcSourceConfig::deproject` / `depth_scale`. **Today nothing supplies

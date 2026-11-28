@@ -108,6 +108,8 @@ struct AppConfig {
   // Tests only: start() spawns neither the control thread nor the safety
   // watchdog thread; the caller drives step() (one control wake-up) and
   // safety().watchdog_tick() itself, on a virtual clock.
+  // manual_step or a custom clock with a NON-sim publisher -> the constructor
+  // throws std::invalid_argument (never a real robot without the watchdog thread).
   bool manual_step = false;
 };
 

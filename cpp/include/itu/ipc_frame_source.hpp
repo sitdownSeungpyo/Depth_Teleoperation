@@ -63,8 +63,8 @@
 //   is clamped to [0, 1] (so one absurd value cannot mask zeroed keypoints in
 //   mean_confidence; NOTE: RTMPose scores can exceed 1, Python keeps them — a
 //   deliberate divergence of the bridge, not of the assembler); a hand with a
-//   non-finite / out-of-range landmark, a non-finite confidence or an unknown
-//   side is dropped (its confidence clamped to [0, 1] otherwise).
+//   non-finite landmark, a landmark with |component| > max_hand_rel_m
+//   (wrist-relative), a non-finite confidence or an unknown side is dropped (its confidence clamped to [0, 1] otherwise).
 //   no_body, error -> no_body (error logged <= 1/s). dropped -> credit only.
 //
 // Threads: supervisor (spawn, accept, rx, heartbeat tx, watchdog, process
@@ -118,6 +118,9 @@ struct IpcSourceConfig {
   // A finite keypoint coordinate beyond this (camera frame, metres) is treated
   // as non-finite (confidence 0). Config ipc.max_keypoint_abs_m.
   double max_keypoint_abs_m = 10.0;
+  // A wrist-relative hand landmark longer than this (any |component|, metres) ->
+  // that hand is dropped. Config ipc.max_hand_rel_m.
+  double max_hand_rel_m = 0.3;
   // SkeletonAssembler config source: the full app config (tracker.pose /
   // tracker.realsense, AssemblerConfig::from_yaml); null = built-in defaults.
   YAML::Node assembler_cfg;
@@ -157,11 +160,11 @@ BodySanitizeStats camera3d_body_to_frame(const nlohmann::json& body, double max_
 // caller's. Throws std::invalid_argument for an unknown body kind and what
 // nlohmann::json throws for a malformed payload (callers: protocol error).
 BodySanitizeStats result_to_keypoint_frame(const nlohmann::json& result, double max_abs_m,
-                                           KeypointFrame& out);
+                                           KeypointFrame& out, double max_hand_rel_m = 0.3);
 
 // Defaults above, overridden by config keys ipc.{ready_timeout_s,
 // heartbeat_timeout_s, heartbeat_ms, max_in_flight, max_result_age_s,
-// max_keypoint_abs_m} and
+// max_keypoint_abs_m, max_hand_rel_m} and
 // camera.{color_resolution, fps} (capture_fps = camera.fps). Throws
 // std::invalid_argument on non-positive / non-finite values.
 IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg);

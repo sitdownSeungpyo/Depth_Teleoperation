@@ -39,6 +39,10 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   clock_ = config_.clock ? config_.clock : std::function<double()>([] { return perf_now_seconds(); });
   if (!publisher_) throw std::invalid_argument("AppRunner: publisher is null");
   if (!source) throw std::invalid_argument("AppRunner: source factory is empty");
+  // Test hooks (no watchdog thread / virtual clock) must never drive real hardware.
+  if ((config_.manual_step || config_.clock) && !is_sim_publisher(config_.publisher_kind))
+    throw std::invalid_argument("AppRunner: manual_step / clock are test hooks, sim publishers "
+                                "only (publisher '" + config_.publisher_kind + "')");
   const double loop_dt = default_loop_dt(config_.cfg);
   const double cycle_dt = cycle_dt_from_cfg(config_.cfg, loop_dt);
   const bool sim = is_sim_publisher(config_.publisher_kind);

@@ -579,6 +579,8 @@ IpcSourceConfig ipc_source_config_from_yaml(const YAML::Node& cfg) {
       c.max_result_age_s = num(n, "ipc.max_result_age_s");
     if (const auto n = ipcn["max_keypoint_abs_m"]; n && !n.IsNull())
       c.max_keypoint_abs_m = num(n, "ipc.max_keypoint_abs_m");
+    if (const auto n = ipcn["max_hand_rel_m"]; n && !n.IsNull())
+      c.max_hand_rel_m = num(n, "ipc.max_hand_rel_m");
   }
   if (const YAML::Node cam = cfg["camera"]; cam && cam.IsMap()) {
     if (const auto r = cam["color_resolution"]; r && r.IsSequence() && r.size() == 2) {
@@ -628,7 +630,7 @@ BodySanitizeStats camera3d_body_to_frame(const json& body, double max_abs_m, Ske
 }
 
 BodySanitizeStats result_to_keypoint_frame(const json& result, double max_abs_m,
-                                           KeypointFrame& out) {
+                                           KeypointFrame& out, double max_hand_rel_m) {
   const json& body = result.at("body");
   const std::string kind_s = body.at("kind").get<std::string>();
   const std::optional<BodyKind> kind = body_kind_from_string(kind_s);
@@ -679,7 +681,8 @@ BodySanitizeStats result_to_keypoint_frame(const json& result, double max_abs_m,
       for (const auto& [idx, v] : h.at("landmarks").items()) {
         const Eigen::Vector3d p(finite_or_nan(v.at(0)), finite_or_nan(v.at(1)),
                                 finite_or_nan(v.at(2)));
-        if (!p.allFinite() || !(p.cwiseAbs().maxCoeff() <= max_abs_m)) ok = false;
+        // Wrist-relative: a hand spans ~0.2 m; !(<=) also catches a NaN bound.
+        if (!p.allFinite() || !(p.cwiseAbs().maxCoeff() <= max_hand_rel_m)) ok = false;
         // Keys are MediaPipe indices ("0".."20"); anything else is ignored
         // (the assembler merges 0/5/9/17 only).
         if (idx.empty() || idx.size() > 2 ||
@@ -1194,7 +1197,8 @@ void IpcFrameSource::run_session() {
             kf.capture_ts = sent->capture_t;
             kf.image_w = sent->w;
             kf.image_h = sent->h;
-            const BodySanitizeStats bs = result_to_keypoint_frame(b, cfg_.max_keypoint_abs_m, kf);
+            const BodySanitizeStats bs =
+                result_to_keypoint_frame(b, cfg_.max_keypoint_abs_m, kf, cfg_.max_hand_rel_m);
             stats_.nonfinite_keypoints += bs.nonfinite;
             stats_.out_of_range_keypoints += bs.out_of_range;
             stats_.clamped_confidences += bs.conf_clamped;

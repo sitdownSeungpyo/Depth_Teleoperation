@@ -709,7 +709,7 @@ TEST(IpcSanitize, Pixel2DAndHandsAreSanitisedIntoAKeypointFrame) {
         {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", nullptr},
          {"landmarks", {{"0", {0.0, 0.0, 0.0}}}}},
         {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.8},
-         {"landmarks", {{"5", {50.0, 0.0, 0.0}}}}}}}};
+         {"landmarks", {{"5", {0.5, 0.0, 0.0}}}}}}}};
   itu::KeypointFrame kf;
   const itu::BodySanitizeStats st = itu::result_to_keypoint_frame(res, 10.0, kf);
   EXPECT_EQ(kf.body_kind, itu::BodyKind::Pixel2D);
@@ -719,7 +719,7 @@ TEST(IpcSanitize, Pixel2DAndHandsAreSanitisedIntoAKeypointFrame) {
   EXPECT_TRUE(std::isnan(kf.body.at("left_wrist").x()));
   ASSERT_TRUE(kf.wrist_image_xy[0]);
   EXPECT_FALSE(kf.wrist_image_xy[1]);
-  ASSERT_EQ(kf.hands.size(), 1u);  // NaN landmark, null confidence, 50 m landmark: dropped
+  ASSERT_EQ(kf.hands.size(), 1u);  // NaN landmark, null confidence, 0.5 m landmark: dropped
   EXPECT_EQ(kf.hands[0].side, itu::HandSide::Left);
   EXPECT_EQ(kf.hands[0].confidence, 1.0);
   EXPECT_EQ(kf.hands[0].landmarks.size(), 2u);  // "tip" ignored
@@ -728,6 +728,30 @@ TEST(IpcSanitize, Pixel2DAndHandsAreSanitisedIntoAKeypointFrame) {
   EXPECT_EQ(st.dropped_hands, 3u);
   res["body"]["kind"] = "voxels";
   EXPECT_THROW(itu::result_to_keypoint_frame(res, 10.0, kf), std::invalid_argument);
+}
+
+// Hand landmarks are wrist-relative: bounded by max_hand_rel_m, not max_keypoint_abs_m.
+TEST(IpcSanitize, HandLandmarkBoundIsWristRelative) {
+  const nlohmann::json res = {
+      {"status", "ok"},
+      {"body", {{"kind", "camera3d_model"}, {"keypoints", nlohmann::json::object()},
+                {"confidence", nlohmann::json::object()}}},
+      {"hands",
+       {{{"side", "left"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.9},
+         {"landmarks", {{"0", {0.0, 0.0, 0.0}}, {"9", {0.0, -0.29, 0.0}}}}},
+        {{"side", "right"}, {"kind", "wrist_rel_3d"}, {"confidence", 0.9},
+         {"landmarks", {{"0", {0.0, 0.0, 0.0}}, {"9", {0.5, 0.0, 0.0}}}}}}}};
+  itu::KeypointFrame kf;
+  const itu::BodySanitizeStats st = itu::result_to_keypoint_frame(res, 10.0, kf, 0.3);
+  ASSERT_EQ(kf.hands.size(), 1u);  // 0.5 m from the wrist: dropped (was within 10 m)
+  EXPECT_EQ(kf.hands[0].side, itu::HandSide::Left);
+  EXPECT_EQ(st.dropped_hands, 1u);
+  YAML::Node cfg;
+  EXPECT_EQ(itu::ipc_source_config_from_yaml(cfg).max_hand_rel_m, 0.3);
+  cfg["ipc"]["max_hand_rel_m"] = 0.25;
+  EXPECT_EQ(itu::ipc_source_config_from_yaml(cfg).max_hand_rel_m, 0.25);
+  cfg["ipc"]["max_hand_rel_m"] = 0.0;
+  EXPECT_THROW(itu::ipc_source_config_from_yaml(cfg), std::invalid_argument);
 }
 
 namespace {

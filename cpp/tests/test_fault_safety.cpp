@@ -473,6 +473,24 @@ TEST(FaultSafety, CrashEstopsAtOnceResetRespawnNeedsDeadman) {
   EXPECT_FALSE(h.samples.back().estopped);
 }
 
+// The test hooks are refused for any non-sim publisher.
+TEST(FaultSafety, TestHooksRefusedForNonSimPublisher) {
+  itu::VirtualClock clk;
+  auto factory = [&](std::function<void()>) {
+    return std::make_unique<SimIpcSource>(clk, arm_circle_frames(), SimIpcSource::Config{});
+  };
+  for (const bool manual : {true, false}) {
+    AppConfig ac;
+    ac.cfg = itu::load_config(kRepo + "/config/default.yaml");
+    ac.publisher_kind = "udp";
+    ac.manual_step = manual;
+    if (!manual) ac.clock = clk.fn();
+    EXPECT_THROW(AppRunner(std::move(ac), std::make_unique<itu::CapturePublisher>(clk.fn()), factory),
+                 std::invalid_argument)
+        << "manual_step=" << manual;
+  }
+}
+
 // AppRunner::step() is only for manual_step runners.
 TEST(FaultSafety, StepRequiresManualMode) {
   AppConfig ac;
