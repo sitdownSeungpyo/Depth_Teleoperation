@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace itu {
 
@@ -103,8 +104,9 @@ class SafetyLayer {
   // through the slew limiter from the held pose.
   bool reset_estop();
   // As reset_estop(), but also refuses (returns false, logs a warning) unless
-  // the current latch reason equals `reason`; the check and the clear happen
-  // under one lock, so a latch with another reason racing in is never cleared.
+  // EVERY reason triggered while latched (estop_reasons()) equals `reason`: a
+  // fault that fires after an "estop hotkey" latch (trigger_estop returns early
+  // then) still blocks this reset. Check and clear happen under one lock.
   // Not latched -> true (nothing to clear).
   bool reset_estop_if_reason(const std::string& reason);
   // Reason of the current latch (the first trigger_estop() since the last
@@ -113,6 +115,9 @@ class SafetyLayer {
   // scripted reset cannot clear a fault latch on a non-sim publisher). Not
   // part of the E2E parity surface.
   std::string estop_reason() const;
+  // Every distinct reason passed to trigger_estop() since the latch, first one
+  // first (also C++-only); empty when not latched.
+  std::vector<std::string> estop_reasons() const;
 
   void update(const JointCommand& command, double mean_confidence = 1.0);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
@@ -159,7 +164,8 @@ class SafetyLayer {
 
   mutable std::mutex mtx_;
   std::atomic<bool> estopped_{false};
-  std::string estop_reason_;  // guarded by mtx_
+  std::string estop_reason_;                // guarded by mtx_
+  std::vector<std::string> estop_reasons_;  // guarded by mtx_; distinct, in order
   double last_update_ = 0.0;
   bool armed_ = false;
   LossState loss_;

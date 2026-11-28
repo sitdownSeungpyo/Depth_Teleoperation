@@ -63,7 +63,8 @@ double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt);
 std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle_dt);
 // SafetyConfig from safety.* (+ cycle_dt); watchdog_thread stays true (callers
 // in lockstep mode set it false). require_reference = publisher_kind not in
-// {mock, mujoco, pybullet}.
+// {mock, mujoco, pybullet}. max_output_velocity_rad_s <= 0 (slew limiter off)
+// throws std::invalid_argument for any other publisher kind (sim: warning).
 SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
                                  const std::string& publisher_kind = "mock");
 // tracker.realsense.gravity_up when it is a non-empty sequence (Python truthiness).

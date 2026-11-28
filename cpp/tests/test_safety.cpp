@@ -208,6 +208,33 @@ TEST(Safety, ResetIfReasonOnlyClearsMatchingLatch) {
   EXPECT_EQ(s.estop_reason(), "");
 }
 
+// hw-safety re-review #1: "estop hotkey" latched first, then a fault fires
+// (trigger_estop returns early): the reason-gated reset must still refuse.
+TEST(Safety, ResetIfReasonRefusesWhenAFaultFiredAfterTheHotkeyLatch) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  for (const char* fault : {"watchdog", "source lost", "event overflow", "publisher fault"}) {
+    SCOPED_TRACE(fault);
+    s.trigger_estop("estop hotkey");
+    s.trigger_estop("estop hotkey");  // repeated: listed once
+    s.trigger_estop(fault);
+    EXPECT_EQ(s.estop_reason(), "estop hotkey");
+    EXPECT_EQ(s.estop_reasons(), (std::vector<std::string>{"estop hotkey", fault}));
+    EXPECT_FALSE(s.reset_estop_if_reason("estop hotkey"));
+    EXPECT_TRUE(s.estopped());
+    EXPECT_TRUE(s.reset_estop());  // a real operator's reset still clears it
+    EXPECT_TRUE(s.estop_reasons().empty());
+  }
+  EXPECT_EQ(cap.count(LogLevel::Warn, "E-stop reset refused: latched by 'estop hotkey', '"), 4);
+  EXPECT_EQ(cap.count(LogLevel::Warn, ") while latched"), 4);
+  EXPECT_EQ(pub.estop_calls.load(), 4);  // on_estop once per latch, not per reason
+  s.trigger_estop("estop hotkey");
+  EXPECT_TRUE(s.reset_estop_if_reason("estop hotkey"));  // hotkey only: still clears
+}
+
 // --- B: fail-closed deadman --------------------------------------------------
 
 TEST(Safety, NoHotkeyFailClosedSendsNothing) {

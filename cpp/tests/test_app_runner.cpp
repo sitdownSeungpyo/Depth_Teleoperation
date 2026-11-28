@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -480,6 +481,39 @@ TEST(AppRunner, StopFromControlThreadThrowsWhileMainIsStopping) {
   EXPECT_TRUE(threw.load());
 }
 
+// hw-safety re-review #3: the control thread's id is cleared when it exits.
+TEST(AppRunner, StopAfterTheControlThreadEndedNeverThrows) {
+  auto runner = make_replay_runner(std::make_unique<itu::MockPublisher>(100, 1000), false, {},
+                                   arm_circle(10));
+  runner->start();
+  ASSERT_TRUE(runner->wait_finished(5.0));  // EOF: control thread returned
+  EXPECT_NO_THROW(runner->stop());
+}
+
+// hw-safety re-review #2: no slew limiter -> refused for non-sim publishers.
+TEST(AppRunner, NonSimPublisherRejectsDisabledSlewLimiter) {
+  auto make = [](const std::string& kind, double v) {
+    AppConfig ac;
+    ac.cfg = default_cfg();
+    ac.cfg["safety"]["max_output_velocity_rad_s"] = v;
+    ac.publisher_kind = kind;
+    return std::make_unique<AppRunner>(std::move(ac), std::make_unique<itu::MockPublisher>(),
+                                       [](std::function<void()> on_overflow) {
+                                         return std::make_unique<itu::ReplaySource>(
+                                             arm_circle(), itu::ReplaySource::Pacing::Realtime,
+                                             std::move(on_overflow));
+                                       });
+  };
+  for (double v : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+    SCOPED_TRACE(v);
+    EXPECT_THROW(make("udp", v), std::invalid_argument);
+  }
+  LogCapture log;
+  EXPECT_NO_THROW(make("mock", 0.0));  // sim keeps it, loudly
+  EXPECT_EQ(log.count(LogLevel::Warn, "output slew limiter DISABLED"), 1);
+  EXPECT_NO_THROW(make("udp", 3.0));
+}
+
 TEST(AppRunner, RejectsZeroLoopRate) {
   AppConfig ac;
   ac.cfg = default_cfg();
@@ -711,6 +745,54 @@ TEST(AppRunnerScripted, NonSimOptInScriptedResetCannotClearFaultLatch) {
     EXPECT_TRUE(r.estopped) << fault;
     EXPECT_EQ(r.estop_reason, fault);
     EXPECT_EQ(r.fault_reset_refusals, 1) << fault;
+  }
+}
+
+// hw-safety re-review #1, through AppRunner: scripted estop latches "estop
+// hotkey", then a fault fires while latched, then the scripted reset comes.
+TEST(AppRunnerScripted, NonSimOptInScriptedResetCannotClearAFaultAfterAHotkeyLatch) {
+  for (const char* fault : {"watchdog", "sidecar session lost: eof", "event overflow"}) {
+    LogCapture log;
+    std::ifstream f(kRepo + "/tests/fixtures/arm_circle.jsonl", std::ios::binary);
+    std::stringstream ss;
+    std::string line;
+    for (int i = 0; i < 45 && std::getline(f, line); ++i) ss << line << '\n';
+    ss << R"({"event": "estop", "pressed": true, "t": 0.2})" << '\n'
+       << R"({"event": "estop", "pressed": false, "t": 0.3})" << '\n'
+       << kResetDown << '\n'   // t = 0.5
+       << kResetUp << '\n';
+    itu::ReplayData data = itu::parse_replay(ss);
+    const YAML::Node cfg = default_cfg();
+    itu::JointMap fb;
+    for (const auto& kv : cfg["safety"]["safe_pose"]) fb[kv.first.as<std::string>()] = 0.0;
+    AppConfig ac;
+    ac.cfg = cfg;
+    ac.publisher_kind = "udp";
+    ac.with_hotkey = true;
+    ac.allow_scripted_operator = true;
+    std::atomic<bool> faulted{false};
+    AppHooks hooks;
+    AppRunner* self = nullptr;
+    // The fault fires right after the scripted estop was applied (t = 0.2),
+    // i.e. while latched and before the reset at t = 0.5.
+    hooks.after_event = [&](const itu::OperatorEvent& e) {
+      if (e.key == "estop" && e.pressed && !faulted.exchange(true)) self->safety().trigger_estop(fault);
+    };
+    AppRunner runner(
+        std::move(ac), std::make_unique<FeedbackMockPublisher>(fb),
+        [&](std::function<void()> on_overflow) {
+          return std::make_unique<itu::ReplaySource>(std::move(data),
+                                                     itu::ReplaySource::Pacing::Realtime,
+                                                     std::move(on_overflow), false);
+        },
+        hooks);
+    self = &runner;
+    const itu::AppRunResult r = runner.run(nullptr, 10.0);
+    SCOPED_TRACE(fault);
+    EXPECT_TRUE(faulted.load());
+    EXPECT_TRUE(r.estopped) << "a fault after the hotkey latch needs a real operator";
+    EXPECT_EQ(runner.safety().estop_reasons(), (std::vector<std::string>{"estop hotkey", fault}));
+    EXPECT_EQ(log.count(LogLevel::Warn, "E-stop reset refused: latched by 'estop hotkey', '"), 1);
   }
 }
 

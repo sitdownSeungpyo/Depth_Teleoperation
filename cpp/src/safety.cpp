@@ -109,11 +109,20 @@ void SafetyLayer::watchdog_loop() {
 // disables torque there by design (see Publisher::on_estop).
 void SafetyLayer::trigger_estop(const std::string& reason) {
   bool was_estopped;
+  bool new_reason = false;
   {
     std::lock_guard<std::mutex> lk(mtx_);
     was_estopped = estopped_.exchange(true);
     if (!was_estopped) estop_reason_ = reason;
+    // Every reason is kept while latched (a later fault must block a
+    // reason-gated reset); each distinct one once.
+    if (std::find(estop_reasons_.begin(), estop_reasons_.end(), reason) == estop_reasons_.end()) {
+      estop_reasons_.push_back(reason);
+      new_reason = was_estopped;
+    }
   }
+  if (new_reason)
+    log_message(LogLevel::Warn, "E-STOP also triggered (" + reason + ") while latched");
   if (was_estopped) return;
   log_message(LogLevel::Warn, "E-STOP triggered (" + reason + ")");
   try {
@@ -146,15 +155,28 @@ std::string SafetyLayer::estop_reason() const {
   return estop_reason_;
 }
 
+std::vector<std::string> SafetyLayer::estop_reasons() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return estop_reasons_;
+}
+
 bool SafetyLayer::reset_estop_impl(const std::string* only_reason) {
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!estopped_.load()) return true;
-    if (only_reason != nullptr && estop_reason_ != *only_reason) {
-      log_message(LogLevel::Warn, "E-stop reset refused: latched by '" + estop_reason_ +
-                                      "', only '" + *only_reason +
-                                      "' may be cleared here (a real operator must reset it)");
-      return false;
+    if (only_reason != nullptr) {
+      bool only = true;
+      std::string all;
+      for (const auto& r : estop_reasons_) {
+        if (r != *only_reason) only = false;
+        all += (all.empty() ? "'" : ", '") + r + "'";
+      }
+      if (!only || estop_reasons_.empty()) {
+        log_message(LogLevel::Warn, "E-stop reset refused: latched by " + all + ", only '" +
+                                        *only_reason +
+                                        "' may be cleared here (a real operator must reset it)");
+        return false;
+      }
     }
     if (deadman_held_locked()) {
       log_message(LogLevel::Warn, "E-stop reset refused: release the deadman first");
@@ -162,6 +184,7 @@ bool SafetyLayer::reset_estop_impl(const std::string* only_reason) {
     }
     estopped_ = false;
     estop_reason_.clear();
+    estop_reasons_.clear();
     loss_ = LossState{};
     last_update_ = clock_();
   }

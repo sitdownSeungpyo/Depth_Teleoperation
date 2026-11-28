@@ -210,8 +210,23 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
   c.allow_without_deadman = !with_hotkey;
   c.max_output_velocity_rad_s =
       get_double_or(s, "max_output_velocity_rad_s", 3.0, "safety.max_output_velocity_rad_s");
-  c.require_reference =
-      !(publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet");
+  const bool sim =
+      publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet";
+  c.require_reference = !sim;
+  if (!(c.max_output_velocity_rad_s > 0.0)) {  // <= 0 or NaN: slew limiter disabled
+    // The output slew limiter is the last bound on step jumps (e.g. after a
+    // new-session filter reset); a non-sim publisher must not run without it.
+    if (!sim) {
+      std::ostringstream o;
+      o.precision(17);
+      o << "safety.max_output_velocity_rad_s must be > 0 for publisher '" << publisher_kind
+        << "' (not a sim): the output slew limiter cannot be disabled, got "
+        << c.max_output_velocity_rad_s;
+      throw std::invalid_argument(o.str());
+    }
+    log_message(LogLevel::Warn, "safety.max_output_velocity_rad_s <= 0: output slew limiter "
+                                "DISABLED (sim publisher '" + publisher_kind + "' only)");
+  }
   return c;
 }
 

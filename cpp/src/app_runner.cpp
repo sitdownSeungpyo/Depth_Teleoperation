@@ -266,6 +266,12 @@ void AppRunner::finish(StopReason reason, std::string error) {
 
 void AppRunner::control_main() {
   control_id_.store(std::this_thread::get_id());
+  // Cleared on every exit, so a later thread reusing this id cannot make a
+  // normal stop() throw.
+  struct ClearId {
+    std::atomic<std::thread::id>& id;
+    ~ClearId() { id.store(std::thread::id{}); }
+  } clear_id{control_id_};
   try {
     control_loop();
   } catch (const std::exception& e) {
