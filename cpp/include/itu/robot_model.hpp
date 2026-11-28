@@ -2,8 +2,11 @@
 // operator keypoints into elbow/wrist IK targets. Mirrors core/robot_model.py.
 #pragma once
 
+#include "itu/arm_ik_solver.hpp"
 #include "itu/numik.hpp"
 #include "itu/types.hpp"
+
+#include <yaml-cpp/yaml.h>
 
 #include <Eigen/Core>
 #include <map>
@@ -37,10 +40,16 @@ struct RobotConfig {
   std::map<std::string, ArmConfig> arms;                          // "right" / "left"
 };
 
-class RobotModel {
+// RobotConfig from a config's `robot:` section (core/robot_model.py keys and
+// defaults: operator_to_robot_R identity, ik.* = IkParams defaults,
+// joint_limits empty). model_path is used as given (relative = cwd).
+// Throws std::runtime_error on a missing / malformed key.
+RobotConfig robot_config_from_yaml(const YAML::Node& robot);
+
+class RobotModel final : public ArmIkSolver {
  public:
   explicit RobotModel(const RobotConfig& cfg);
-  ~RobotModel();
+  ~RobotModel() override;
   RobotModel(const RobotModel&) = delete;
   RobotModel& operator=(const RobotModel&) = delete;
 
@@ -52,7 +61,13 @@ class RobotModel {
   // Returns nullopt if a direction is degenerate.
   std::optional<JointMap> solve_arm(const std::string& side, const Eigen::Vector3d& op_shoulder,
                                     const Eigen::Vector3d& op_elbow,
-                                    const Eigen::Vector3d& op_wrist);
+                                    const Eigen::Vector3d& op_wrist) override;
+
+  bool has_arm(const std::string& side) const override { return arms_.count(side) != 0; }
+
+  // Explicit IK warm start (ArmIkSolver): each arm joint's qpos = seed[canonical]
+  // or model qpos0, then mj_forward. Mirrors TeleopStep._seed_ik (Mode N).
+  void set_seed(const JointMap& seed) override;
 
   std::map<std::string, std::pair<double, double>> link_lengths() const;
 

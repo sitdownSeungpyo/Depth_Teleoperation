@@ -24,7 +24,86 @@ std::optional<Eigen::Vector3d> unit(const Eigen::Vector3d& v) {
   if (n < 1e-9) return std::nullopt;
   return v / n;
 }
+YAML::Node child(const YAML::Node& n, const char* key) {
+  if (!n.IsDefined() || !n.IsMap()) return YAML::Node();
+  const YAML::Node c = n[key];
+  return c.IsDefined() ? c : YAML::Node();
+}
+
+bool present(const YAML::Node& n) { return n.IsDefined() && !n.IsNull(); }
+
+template <typename T>
+T as(const YAML::Node& n, const std::string& path) {
+  try {
+    return n.as<T>();
+  } catch (const YAML::Exception&) {
+    throw std::runtime_error("config: robot." + path + " has the wrong type");
+  }
+}
+
+template <typename T>
+T get_or(const YAML::Node& n, const char* key, T dflt, const std::string& path) {
+  const YAML::Node c = child(n, key);
+  return present(c) ? as<T>(c, path) : dflt;
+}
+
+YAML::Node require(const YAML::Node& n, const char* key, const std::string& path) {
+  const YAML::Node c = child(n, key);
+  if (!present(c)) throw std::runtime_error("config: missing key robot." + path);
+  return c;
+}
 }  // namespace
+
+RobotConfig robot_config_from_yaml(const YAML::Node& robot) {
+  if (!present(robot) || !robot.IsMap())
+    throw std::runtime_error("config: missing section robot (needed by numerical IK)");
+  RobotConfig cfg;
+  cfg.model_path = as<std::string>(require(robot, "model_path", "model_path"), "model_path");
+  const YAML::Node R = child(robot, "operator_to_robot_R");
+  if (present(R)) {
+    if (!R.IsSequence() || R.size() != 3)
+      throw std::runtime_error("config: robot.operator_to_robot_R must be 3x3");
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (!R[i].IsSequence() || R[i].size() != 3)
+        throw std::runtime_error("config: robot.operator_to_robot_R must be 3x3");
+      for (std::size_t j = 0; j < 3; ++j)
+        cfg.operator_to_robot_R(static_cast<int>(i), static_cast<int>(j)) =
+            as<double>(R[i][j], "operator_to_robot_R");
+    }
+  }
+  const YAML::Node ik = child(robot, "ik");
+  cfg.ik.damping = get_or<double>(ik, "damping", cfg.ik.damping, "ik.damping");
+  cfg.ik.max_iters = get_or<int>(ik, "max_iters", cfg.ik.max_iters, "ik.max_iters");
+  cfg.ik.pos_tol = get_or<double>(ik, "pos_tol", cfg.ik.pos_tol, "ik.pos_tol");
+  cfg.ik.step_clip = get_or<double>(ik, "step_clip", cfg.ik.step_clip, "ik.step_clip");
+  cfg.ik.max_target_step_m =
+      get_or<double>(ik, "max_target_step_m", cfg.ik.max_target_step_m, "ik.max_target_step_m");
+  const YAML::Node jl = child(robot, "joint_limits");
+  if (present(jl)) {
+    if (!jl.IsMap()) throw std::runtime_error("config: robot.joint_limits must be a mapping");
+    for (const auto& kv : jl) {
+      const auto name = kv.first.as<std::string>();
+      if (!kv.second.IsSequence() || kv.second.size() != 2)
+        throw std::runtime_error("config: robot.joint_limits." + name + " must be [lo, hi]");
+      cfg.joint_limits[name] = {as<double>(kv.second[0], "joint_limits." + name),
+                                as<double>(kv.second[1], "joint_limits." + name)};
+    }
+  }
+  const YAML::Node arms = require(robot, "arms", "arms");
+  if (!arms.IsMap()) throw std::runtime_error("config: robot.arms must be a mapping");
+  for (const auto& kv : arms) {
+    const auto side = kv.first.as<std::string>();
+    const std::string p = "arms." + side;
+    ArmConfig a;
+    a.joints = as<std::vector<std::string>>(require(kv.second, "joints", p + ".joints"), p + ".joints");
+    a.shoulder_body =
+        as<std::string>(require(kv.second, "shoulder_body", p + ".shoulder_body"), p + ".shoulder_body");
+    a.elbow_body = as<std::string>(require(kv.second, "elbow_body", p + ".elbow_body"), p + ".elbow_body");
+    a.wrist_body = as<std::string>(require(kv.second, "wrist_body", p + ".wrist_body"), p + ".wrist_body");
+    cfg.arms[side] = std::move(a);
+  }
+  return cfg;
+}
 
 RobotModel::RobotModel(const RobotConfig& cfg)
     : frame_R_(cfg.operator_to_robot_R),
@@ -127,6 +206,19 @@ Eigen::Vector3d RobotModel::limit_step(const std::string& key, const Eigen::Vect
   }
   last_targets_[key] = target;
   return target;
+}
+
+void RobotModel::set_seed(const JointMap& seed) {
+  for (const auto& [side, arm] : arms_) {
+    const auto& names = arm.ik.joint_names();
+    const auto& qadr = arm.ik.qadr();
+    for (std::size_t k = 0; k < names.size(); ++k) {
+      const auto it = seed.find(canonical(names[k]));
+      const int a = qadr[k];
+      data_->qpos[a] = it != seed.end() ? it->second : model_->qpos0[a];
+    }
+  }
+  mj_forward(model_, data_);
 }
 
 std::map<std::string, std::pair<double, double>> RobotModel::link_lengths() const {

@@ -635,3 +635,51 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   (fake sidecar with RESULT templates + submitted depth), `IpcFaults.World3DHipIsAssembled`.
   `camera3d_model` from the fake now gets its torso recomputed (P5.2 passed the
   replay's torso through).
+
+### 8.9 Mode N: numerical IK + safety (P6 slice, lockstep only)
+
+- Python reference: `TeleopStep(cfg, safety, cycle_dt, mode="numik")`
+  (`core/teleop_step.py`; Mode A is the default and unchanged — pre-refactor golden
+  `--check` OK). Composition = `app/sim_teleop.py --ik numeric` **plus safety**:
+  smoother → `align_to_torso` → per arm (`right`, then `left`; arms missing from
+  `robot.arms` skipped) `RobotModel.solve_arm` → non-finite check → filter →
+  `safety.update`. No calibration and no `output_gain` (sim_teleop has neither on the
+  numeric path). Robot model = `RobotModel(cfg["robot"])` (`config/ubp.yaml` via
+  `robot.yaml` + `joint_limit.yaml`; `default.yaml` has no `robot:` → KeyError /
+  `runtime_error`); `robot.model_path` is cwd-relative on both sides (as sim_teleop).
+- **Warm start, explicit:** sim_teleop wrote the FILTERED angles back to `qpos` and
+  the next IK started there. Now, before each frame's IK, every arm joint's qpos =
+  the last filtered value (union of all filtered commands, canonical names), else
+  model `qpos0`, then `mj_forward` (Python `TeleopStep._seed_ik`, C++
+  `RobotModel::set_seed` via `ArmIkSolver::set_seed`). Whatever a solve left in
+  qpos on a non-`cmd` frame is discarded, so a `nan_hold` cannot poison the next warm
+  start. `solve_arm` still overrides the elbow with its flex-angle seed (unchanged).
+- Stages: `cmd`; `nan_hold` = a non-finite shoulder/elbow/wrist keypoint of either
+  arm (checked **before** the solver: MuJoCo never sees NaN; the target-step limiter
+  state is not touched) or a non-finite IK result; `retarget_err` = no arm solvable
+  (keypoint absent, all-zero = sim_teleop `_valid`, or a degenerate direction →
+  `solve_arm` None); `align_err` / `no_body` as Mode A. D8 unchanged (`retarget_err`
+  usable, `nan_hold` not). **IK failure:** core/numik.py has no failure signal — on
+  non-convergence it returns the last DLS iterate clamped to the joint limits (finite
+  for finite input); Mode N forwards it like any result (pinned by
+  `test_ik_nonconvergence_is_best_effort_and_finite`, max_iters=1).
+- C++: `ArmIkSolver` (`include/itu/arm_ik_solver.hpp`: `has_arm`, `set_seed`,
+  `solve_arm`) keeps `itu_app` free of MuJoCo; `RobotModel` implements it (itu_numik)
+  and gains `robot_config_from_yaml(cfg["robot"])`. `ControlPipeline(cfg, safety,
+  cycle_dt, ik_solver)` / `(config, calls, ik_solver)`: null = Mode A.
+  `ReplayRunOptions::ik_solver`; `itu_replay --lockstep --mode numik` (only with
+  ITU_BUILD_NUMIK; `--realtime --mode numik` is refused — live Mode N is P6 proper).
+  `on_new_session` keeps the IK seed (last commanded pose).
+- E2E: `run_reference.py --mode numik`, `run_e2e.py --mode numik` (ubp.yaml,
+  `compare.py --tol 1e-6`; stage / estopped / ramping / source_lost exact); ctest
+  `e2e.numik.{arm_circle,tpose,hands_wave,conf_dropout,gap,operator,nan_frame,align_fail}`
+  when ITU_BUILD_NUMIK (the Python interpreter then also needs `mujoco`, same version
+  as the SDK — 3.9.0 here). Max differences seen: ≤ 1.44e-15 (arm_circle, tpose,
+  hands_wave), ≤ 1.13e-12 (others), mean_conf exact; never byte-identical (DLS linear
+  solve: LAPACK vs Eigen).
+- Tests: `tests/test_teleop_step_numik.py`; `ControlPipelineNumik.*` (fake solver, no
+  MuJoCo) and `RobotModelSeed.*` (real model, ITU_HAVE_NUMIK) in
+  `tests/test_control_pipeline_numik.cpp`.
+- Not done: Mode N in `AppRunner` / `itu_teleop` (live), hand/wrist/neck joints (the
+  IK drives 4 joints per arm only; the other safe_pose joints are never commanded in
+  Mode N). **Robot use requires hw-safety-reviewer + bench → canary.**

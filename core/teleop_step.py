@@ -8,6 +8,14 @@ passes ``now`` and the resolved gravity-up vector.
 
 ``tests/test_teleop_step.py`` pins this against a per-stage golden dumped from
 the pre-refactor loop body (tests/tools/dump_prerefactor_stages.py).
+
+Mode N (``mode="numik"``, APP_LOOP_AND_IPC.md D6 / P6) is ``app/sim_teleop.py
+--ik numeric`` plus safety: keypoint smoothing -> torso alignment -> per-arm
+numerical IK (core.robot_model / core.numik, no calibration) -> non-finite
+check (``nan_hold``) -> filter -> ``safety.update``. sim_teleop couples the
+IK warm start to the filter by writing the FILTERED angles back to qpos; here
+that coupling is explicit: before each frame's IK every arm joint's qpos is set
+to the last filtered command (model ``qpos0`` for joints never commanded).
 """
 
 from __future__ import annotations
@@ -148,8 +156,16 @@ class StepResult:
     calibration_done: Calibration | None = None
 
 
+_IK_SIDES = ("right", "left")  # solve order (app/sim_teleop.py::_SIDES)
+
+
+def _canonical(joint: str) -> str:
+    return joint[:-6] if joint.endswith("_joint") else joint
+
+
 class TeleopStep:
-    """Mode A (analytic). Deterministic: no clock reads, no I/O.
+    """Mode A (analytic, default) or Mode N (``mode="numik"``). Deterministic:
+    no clock reads, no I/O.
 
     Owns the safety calls: ``on_frame`` calls ``safety.update`` (stage ``cmd``)
     or ``safety.note_alive`` (every other stage) itself. The caller still runs
@@ -160,6 +176,15 @@ class TeleopStep:
     stages ``calib``, ``cmd`` and ``retarget_err``; ``no_body``, ``align_err``,
     ``nan_hold`` (non-finite joint targets) and no frame at all are not. ``start(now)`` sets the "time of start" the
     rule counts from (default 0.0, the lockstep virtual clock origin).
+
+    Mode N: no calibration (direction-based IK), so the stages are ``no_body``,
+    ``align_err``, ``nan_hold`` (a non-finite shoulder/elbow/wrist keypoint of
+    either arm, checked BEFORE the solver so MuJoCo never sees NaN, or a
+    non-finite IK result), ``retarget_err`` (no arm solvable: keypoint missing /
+    all-zero or a degenerate direction) and ``cmd``. The DLS IK never fails on
+    finite input: on non-convergence it returns its last iterate clamped to the
+    joint limits (core/numik.py), which is forwarded like any other result.
+    ``robot_model`` (tests) replaces the one built from ``cfg["robot"]``.
     """
 
     def __init__(
@@ -167,7 +192,12 @@ class TeleopStep:
         cfg: dict[str, Any],
         safety: SafetyLayer,
         cycle_dt: float | None = None,
+        mode: Literal["analytic", "numik"] = "analytic",
+        robot_model: Any = None,
     ) -> None:
+        if mode not in ("analytic", "numik"):
+            raise ValueError(f"mode must be 'analytic' or 'numik', got {mode!r}")
+        self.mode = mode
         self._cfg = cfg
         self._safety = safety
         self.cycle_dt = (
@@ -209,6 +239,16 @@ class TeleopStep:
         self.target_calib_frames = int(cfg["retarget"].get("calibration_frames", 30))
         self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
         self.calibration: Calibration | None = None
+
+        # Mode N: robot model + IK warm-start seed (= last filtered command).
+        self._rm: Any = None
+        self.ik_seed: dict[str, float] = {}
+        if mode == "numik":
+            if robot_model is None:
+                from core.robot_model import RobotModel  # needs mujoco
+
+                robot_model = RobotModel(dict(cfg["robot"]))
+            self._rm = robot_model
 
     def start(self, now: float) -> None:
         """Start the D8 source-loss timer at ``now`` (call when frames may flow)."""
@@ -283,6 +323,9 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
+        if self._rm is not None:
+            return self._numik_frame(frame, aligned, now, mean_conf)
+
         calibration_done: Calibration | None = None
         if self.calibration is None:
             self._collector.push(aligned)
@@ -356,3 +399,70 @@ class TeleopStep:
             "cmd", joint_targets, cmd, mean_conf,
             smoothed=frame, aligned=aligned, calibration_done=calibration_done,
         )
+
+    # ------------------------------------------------------------------ Mode N
+    def _seed_ik(self) -> None:
+        """Warm start: every IK joint's qpos = last filtered value (canonical
+        name), else the model's qpos0; then mj_forward (sim_teleop's write-back
+        + mj_forward, made explicit). Discards whatever an earlier solve left."""
+        import mujoco
+
+        rm = self._rm
+        for arm in rm.arms.values():
+            for name, adr in zip(arm.ik.joint_names, arm.ik.qadr):
+                v = self.ik_seed.get(_canonical(name))
+                rm.data.qpos[adr] = float(rm.model.qpos0[adr]) if v is None else float(v)
+        mujoco.mj_forward(rm.model, rm.data)
+
+    def _numik_frame(
+        self, frame: SkeletonFrame, aligned: AlignedFrame, now: float, mean_conf: float
+    ) -> StepResult:
+        safety = self._safety
+        kp = aligned.keypoints
+        arms: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+        finite = True
+        for side in _IK_SIDES:
+            if side not in self._rm.arms:
+                continue
+            pts = [kp.get(f"{side}_{n}") for n in ("shoulder", "elbow", "wrist")]
+            if any(p is None for p in pts):
+                continue
+            vs = [np.asarray(p, dtype=np.float64) for p in pts]
+            if not all(bool(np.all(np.isfinite(v))) for v in vs):
+                finite = False
+                continue
+            # app/sim_teleop.py::_valid: an all-zero keypoint is "missing".
+            if any(float(np.linalg.norm(v)) < 1e-6 for v in vs):
+                continue
+            arms.append((side, vs[0], vs[1], vs[2]))
+
+        joint_targets: dict[str, float] = {}
+        if finite:
+            self._seed_ik()
+            for side, sh, el, wr in arms:
+                sol = self._rm.solve_arm(side, sh, el, wr)
+                if sol:
+                    for n, val in sol.items():
+                        joint_targets[_canonical(n)] = val
+            finite = all(math.isfinite(v) for v in joint_targets.values())
+
+        if not finite:
+            # Same rule as Mode A: unusable frame, note_alive only (D8 applies).
+            log.warning("non-finite IK input/target; frame not used (nan_hold)")
+            safety.note_alive()
+            return StepResult("nan_hold", None, None, mean_conf, smoothed=frame, aligned=aligned)
+
+        if not joint_targets:
+            log.warning("numik skipped frame: no arm solvable")
+            safety.note_alive()
+            self._last_usable_t = now
+            return StepResult(
+                "retarget_err", None, None, mean_conf, smoothed=frame, aligned=aligned
+            )
+
+        cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
+        safety.update(cmd, mean_confidence=mean_conf)
+        self._last_filtered = cmd
+        self._last_usable_t = now
+        self.ik_seed.update(cmd.positions)  # next frame warm-starts from the filtered pose
+        return StepResult("cmd", joint_targets, cmd, mean_conf, smoothed=frame, aligned=aligned)

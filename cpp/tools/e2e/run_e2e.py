@@ -12,6 +12,13 @@ differences actually seen and whether the two files are byte-identical.
 
     python cpp/tools/e2e/run_e2e.py --itu-replay cpp/build/ninja-release/itu_replay.exe
         [--fixture arm_circle ...] [--suite fixtures|variants|all] [--work-dir DIR]
+        [--mode numik]
+
+``--mode numik`` (Mode N, itu_replay built with ITU_BUILD_NUMIK) runs each
+fixture on ubp.yaml (default.yaml has no ``robot:`` section) with
+``--mode numik`` on both sides and compares joint values at 1e-6 (iterative
+DLS, golden tolerance; §3.5) — stage / estopped / ramping / source_lost stay
+exact. ``--suite`` does not apply to it.
 
 Exit 0 when every case passes, 1 on any failure, 2 on usage errors. Used by
 ctest (cpp/tests/CMakeLists.txt, tests e2e_*). Does not change run_reference.py
@@ -41,6 +48,10 @@ FIXTURES = {
 # default.yaml = the §3.2 reference config; ubp.yaml additionally exercises
 # output_gain, keypoint_smoother params, a config gravity_up and 14-DOF safe_pose.
 CONFIGS = ("default", "ubp")
+# Mode N subset (ctest e2e.numik.<fixture>); needs config.robot -> ubp only.
+NUMIK_FIXTURES = ("arm_circle", "tpose", "hands_wave", "conf_dropout", "gap", "operator",
+                  "nan_frame", "align_fail")
+NUMIK_TOL = 1e-6
 
 
 @dataclass
@@ -49,10 +60,15 @@ class Case:
     fixture: str
     config: str
     flags: list[str] = field(default_factory=list)
+    tol: float = 1e-9  # compare.py --tol (joint values)
 
 
 def fixture_cases(fixtures: list[str]) -> list[Case]:
     return [Case(f"{f}@{c}", f, c) for f in fixtures for c in CONFIGS]
+
+
+def numik_cases(fixtures: list[str]) -> list[Case]:
+    return [Case(f"{f}@ubp+numik", f, "ubp", ["--mode", "numik"], NUMIK_TOL) for f in fixtures]
 
 
 VARIANT_CASES = [
@@ -119,7 +135,7 @@ def run_case(case: Case, itu_replay: Path, work: Path) -> bool:
         if p.returncode != 0:
             print(f"FAIL {case.name}: {what} exit {p.returncode}\n{p.stdout}{p.stderr}")
             return False
-    p = run([sys.executable, str(HERE / "compare.py"), str(ref), str(cpp)])
+    p = run([sys.executable, str(HERE / "compare.py"), str(ref), str(cpp), "--tol", repr(case.tol)])
     report = (p.stdout + p.stderr).strip()
     a, b = load(ref), load(cpp)
     d = max_diffs(a, b)
@@ -144,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fixture", action="append", choices=sorted(FIXTURES))
     ap.add_argument("--suite", choices=("fixtures", "variants", "all"), default=None)
     ap.add_argument("--work-dir", type=Path, default=None)
+    ap.add_argument("--mode", choices=("analytic", "numik"), default="analytic")
     args = ap.parse_args(argv)
     if not args.itu_replay.is_file():
         print(f"error: itu_replay not found: {args.itu_replay}", file=sys.stderr)
@@ -157,10 +174,13 @@ def main(argv: list[str] | None = None) -> int:
 
     cases: list[Case] = []
     suite = args.suite or ("fixtures" if args.fixture else "all")
-    if suite in ("fixtures", "all"):
-        cases += fixture_cases(args.fixture or list(FIXTURES))
-    if suite in ("variants", "all"):
-        cases += VARIANT_CASES
+    if args.mode == "numik":
+        cases += numik_cases(args.fixture or list(NUMIK_FIXTURES))
+    else:
+        if suite in ("fixtures", "all"):
+            cases += fixture_cases(args.fixture or list(FIXTURES))
+        if suite in ("variants", "all"):
+            cases += VARIANT_CASES
 
     with tempfile.TemporaryDirectory(prefix="itu_e2e_") as tmp:
         work = args.work_dir or Path(tmp)

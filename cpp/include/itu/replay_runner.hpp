@@ -3,7 +3,7 @@
 //
 //   SafetyLayer(CapturePublisher, build_safety_config(...) with
 //               watchdog_thread=false, ScriptedHotkey | null, clock=vclock)
-//   ControlPipeline(cfg, safety, cycle_dt); safety.start(); pipeline.start(0)
+//   ControlPipeline(cfg, safety, cycle_dt[, ik_solver]); safety.start(); pipeline.start(0)
 //   LockstepDriver::run(items) -> one E2ERecord per replay item; safety.stop()
 //
 // Hotkey: with deadman/estop/reset events in the replay, or deadman_script, a
@@ -11,6 +11,7 @@
 // and allow_without_deadman=true (main.py without --deadman).
 #pragma once
 
+#include "itu/arm_ik_solver.hpp"
 #include "itu/replay_source.hpp"
 #include "itu/types.hpp"
 
@@ -45,6 +46,9 @@ struct ReplayRunOptions {
   // When set, receives the wall time (s) of every ControlPipeline::on_frame call
   // (pipeline + its safety.update / note_alive) — the perf baseline (§7 P4.4).
   std::vector<double>* frame_step_seconds = nullptr;
+  // Mode N (--mode numik): the IK solver (RobotModel, itu_numik); null = Mode A.
+  // Not owned; must outlive the run.
+  ArmIkSolver* ik_solver = nullptr;
 };
 
 // Runs the whole replay in lockstep. Throws std::runtime_error /

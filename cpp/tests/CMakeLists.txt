@@ -35,6 +35,7 @@ if(ITU_BUILD_APPS)
     test_lockstep_driver.cpp
     test_ipc_protocol.cpp
     test_control_pipeline.cpp
+    test_control_pipeline_numik.cpp
     test_app_runner.cpp
     test_ipc_faults.cpp
     test_fault_safety.cpp
@@ -137,6 +138,15 @@ if(ITU_BUILD_APPS)
       add_test(NAME e2e.variants
                COMMAND "${ITU_E2E_PYTHON}" "${_itu_e2e_runner}"
                        --itu-replay "$<TARGET_FILE:itu_replay>" --suite variants)
+      # Mode N (numik + safety): ubp.yaml, joints at 1e-6 (iterative DLS), stage /
+      # estopped / ramping / source_lost exact. The Python side needs mujoco.
+      if(ITU_BUILD_NUMIK)
+        foreach(fx arm_circle tpose hands_wave conf_dropout gap operator nan_frame align_fail)
+          add_test(NAME e2e.numik.${fx}
+                   COMMAND "${ITU_E2E_PYTHON}" "${_itu_e2e_runner}"
+                           --itu-replay "$<TARGET_FILE:itu_replay>" --mode numik --fixture ${fx})
+        endforeach()
+      endif()
       # P4.5: real Ctrl+C (CTRL_BREAK_EVENT / SIGINT) at a random time x20 ->
       # exit 0, no E-stop logged, exit <= 1 s after the signal. Stdlib only.
       add_test(NAME app.signal_shutdown

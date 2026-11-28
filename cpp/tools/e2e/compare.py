@@ -6,6 +6,8 @@ Rules (APP_LOOP_AND_IPC.md §3.5, Mode A):
   * raw: |wrap_pi(a - b)| <= tol (1e-9);
   * filtered, sent: |a - b| <= tol, NO wrap (a 2*pi difference is a real divergence);
   * mean_conf: |a - b| <= 1e-12.
+Mode N (numik) runs with ``--tol 1e-6`` (iterative DLS, §3.5); everything else
+above stays as is (run_e2e.py --mode numik passes it).
 On failure prints the first divergence (i, stage, field, joint, both values) and
 the previous 3 records.
 

@@ -13,8 +13,19 @@
 // Source loss (D8, §5.5): call on_source_timeout(now) on every tick (lockstep)
 // or control wake-up (live). Usable frames = stages Calib, Cmd, RetargetErr;
 // NoBody, AlignErr, NanHold and no frame at all are not.
+//
+// Mode N (numik, D6 / P6): constructed with an ArmIkSolver (RobotModel when
+// ITU_BUILD_NUMIK). Mirrors TeleopStep(mode="numik"):
+//
+//   keypoint smoother -> align_to_torso -> [non-finite arm keypoint -> nan_hold]
+//   -> solver.set_seed(last filtered) -> solve_arm right, left
+//   -> [non-finite -> nan_hold] [none solved -> retarget_err]
+//   -> FilterAndLimiter -> safety.update; seed <- filtered
+//
+// No calibration, no output_gain (app/sim_teleop.py --ik numeric). D8 unchanged.
 #pragma once
 
+#include "itu/arm_ik_solver.hpp"
 #include "itu/filter.hpp"
 #include "itu/retarget.hpp"
 #include "itu/safety.hpp"
@@ -107,10 +118,13 @@ double numpy_mean_confidence(const SkeletonFrame& frame);
 
 class ControlPipeline {
  public:
-  // Mode A only (D6). The SafetyLayer / SafetyCalls must outlive the pipeline.
+  // Mode A when ik_solver is null, Mode N (numik) otherwise (D6). The
+  // SafetyLayer / SafetyCalls and the solver must outlive the pipeline.
   ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
-                  std::optional<double> cycle_dt = std::nullopt);
-  ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety);
+                  std::optional<double> cycle_dt = std::nullopt,
+                  ArmIkSolver* ik_solver = nullptr);
+  ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety,
+                  ArmIkSolver* ik_solver = nullptr);
 
   // Starts the D8 timer at `now` (default origin 0.0 = lockstep clock origin).
   void start(double now) { last_usable_t_ = now; }
@@ -138,8 +152,15 @@ class ControlPipeline {
   const std::optional<Calibration>& calibration() const { return calibration_; }
   const ControlPipelineConfig& config() const { return cfg_; }
   double cycle_dt() const { return cfg_.cycle_dt; }
+  bool numik() const { return ik_ != nullptr; }
+  // Mode N warm-start seed: union of every filtered command so far (canonical
+  // joint names); handed to ArmIkSolver::set_seed before each frame's IK.
+  const JointMap& ik_seed() const { return ik_seed_; }
 
  private:
+  StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
+                         StepResult res);
+
   ControlPipelineConfig cfg_;
   std::unique_ptr<SafetyLayerCalls> owned_calls_;
   SafetyCalls* safety_;
@@ -149,6 +170,8 @@ class ControlPipeline {
   std::optional<Calibration> calibration_;
   double last_usable_t_ = 0.0;
   std::optional<JointCommand> last_filtered_;
+  ArmIkSolver* ik_ = nullptr;
+  JointMap ik_seed_;
 };
 
 }  // namespace itu

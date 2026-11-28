@@ -6,7 +6,7 @@ that records every ``set_target``. Running it twice gives byte-identical output.
 
     python cpp/tools/e2e/run_reference.py --config config/default.yaml \\
         --replay tests/fixtures/arm_circle.jsonl --out build/e2e/arm_circle.ref.jsonl \\
-        --mode analytic --publisher-kind mock [--deadman-script] [--feedback zeros] \\
+        --mode analytic|numik --publisher-kind mock [--deadman-script] [--feedback zeros] \\
         [--proc-delay 0.0]
 
 Output: one JSON object per replay item (frame, event or gap), §3.4 schema plus
@@ -26,6 +26,8 @@ are key-sorted; non-finite numbers are written as null. Floats use Python repr
 Hotkey: with deadman/estop/reset events in the replay, or ``--deadman-script``,
 a ScriptedHotkey is used and ``allow_without_deadman=False``; otherwise no
 hotkey and ``allow_without_deadman=True`` (main.py without ``--deadman``).
+``--mode numik`` = TeleopStep Mode N (needs mujoco and a ``robot:`` config
+section, e.g. config/ubp.yaml; model_path is resolved against the cwd).
 Imports only core/*, app.main-free builders in core.teleop_step, and this dir.
 """
 
@@ -99,6 +101,7 @@ def run_reference(
     deadman_script: bool = False,
     proc_delay: float = 0.0,
     on_tick: Callable[[float, StepResult | None, dict[str, Any]], None] | None = None,
+    mode: str = "analytic",
 ) -> list[dict[str, Any]]:
     """Records per item (see module doc). ``on_tick(t, on_source_timeout result,
     safety.debug_state())`` is called after every tick's D8 call (tests only)."""
@@ -121,7 +124,7 @@ def run_reference(
     vclock = replay_io.VirtualClock(0.0)
     pub = replay_io.CapturePublisher(fb)
     safety = SafetyLayer(publisher=pub, config=safety_cfg, hotkey=hotkey, clock=vclock.now)
-    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt)
+    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt, mode=mode)
     gravity_cfg_v = cfg.get("tracker", {}).get("realsense", {}).get("gravity_up")
     gravity_cfg = np.asarray(gravity_cfg_v, dtype=np.float64) if gravity_cfg_v else None
     adapter = _StepAdapter(
@@ -181,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--replay", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--mode", choices=("analytic",), default="analytic")
+    ap.add_argument("--mode", choices=("analytic", "numik"), default="analytic")
     ap.add_argument("--publisher-kind", default="mock")
     ap.add_argument("--feedback", choices=("none", "zeros"), default="none")
     ap.add_argument("--deadman-script", action="store_true")
@@ -193,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         records = run_reference(
             args.config, args.replay, args.publisher_kind,
             None if args.feedback == "none" else args.feedback,
-            args.deadman_script, args.proc_delay,
+            args.deadman_script, args.proc_delay, mode=args.mode,
         )
     except replay_io.ReplayError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -82,6 +82,13 @@ OneEuroParams one_euro_params(const YAML::Node& n, OneEuroParams dflt, bool requ
   return p;
 }
 
+std::string canonical_joint(const std::string& n) {
+  const std::string suffix = "_joint";
+  if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0)
+    return n.substr(0, n.size() - suffix.size());
+  return n;
+}
+
 bool all_finite(const JointMap& m) {
   for (const auto& [j, v] : m)
     if (!std::isfinite(v)) return false;
@@ -295,20 +302,23 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
 
 // ------------------------------------------------------------------ pipeline
 ControlPipeline::ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
-                                 std::optional<double> cycle_dt)
+                                 std::optional<double> cycle_dt, ArmIkSolver* ik_solver)
     : cfg_(ControlPipelineConfig::from_yaml(cfg, cycle_dt)),
       owned_calls_(std::make_unique<SafetyLayerCalls>(safety)),
       safety_(owned_calls_.get()),
       smoother_(cfg_.keypoint_smoother),
       filter_(cfg_.one_euro, cfg_.limiter),
-      collector_(cfg_.calibration_frames) {}
+      collector_(cfg_.calibration_frames),
+      ik_(ik_solver) {}
 
-ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety)
+ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety,
+                                 ArmIkSolver* ik_solver)
     : cfg_(std::move(config)),
       safety_(&safety),
       smoother_(cfg_.keypoint_smoother),
       filter_(cfg_.one_euro, cfg_.limiter),
-      collector_(cfg_.calibration_frames) {
+      collector_(cfg_.calibration_frames),
+      ik_(ik_solver) {
   if (!(std::isfinite(cfg_.source_timeout_s) && cfg_.source_timeout_s > 0.0) ||
       !(std::isfinite(cfg_.source_estop_s) && cfg_.source_estop_s >= cfg_.source_timeout_s))
     throw std::invalid_argument("ControlPipeline: invalid source_timeout_s / source_estop_s");
@@ -385,6 +395,8 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
+  if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res));
+
   if (!calibration_) {
     collector_.push(aligned);
     if (collector_.ready()) {
@@ -445,6 +457,70 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   safety_->update(cmd, res.mean_confidence);
   last_filtered_ = cmd;
   last_usable_t_ = now;
+  res.stage = StepResult::Stage::Cmd;
+  res.raw = std::move(targets);
+  res.filtered = std::move(cmd);
+  return res;
+}
+
+// Mode N (mirror of TeleopStep._numik_frame).
+StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned,
+                                        double now, StepResult res) {
+  struct ArmPoints {
+    const char* side;
+    Eigen::Vector3d sh, el, wr;
+  };
+  std::vector<ArmPoints> arms;
+  bool finite = true;
+  for (const char* side : {"right", "left"}) {  // app/sim_teleop.py::_SIDES order
+    if (!ik_->has_arm(side)) continue;
+    const std::string s(side);
+    const auto sh = aligned.keypoints.find(s + "_shoulder");
+    const auto el = aligned.keypoints.find(s + "_elbow");
+    const auto wr = aligned.keypoints.find(s + "_wrist");
+    const auto end = aligned.keypoints.end();
+    if (sh == end || el == end || wr == end) continue;
+    if (!sh->second.allFinite() || !el->second.allFinite() || !wr->second.allFinite()) {
+      finite = false;  // checked BEFORE the solver: MuJoCo never sees NaN
+      continue;
+    }
+    // app/sim_teleop.py::_valid: an all-zero keypoint is "missing".
+    if (sh->second.norm() < 1e-6 || el->second.norm() < 1e-6 || wr->second.norm() < 1e-6)
+      continue;
+    arms.push_back({side, sh->second, el->second, wr->second});
+  }
+
+  JointMap targets;
+  if (finite) {
+    ik_->set_seed(ik_seed_);  // warm start = last filtered command (explicit coupling)
+    for (const auto& a : arms) {
+      const auto sol = ik_->solve_arm(a.side, a.sh, a.el, a.wr);
+      if (!sol) continue;  // degenerate direction: this arm is skipped
+      for (const auto& [n, v] : *sol) targets[canonical_joint(n)] = v;
+    }
+    finite = all_finite(targets);
+  }
+
+  if (!finite) {
+    // Same rule as Mode A: unusable frame, note_alive only (D8 applies).
+    log_message(LogLevel::Warn, "non-finite IK input/target; frame not used (nan_hold)");
+    safety_->note_alive();
+    res.stage = StepResult::Stage::NanHold;
+    return res;
+  }
+  if (targets.empty()) {
+    log_message(LogLevel::Warn, "numik skipped frame: no arm solvable");
+    safety_->note_alive();
+    last_usable_t_ = now;
+    res.stage = StepResult::Stage::RetargetErr;
+    return res;
+  }
+
+  JointCommand cmd = filter_(targets, now, frame.timestamp);
+  safety_->update(cmd, res.mean_confidence);
+  last_filtered_ = cmd;
+  last_usable_t_ = now;
+  for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // next frame warm-starts here
   res.stage = StepResult::Stage::Cmd;
   res.raw = std::move(targets);
   res.filtered = std::move(cmd);

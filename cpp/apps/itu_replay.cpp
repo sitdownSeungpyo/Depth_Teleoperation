@@ -3,8 +3,12 @@
 //
 //   itu_replay --lockstep --config config/default.yaml \
 //       --replay tests/fixtures/arm_circle.jsonl --out build/e2e/arm_circle.cpp.jsonl \
-//       [--mode analytic] [--publisher-kind mock] [--feedback none|zeros] \
+//       [--mode analytic|numik] [--publisher-kind mock] [--feedback none|zeros] \
 //       [--deadman-script] [--proc-delay 0.0] [--log-level ERROR]
+//
+//   --mode numik (lockstep only, ITU_BUILD_NUMIK): ControlPipeline Mode N with a
+//   RobotModel built from the config's robot: section (e.g. config/ubp.yaml;
+//   robot.model_path relative to the cwd, like run_reference.py).
 //
 // Compare the lockstep output with `python cpp/tools/e2e/compare.py ref.jsonl cpp.jsonl`.
 //
@@ -75,6 +79,7 @@
 #include "itu/udp_publisher.hpp"
 #ifdef ITU_HAVE_NUMIK
 #include "itu/mujoco_publisher.hpp"
+#include "itu/robot_model.hpp"
 #endif
 
 #ifdef _WIN32
@@ -102,7 +107,7 @@ namespace {
 
 void usage(std::ostream& o) {
   o << "usage: itu_replay [--lockstep] --config CFG --replay REPLAY.jsonl --out OUT.jsonl\n"
-       "                  [--mode analytic] [--publisher-kind KIND] [--feedback none|zeros]\n"
+       "                  [--mode analytic|numik] [--publisher-kind KIND] [--feedback none|zeros]\n"
        "                  [--deadman-script] [--proc-delay S] [--log-level DEBUG|INFO|WARNING|ERROR]\n"
        "       itu_replay --realtime --config CFG --replay REPLAY.jsonl\n"
        "                  [--publisher mock|udp|mujoco] [--udp-host H] [--udp-port P]\n"
@@ -471,8 +476,19 @@ int main(int argc, char** argv) {
   }
   itu::LogLevel min_level{};
   const bool ipc_source = ra.source == "ipc";
-  bool bad = config.empty() || (replay.empty() && !ipc_source) || mode != "analytic" ||
+  bool bad = config.empty() || (replay.empty() && !ipc_source) ||
+             (mode != "analytic" && mode != "numik") ||
              (feedback != "none" && feedback != "zeros") || !parse_level(log_level, min_level);
+  if (mode == "numik") {
+#ifndef ITU_HAVE_NUMIK
+    std::cerr << "itu_replay: --mode numik needs ITU_BUILD_NUMIK\n";
+    bad = true;
+#endif
+    if (realtime) {
+      std::cerr << "itu_replay: --mode numik is lockstep-only (live Mode N is P6)\n";
+      bad = true;
+    }
+  }
   if (realtime) {
     if (lockstep_flag || lockstep_only) {
       std::cerr << "itu_replay: --lockstep/--out/--publisher-kind/--feedback/--proc-delay are "
@@ -552,6 +568,13 @@ int main(int argc, char** argv) {
 
     std::vector<itu::E2ERecord> records;
     try {
+#ifdef ITU_HAVE_NUMIK
+      std::unique_ptr<itu::RobotModel> robot;
+      if (mode == "numik") {
+        robot = std::make_unique<itu::RobotModel>(itu::robot_config_from_yaml(cfg["robot"]));
+        opt.ik_solver = robot.get();
+      }
+#endif
       records = itu::run_lockstep_replay(cfg, data, opt);
     } catch (const std::invalid_argument& e) {
       std::cerr << "error: " << e.what() << "\n";

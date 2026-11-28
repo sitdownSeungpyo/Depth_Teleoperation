@@ -158,7 +158,7 @@ std::vector<E2ERecord> run_lockstep_replay(const YAML::Node& cfg, const ReplayDa
   VirtualClock vclock;
   CapturePublisher pub(vclock.fn(), feedback);
   SafetyLayer safety(&pub, scfg, hotkey.get(), vclock.fn());
-  ControlPipeline pipeline(cfg, safety, cycle_dt);
+  ControlPipeline pipeline(cfg, safety, cycle_dt, opt.ik_solver);
   PipelineStep step(pipeline, config_gravity_up(cfg), opt.frame_step_seconds);
   LockstepDriver driver(vclock, safety, step, hotkey.get(), {cycle_dt, opt.proc_delay});
 
