@@ -238,3 +238,95 @@ def test_crop_size_hysteresis_and_per_side_video_landmarkers() -> None:
     be.detect(img, 76, {"left": (0.5, 0.5)}, hand_scale_px={"left": 130.0})  # +30 %: change
     assert [c[2] for c in _crop_calls(be)] == [240, 240, 312]
     assert be._crop_landmarkers["left"].timestamps == [10, 43, 76]
+
+
+# ------------------------------------------------------------ palm-orientation smoothing
+def _rot(axis: np.ndarray, a: float) -> np.ndarray:
+    k = np.asarray(axis, float) / np.linalg.norm(axis)
+    kk = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + np.sin(a) * kk + (1 - np.cos(a)) * (kk @ kk)
+
+
+def _hand_at(rot: np.ndarray, side: str = "left", wrist_px: tuple[float, float] = (500.0, 400.0),
+             img_rot: np.ndarray | None = None, source: str = "") -> HandDetection:
+    lm = {i: rot @ v for i, v in _PALM.items()}
+    ir = rot if img_rot is None else img_rot
+    img = np.zeros((21, 2))
+    for i, v in _PALM.items():
+        img[i] = np.asarray(wrist_px) + 1000.0 * (ir @ v)[:2]  # orthographic projection
+    return HandDetection(side=side, landmarks=lm, confidence=0.9, image_px=img, source=source)
+
+
+def _palm(rot: np.ndarray) -> np.ndarray:
+    """Palm frame of the test hand rotated by ``rot``."""
+    return hand_rotation({i: rot @ v for i, v in _PALM.items()})
+
+
+@pytest.mark.parametrize("axis", [(0.3, 0.8, 0.5), (0, 0, 1.0), (1.0, 0, 0), (0, 1.0, 0)])
+def test_orientation_smoothing_lag_at_3_rad_s(axis: tuple[float, float, float]) -> None:
+    be = MediaPipeHandBackend("unused.task")
+    omega = 3.0
+    for k in range(150):
+        r = _rot(np.array(axis), omega * k / 30)
+        meas = _hand_at(r)
+        (d,) = be._smooth([meas], 33 * k)
+    lag_ms = rotation_angle(hand_rotation(d.landmarks), hand_rotation(meas.landmarks)) / omega * 1000
+    assert lag_ms <= 50.0, lag_ms
+
+
+def test_orientation_smoothing_removes_3d_jitter_the_image_does_not_show() -> None:
+    rng = np.random.default_rng(0)
+    raw_be, be = MediaPipeHandBackend("unused.task"), MediaPipeHandBackend("unused.task")
+    raw_be.smooth = False
+    rates = {"raw": [], "smooth": []}
+    prev: dict = {}
+    for k in range(300):
+        jitter = _rot(rng.normal(size=3), np.radians(rng.normal(0, 8.0)))  # 3D-only noise
+        det = _hand_at(jitter, img_rot=np.eye(3))                            # stable 2D image
+        for name, b in (("raw", raw_be), ("smooth", be)):
+            (o,) = b._smooth([det], 33 * k)
+            r = hand_rotation(o.landmarks)
+            if name in prev:
+                rates[name].append(rotation_angle(prev[name], r))
+            prev[name] = r
+    assert np.percentile(rates["smooth"], 95) < 0.3 * np.percentile(rates["raw"], 95)
+
+
+def test_orientation_smoothing_keeps_hand_shape_and_resets() -> None:
+    be = MediaPipeHandBackend("unused.task")
+    (a,) = be._smooth([_hand_at(np.eye(3))], 0)
+    (b,) = be._smooth([_hand_at(_rz(1.0))], 33)
+    # the smoothed hand lags the measurement but keeps every landmark distance
+    assert 0.0 < rotation_angle(hand_rotation(b.landmarks), _palm(_rz(1.0))) < 1.0
+    for i in _PALM:
+        assert np.linalg.norm(b.landmarks[i]) == pytest.approx(np.linalg.norm(_PALM[i]))
+    # a held hand re-emits the last SMOOTHED hand
+    (h,) = be._smooth([_hand_at(_rz(2.0), source="held")], 66)
+    assert h.source == "held" and np.allclose(h.landmarks[5], b.landmarks[5])
+    # another hand assigned to the side (wrist image jump > 1 hand size): reset, no smoothing
+    (c,) = be._smooth([_hand_at(_rz(2.5), wrist_px=(900.0, 400.0))], 99)
+    assert rotation_angle(hand_rotation(c.landmarks), _palm(_rz(2.5))) == pytest.approx(0.0, abs=1e-7)
+    # a gap longer than ORI_RESET_MS: reset
+    (e,) = be._smooth([_hand_at(_rz(0.5), wrist_px=(900.0, 400.0))], 99 + HB.ORI_RESET_MS + 1)
+    assert rotation_angle(hand_rotation(e.landmarks), _palm(_rz(0.5))) == pytest.approx(0.0, abs=1e-7)
+    # smoothing can be switched off
+    off = MediaPipeHandBackend("unused.task")
+    off.smooth = False
+    det = _hand_at(_rz(1.0))
+    assert off._smooth([det], 0) == [det]
+
+
+def test_palm_quality_and_edge_on_smoothing() -> None:
+    spread = {i: v for i, v in _PALM.items()}
+    assert HB._palm_quality(spread) == pytest.approx(1.0)  # spread ratio 0.81 >= 0.6
+    edge_on = {**spread, 5: np.array([0.004, -0.08, 0.0]), 17: np.array([-0.004, -0.078, 0.0])}
+    assert HB._palm_quality(edge_on) == pytest.approx(HB.ORI_SMOOTH_DEGEN_MIN)
+    # an edge-on palm is smoothed harder: after one 0.5 rad step it moves less
+    def step(lm: dict) -> float:
+        be = MediaPipeHandBackend("unused.task")
+        d0 = HandDetection("left", lm, 0.9)
+        be._smooth([d0], 0)
+        d1 = HandDetection("left", {i: _rz(0.5) @ v for i, v in lm.items()}, 0.9)
+        (o,) = be._smooth([d1], 33)
+        return rotation_angle(hand_rotation(lm), hand_rotation(o.landmarks))
+    assert step(edge_on) < step(spread)

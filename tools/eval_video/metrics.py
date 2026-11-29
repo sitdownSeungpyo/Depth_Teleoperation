@@ -54,6 +54,10 @@ CRITERIA: dict[str, dict[str, Any]] = {
                     "sent velocity (rad/s)",
             "max_ratio": 1.2, "max_velocity": 3.0},
     "A9": {"desc": "per-joint limit saturation fraction", "max": 0.10},
+    "A11": {"desc": "commanded (sent) FK wrist speed / (operator wrist speed scaled to the robot + "
+                    "0.05 m/s) p95, and FK forearm direction error on every cmd frame incl. "
+                    "limit-saturated ones, per mode",
+            "max_ratio_p95": 1.5, "max_forearm_err_deg": 30.0},
     "A10": {"desc": "operator hand-frame orientation turn rate p95 (hand wrist / index MCP / pinky "
                     "MCP), rad/frame at 30 fps (scaled by fps/30 for other rates)",
             "max_rad_per_frame_30fps": 0.35},
@@ -355,6 +359,106 @@ def at_limit(q: Mapping[str, float], limits: Mapping[str, tuple[float, float]], 
     return False
 
 
+# ------------------------------------------------------------------ lag-tolerant (decision 8)
+Vec = Any  # np.ndarray (3,) or None
+
+
+def lag_tolerant_errors(robot: Sequence[Vec], op: Sequence[Vec], max_delay: int) -> list[float | None]:
+    """Per frame k: min over d in [0, max_delay] of the angle (deg) between the
+    robot direction at k and the operator direction at k - d (frames where
+    either is missing are skipped; None if no delay matches)."""
+    out: list[float | None] = []
+    for k, r in enumerate(robot):
+        if r is None:
+            out.append(None)
+            continue
+        best = None
+        for d in range(0, max_delay + 1):
+            if k - d < 0 or op[k - d] is None:
+                continue
+            e = angle_deg(r, op[k - d])
+            if math.isfinite(e) and (best is None or e < best):
+                best = e
+        out.append(best)
+    return out
+
+
+def best_delay(robot: Sequence[Vec], op: Sequence[Vec], max_delay: int,
+               min_motion_deg: float = 2.0) -> int | None:
+    """Delay (frames) maximising the mean cosine between robot[k] and op[k - d]
+    -- the cross-correlation peak of the two unit-direction sequences. None when
+    the operator direction never moves more than ``min_motion_deg`` from its
+    first value (no motion -> no defined lag)."""
+    ops = [o for o in op if o is not None]
+    if not ops or max(angle_deg(ops[0], o) for o in ops) < min_motion_deg:
+        return None
+    best_d, best_c = None, -math.inf
+    for d in range(0, max_delay + 1):
+        cs = []
+        for k in range(d, len(robot)):
+            r, o = robot[k], op[k - d]
+            if r is None or o is None:
+                continue
+            nr, no = float(np.linalg.norm(r)), float(np.linalg.norm(o))
+            if nr > 1e-9 and no > 1e-9:
+                cs.append(float(np.dot(r, o)) / (nr * no))
+        if cs and float(np.mean(cs)) > best_c:
+            best_d, best_c = d, float(np.mean(cs))
+    return best_d
+
+
+def speed_check(
+    robot_w: Sequence[Vec], op_w: Sequence[Vec], bound: Sequence[float | None], dt: float,
+    max_delay: int, factor: float = 1.5, slack: float = 0.05, cos_min: float = 0.7,
+) -> dict[str, list[float]]:
+    """Wrist-speed check (decision 8). Per frame k >= 1 with robot wrist positions
+    at k-1 and k (relative to the robot shoulder, same frame as ``op_w``), robot
+    speed v and operator speed reference
+
+      v_ref = max over d in [0, max_delay] of the operator wrist speed at k - d
+              (the best-matching delayed operator speed);
+      catching up (not penalised): the robot wrist moves toward the operator's
+              CURRENT wrist (cos >= cos_min between its displacement and
+              op_w[k] - robot_w[k-1], ending closer to it than it started) no
+              faster than ``bound[k]`` + slack, the
+              wrist speed the slew-limited joints can produce (FK Jacobian x
+              slew limit) -- such a frame's excess is 0 and ratio min(ratio, 1).
+
+    Returns lists: ``excess`` = v - (factor x v_ref + slack), ``ratio`` =
+    v / (v_ref + slack), and the zero-lag INFO versions ``excess0`` / ``ratio0``
+    (operator speed at k only, no catching-up allowance)."""
+    out: dict[str, list[float]] = {"excess": [], "ratio": [], "excess0": [], "ratio0": []}
+    for k in range(1, len(robot_w)):
+        r0, r1 = robot_w[k - 1], robot_w[k]
+        if r0 is None or r1 is None:
+            continue
+        v = float(np.linalg.norm(r1 - r0)) / dt
+        vops = []
+        for d in range(0, max_delay + 1):
+            j = k - d
+            if j - 1 >= 0 and op_w[j] is not None and op_w[j - 1] is not None:
+                vops.append(float(np.linalg.norm(op_w[j] - op_w[j - 1])) / dt)
+        if op_w[k] is not None and op_w[k - 1] is not None:
+            v0 = float(np.linalg.norm(op_w[k] - op_w[k - 1])) / dt
+            out["excess0"].append(v - (factor * v0 + slack))
+            out["ratio0"].append(v / (v0 + slack))
+        v_ref = max(vops) if vops else 0.0
+        e, ratio = v - (factor * v_ref + slack), v / (v_ref + slack)
+        if e > 0 or ratio > 1.0:
+            catching = False
+            if op_w[k] is not None and bound[k] is not None:
+                to_op, disp = op_w[k] - r0, r1 - r0
+                nt, nd = float(np.linalg.norm(to_op)), float(np.linalg.norm(disp))
+                catching = (nt > 1e-9 and nd > 1e-9 and float(np.dot(to_op, disp)) / (nt * nd) >= cos_min
+                            and float(np.linalg.norm(op_w[k] - r1)) < nt  # got closer, no overshoot
+                            and v <= bound[k] + slack)
+            if catching:
+                e, ratio = min(e, 0.0), min(ratio, 1.0)
+        out["excess"].append(e)
+        out["ratio"].append(ratio)
+    return out
+
+
 # ------------------------------------------------------------------ gate
 def _status(ok: bool | None) -> str:
     return NA if ok is None else (PASS if ok else FAIL)
@@ -370,7 +474,8 @@ def evaluate_gate(m: Mapping[str, Any], blocked: Mapping[str, str] | None = None
       max_velocity}} (INFO), a8b{mode: {groups: {arm: ratio, wrist: ratio}, max_velocity}}
       (a group absent from a mode -- numik has no wrist joints -- is not gated),
       a9{mode: max_fraction}, a10{p95_rad_per_frame, fps}, shoulder_frac
-      (operating-domain check). While A10 is not PASS, the wrist group of A8b
+      (operating-domain check), a11{mode: {ratio_p95, forearm_err_max_deg}}.
+      While A10 is not PASS, the wrist group of A8b
       is INVALID (counts as FAIL).
     ``blocked`` maps a criterion id to the evidence of a model limitation: a FAIL
     becomes BLOCKED (recorded with the reason); PASS stays PASS.
@@ -464,6 +569,17 @@ def evaluate_gate(m: Mapping[str, Any], blocked: Mapping[str, str] | None = None
         put("A10", a10_ok, a10, f"p95 x fps/30 <= {c['A10']['max_rad_per_frame_30fps']} rad/frame")
     else:
         put("A10", None, a10)
+    a11 = m.get("a11")
+    if a11:
+        put("A11", all(
+            v.get("ratio_p95") is not None and v["ratio_p95"] <= c["A11"]["max_ratio_p95"]
+            and v.get("forearm_err_max_deg") is not None
+            and v["forearm_err_max_deg"] <= c["A11"]["max_forearm_err_deg"]
+            for v in a11.values()), a11,
+            f"ratio p95 <= {c['A11']['max_ratio_p95']}, forearm err <= {c['A11']['max_forearm_err_deg']} deg "
+            f"every frame, per mode")
+    else:
+        put("A11", None, a11)
     sf = m.get("shoulder_frac")
     if sf is not None and sf < DOMAIN_MIN_SHOULDER_FRAC:
         for rec in g.values():

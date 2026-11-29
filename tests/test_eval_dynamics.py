@@ -1,0 +1,157 @@
+"""tools/eval_video/dynamics.py (B4) and the A11 helpers: machinery checks on
+synthetic data. The B4 verdict itself is the gate (`dynamics.py --gate`); here a
+full run is only xfail-marked while the hw-safety findings are open."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from tools.eval_video import metrics as M
+
+pytest.importorskip("mujoco")
+
+from tools.eval_video import dynamics as D  # noqa: E402
+from tools.eval_video import run_eval as R  # noqa: E402
+
+
+def test_dir_noise_is_perpendicular_with_the_requested_spread() -> None:
+    rng = np.random.default_rng(0)
+    v = np.array([0.0, -1.0, 0.0])
+    angs = [M.angle_deg(v, D.dir_noise(v, 1.0, rng)) for _ in range(4000)]
+    # |N(0, 1 deg)|: mean sqrt(2/pi) = 0.798 deg
+    assert np.mean(angs) == pytest.approx(math.sqrt(2 / math.pi), rel=0.05)
+    for _ in range(20):
+        assert np.linalg.norm(D.dir_noise(v, 1.0, rng)) == pytest.approx(1.0)
+    assert np.array_equal(D.dir_noise(v, 0.0, rng), v)
+
+
+def test_skeleton_geometry_and_hand() -> None:
+    u = np.array([0.0, -1.0, 0.0])
+    f = np.array([0.0, 0.0, 1.0])
+    sk = D.skeleton({"right": (u, f), "left": (u, u)}, (0.25, 0.24),
+                    hand_right=(np.array([1.0, 0, 0]), f))
+    assert np.allclose(sk["right_elbow"] - sk["right_shoulder"], 0.25 * u)
+    assert np.allclose(sk["right_wrist"] - sk["right_elbow"], 0.24 * f)
+    assert np.allclose(sk["right_hand_middle_mcp"] - sk["right_wrist"], 0.08 * f)
+    across = sk["right_hand_index_mcp"] - sk["right_hand_pinky_mcp"]
+    assert np.allclose(across / np.linalg.norm(across), [1.0, 0, 0])
+    assert "left_hand_wrist" not in sk
+
+
+def test_trajectories_cover_the_specified_motions() -> None:
+    tr = D.trajectories()
+    assert set(tr) == {"lateral_straight", "lateral_forearm_up", "lateral_forearm_fwd",
+                       "forward_reach", "elbow_bend", "hanging"}
+    lat = tr["lateral_straight"]
+    elev = [math.degrees(math.asin(u[1])) for u, _ in lat[D.LEAD_IN:]]
+    assert elev[0] == pytest.approx(-5.0) and max(elev) == pytest.approx(5.0)
+    assert len(lat) == D.LEAD_IN + 60 + 30
+    fr = tr["forward_reach"]
+    assert np.allclose(fr[D.LEAD_IN][0], D.DOWN) and np.allclose(fr[-1][0], D.FWD, atol=1e-12)
+    u, f = tr["elbow_bend"][-1]
+    assert math.degrees(math.acos(np.clip(np.dot(u, f), -1, 1))) == pytest.approx(100.0)
+    assert f[1] > 0 and f[2] > 0  # forearm up-forward, the anatomical flex direction
+    assert tr["lateral_forearm_up"][D.LEAD_IN][1] is D.UP
+
+
+def test_sent_at_frames_takes_the_last_send_at_or_before_the_frame() -> None:
+    frames = [{"t": 0.0}, {"t": 1 / 30}, {"t": 2 / 30}, {"t": 3 / 30}]
+    sent = [(0.0, {"a": 1.0}), (0.02, {"a": 2.0}), (2 / 30, {"a": 3.0}), (2 / 30, {"a": 4.0})]
+    got = R._sent_at_frames(frames, sent)
+    assert [g.get("a") for g in got] == [1.0, 2.0, 4.0, 4.0]
+    assert R._sent_at_frames([{"t": 0.0}], []) == [{}]
+
+
+def test_fk_points_round_trip() -> None:
+    fk = R.FkEvaluator(R.fk_model_cfg("upperbody_sim"))
+    q = {j: 0.0 for j in fk.joints("right")}
+    sh, el, wr = fk.points("right", q)
+    rest = fk.rm.frame_R.T @ (wr - sh)
+    assert M.angle_deg(rest, np.array([0.0, -1.0, 0.0])) < 1e-3  # zero pose hangs down (MJCF euler 1.5708)
+    lu, lf = fk.arm_lengths("right")
+    assert np.linalg.norm(el - sh) == pytest.approx(lu) and np.linalg.norm(wr - el) == pytest.approx(lf)
+    assert fk.points("right", {}) is None
+
+
+def test_a11_gate() -> None:
+    assert M.CRITERIA["A11"]["max_ratio_p95"] == 1.5 and M.CRITERIA["A11"]["max_forearm_err_deg"] == 30.0
+    ok = {"analytic_ubp": {"ratio_p95": 1.2, "forearm_err_max_deg": 12.0},
+          "numik": {"ratio_p95": 1.5, "forearm_err_max_deg": 30.0}}
+    assert M.evaluate_gate({"a11": ok})["A11"]["status"] == M.PASS
+    bad_ratio = dict(ok, numik={"ratio_p95": 1.6, "forearm_err_max_deg": 3.0})
+    assert M.evaluate_gate({"a11": bad_ratio})["A11"]["status"] == M.FAIL
+    bad_err = dict(ok, analytic_ubp={"ratio_p95": 1.0, "forearm_err_max_deg": 31.0})
+    assert M.evaluate_gate({"a11": bad_err})["A11"]["status"] == M.FAIL
+    assert M.evaluate_gate({"a11": {"numik": {"ratio_p95": None, "forearm_err_max_deg": 1.0}}})["A11"]["status"] == M.FAIL
+    assert M.evaluate_gate({})["A11"]["status"] == M.NA
+
+
+def test_b4_runs_through_the_real_pipeline() -> None:
+    """One lane, the cheapest scenario of each part: finite, structured output."""
+    cfg = D.G.load_eval_config()
+    label, mode, cfg_l, robot_cfg, _ = next(x for x in D.G.lanes(cfg) if x[0] == "numik")
+    fk = R.FkEvaluator(robot_cfg)
+    lengths = fk.arm_lengths("right")
+    seq = [D.skeleton({"right": (D.FWD, D.FWD), "left": (D.DOWN, D.DOWN)}, lengths)] * (D.LEAD_IN + 10)
+    sent = D.run_sequence(cfg_l, mode, seq)
+    assert len(sent) == len(seq) and sent[-1]
+    sh, el, wr = fk.points("right", sent[-1])
+    # held still at forward reach: the commanded forearm points forward
+    assert M.angle_deg(wr - el, fk.rm.frame_R @ D.FWD) < 2.0
+    c = D.b4c(cfg_l, mode, fk)
+    assert c == {"applicable": False, "pass": None}  # numik commands no wrist joints
+
+
+@pytest.mark.xfail(strict=False, reason="hw-safety review 2026-11-29: branch flips / yaw jumps under "
+                                        "noise / lag on fast reach; B4 baselined as FAIL until the core fix lands")
+def test_b4_gate_passes() -> None:
+    res = D.evaluate_b4(D.G.load_eval_config())
+    assert all(g["status"] == M.PASS for g in res["gate"].values()), res["gate"]
+
+
+# ------------------------------------------------------------ decision 8 helpers
+def _dirs(angles_deg: list[float]) -> list[np.ndarray]:
+    return [np.array([math.cos(math.radians(a)), math.sin(math.radians(a)), 0.0]) for a in angles_deg]
+
+
+def test_lag_tolerant_errors_and_best_delay() -> None:
+    op = _dirs([2.0 * k for k in range(40)])          # 60 deg/s at 30 fps
+    rob = [None] * 4 + op[:-4]                        # robot = operator delayed 4 frames
+    lag_err = M.lag_tolerant_errors(rob, op, 5)
+    assert lag_err[:4] == [None] * 4
+    assert max(e for e in lag_err if e is not None) == pytest.approx(0.0, abs=1e-9)
+    assert M.lag_tolerant_errors(rob, op, 2)[10] == pytest.approx(4.0, abs=1e-6)  # 2 frames short
+    assert M.best_delay(rob, op, 10) == 4
+    flipped = list(rob)
+    flipped[20] = -flipped[20]                         # a 180 deg flip is never "lag"
+    assert M.lag_tolerant_errors(flipped, op, 5)[20] == pytest.approx(180.0 - 0.0, abs=12.0)
+    assert M.best_delay(_dirs([0.0] * 10), _dirs([0.5] * 10), 5) is None  # no operator motion
+
+
+def test_speed_check_lag_and_catch_up() -> None:
+    dt = 1 / 30
+    op = [np.array([0.01 * k, 0.0, 0.0]) for k in range(20)]           # 0.3 m/s
+    # stalls 6 frames, then catches up at 0.6 m/s until it is back on the operator's path
+    rob = [np.zeros(3)] * 6 + [np.array([min(0.02 * (k - 6), 0.01 * k), 0.0, 0.0]) for k in range(6, 20)]
+    bound = [2.0] * 20
+    sp = M.speed_check(rob, op, bound, dt, 5, 1.5, 0.05)
+    # 0.6 m/s > 1.5 x 0.3 + 0.05 = 0.5 m/s, but toward the operator and under the slew bound: allowed
+    assert max(sp["excess"]) <= 0.0 and max(sp["excess0"]) > 0.0
+    # moving AWAY from the operator at the same speed counts
+    away = [np.zeros(3)] * 6 + [np.array([-0.02 * k, 0.0, 0.0]) for k in range(14)]
+    assert max(M.speed_check(away, op, bound, dt, 5, 1.5, 0.05)["excess"]) > 0.0
+    # faster than the slew-limited joints could move: counts even toward the operator
+    assert max(M.speed_check(rob, op, [0.3] * 20, dt, 5, 1.5, 0.05)["excess"]) > 0.0
+    # ratio form (A11) and its zero-lag INFO version
+    assert max(sp["ratio"]) <= 1.5 + 1e-9 and max(sp["ratio0"]) > 1.5
+
+
+def test_wrist_speed_bound_is_positive_and_scales() -> None:
+    fk = R.FkEvaluator(R.fk_model_cfg("upperbody_sim"))
+    q = {j: 0.3 for j in fk.joints("right")}
+    b3 = fk.wrist_speed_bound("right", q, 3.0)
+    assert b3 > 0 and fk.wrist_speed_bound("right", q, 6.0) == pytest.approx(2 * b3)
+    assert fk.wrist_speed_bound("right", {}, 3.0) is None

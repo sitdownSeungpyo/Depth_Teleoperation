@@ -280,7 +280,7 @@ def run_teleop(cfg: dict[str, Any], frames: list[dict[str, Any]], mode: str) -> 
     vclock = replay_io.VirtualClock(0.0)
     pub = _TimedCapture(vclock)
     safety = SafetyLayer(publisher=pub, config=safety_cfg, hotkey=None, clock=vclock.now)
-    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt, mode=mode)
+    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt, mode=mode, publisher_kind="mock")
     g = cfg.get("tracker", {}).get("realsense", {}).get("gravity_up")
     gravity = np.asarray(g, dtype=np.float64) if g else None
 
@@ -436,6 +436,35 @@ class FkEvaluator:
     def joints(self, side: str) -> list[str]:
         return list(self._qadr[side])
 
+    def points(self, side: str, q: dict[str, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Robot shoulder / elbow / wrist (world frame) at joint values ``q`` (the
+        side's 4 arm joints; others at qpos0). None if a joint is missing."""
+        names = self._qadr[side]
+        if not all(j in q and math.isfinite(q[j]) for j in names):
+            return None
+        rm, arm = self.rm, self.rm.arms[side]
+        rm.data.qpos[:] = rm.model.qpos0
+        for j, adr in names.items():
+            rm.data.qpos[adr] = q[j]
+        self._mj.mj_forward(rm.model, rm.data)
+        sh, el, wr = (arm.ik.body_pos(rm.data, w) for w in ("shoulder", "elbow", "wrist"))
+        return sh, el, wr
+
+    def wrist_speed_bound(self, side: str, q: dict[str, float], qdot_max: float) -> float | None:
+        """Largest wrist speed (m/s) the side's 4 arm joints can produce at ``q``
+        when each moves at most ``qdot_max`` rad/s: qdot_max x sum_j |J_j| (FK
+        Jacobian of the wrist body, MuJoCo)."""
+        if self.points(side, q) is None:  # also runs mj_forward at q
+            return None
+        rm, arm = self.rm, self.rm.arms[side]
+        jac = np.zeros((3, rm.model.nv))
+        self._mj.mj_jacBody(rm.model, rm.data, jac, None, arm.ik.wb)
+        return float(qdot_max * sum(np.linalg.norm(jac[:, d]) for d in arm.ik.dof))
+
+    def arm_lengths(self, side: str) -> tuple[float, float]:
+        a = self.rm.arms[side]
+        return a.upper_len, a.lower_len
+
     def evaluate(self, side: str, kp: dict[str, np.ndarray], q: dict[str, float]) -> dict[str, float] | None:
         names = self._qadr[side]
         if not all(j in q for j in names):
@@ -462,6 +491,108 @@ class FkEvaluator:
             "elbow_res_m": float(np.linalg.norm(re_ - et)),
             "wrist_res_m": float(np.linalg.norm(rw - wt)),
         }
+
+
+# ===================================================================== A11
+A11_SLACK_MPS = 0.05  # same slack as B4a: ratio = fk speed / (operator speed + 0.05 m/s)
+
+
+def _sent_at_frames(frames: list[dict[str, Any]], sent: list[tuple[float, dict[str, float]]]) -> list[dict[str, float]]:
+    """Pose SENT at or before each frame's time (what the robot is commanded)."""
+    out: list[dict[str, float]] = []
+    j, cur = 0, {}
+    for f in frames:
+        while j < len(sent) and sent[j][0] <= f["t"] + 1e-9:
+            cur = dict(sent[j][1])
+            j += 1
+        out.append(cur)
+    return out
+
+
+A11_MAX_DELAY_S = 0.250  # decision 8: signing clips exceed the 3 rad/s slew
+LAG_SEARCH_S = 0.5       # L1 (INFO) cross-correlation window
+
+
+def _a11(frames: list[dict[str, Any]], res: list[Any], sent: list[tuple[float, dict[str, float]]],
+         fk: FkEvaluator, view_k: set[int], vmax: float) -> dict[str, Any]:
+    """A11 (decision 8, lag-tolerant): on EVERY cmd frame (limit-saturated ones
+    included), per side: FK forearm direction of the SENT pose vs the operator's
+    at t - d, min over d in [0, 250 ms] (no frame > 30 deg); wrist speed ratio =
+    FK wrist speed / (best-matching delayed operator wrist speed, scaled by
+    robot / operator arm length, + 0.05 m/s), a robot catching up toward the
+    operator at slew-limited joint speed counting as ratio <= 1 (p95 <= 1.5).
+    Zero-lag versions as INFO; L1 = cross-correlation lag of the forearm
+    direction (ms, INFO)."""
+    q_at = _sent_at_frames(frames, sent)
+    ts = [f["t"] for f in frames]
+    fps = 1.0 / float(np.median(np.diff(ts))) if len(ts) > 1 else 30.0
+    dt = 1.0 / fps
+    dmax = math.ceil(A11_MAX_DELAY_S * fps - 1e-9)
+    out: dict[str, Any] = {"max_delay_frames": dmax, "fps": fps}
+    errs: list[tuple[float, int, str]] = []
+    raw: list[float] = []
+    ratios: list[float] = []
+    ratios0: list[float] = []
+    lags: dict[str, float | None] = {}
+    op_len: dict[str, float] = {}
+    for side in SIDES:
+        rob_f: list[Any] = []
+        op_f: list[Any] = []
+        rob_w: list[Any] = []
+        op_w: list[Any] = []
+        bound: list[Any] = []
+        ls = []
+        ops = []
+        for f, r in zip(frames, res):
+            p = None
+            if r is not None and r.aligned is not None and f["k"] in view_k:
+                kp = r.aligned.keypoints
+                p = [kp.get(f"{side}_{n}") for n in ("shoulder", "elbow", "wrist")]
+                if not all(x is not None and np.all(np.isfinite(x)) and np.linalg.norm(x) > 1e-6 for x in p):
+                    p = None
+            ops.append(p)
+            if p is not None:
+                ls.append(float(np.linalg.norm(p[1] - p[0]) + np.linalg.norm(p[2] - p[1])))
+        op_len[side] = float(np.median(ls)) if ls else math.nan
+        scale = sum(fk.arm_lengths(side)) / op_len[side] if op_len[side] > 0 else math.nan
+        rot = fk.rm.frame_R
+        for i, (f, r) in enumerate(zip(frames, res)):
+            p = ops[i]
+            op_f.append(None if p is None else rot @ (p[2] - p[1]))
+            op_w.append(None if p is None else rot @ ((p[2] - p[0]) * scale))
+            ok = r is not None and r.stage == "cmd" and f["k"] in view_k
+            pts = fk.points(side, q_at[i]) if ok else None
+            if pts is None:
+                rob_f.append(None)
+                rob_w.append(None)
+                bound.append(None)
+                continue
+            sh, el, wr = pts
+            rob_f.append(wr - el)
+            rob_w.append(wr - sh)
+            bound.append(fk.wrist_speed_bound(side, q_at[i], vmax))
+        for k, e in enumerate(M.lag_tolerant_errors(rob_f, op_f, dmax)):
+            if rob_f[k] is None or op_f[k] is None:
+                continue
+            errs.append((math.inf if e is None else e, frames[k]["k"], side))
+            raw.append(M.angle_deg(rob_f[k], op_f[k]))
+        sp = M.speed_check(rob_w, op_w, bound, dt, dmax, 1.5, A11_SLACK_MPS)
+        ratios += sp["ratio"]
+        ratios0 += sp["ratio0"]
+        lag = M.best_delay(rob_f, op_f, math.ceil(LAG_SEARCH_S * fps))
+        lags[side] = None if lag is None else lag * 1000.0 / fps
+    errs.sort(reverse=True)
+    out.update({
+        "ratio": M.stats(ratios),
+        "forearm_err_deg": M.stats([e[0] for e in errs]),
+        "frames_forearm_err_gt_30deg": sum(1 for e in errs if e[0] > 30.0),
+        "worst_forearm_frames": [{"deg": e[0], "frame": e[1], "side": e[2]} for e in errs[:10]],
+        "info_zero_lag": {"ratio": M.stats(ratios0), "forearm_err_deg": M.stats(raw),
+                          "frames_forearm_err_gt_30deg": sum(1 for x in raw if x > 30.0)},
+        "lag_ms": lags,
+        "operator_arm_length_m": op_len,
+    })
+    return out
 
 
 # ===================================================================== metrics
@@ -692,6 +823,9 @@ def compute_metrics(
             worst.sort(reverse=True)
             fkr["worst_raw"] = [{"deg": w[0], "frame": w[1], "side": w[2]} for w in worst[:10]]
             md["fk"] = fkr
+        if fkm is not None:
+            md["a11"] = _a11(frames, res, tr["sent"], fkm, view_k,
+                             float(cfg.get("safety", {}).get("max_output_velocity_rad_s", 3.0)))
         if mode == "numik":
             rec = [(f["k"], s, v) for f, ik in zip(frames, tr["ik"]) if f["k"] in view_k for s, v in ik.items()]
             reach = [v for _, _, v in rec if not v["at_limit"]]
@@ -734,6 +868,9 @@ def compute_metrics(
         ts = [f["t"] for f in view]
         fps = 1.0 / float(np.median(np.diff(ts))) if len(ts) > 1 else None
         gi["a10"] = {"p95_rad_per_frame": max(p95s) if p95s else None, "fps": fps}
+        gi["a11"] = {m: {"ratio_p95": v["a11"]["ratio"]["p95"],
+                         "forearm_err_max_deg": v["a11"]["forearm_err_deg"]["max"]}
+                     for m, v in modes.items() if "a11" in v}
     bl = out["bone_length"]
     if body_kind == "world3d_hip" and bl["shoulder_width"]["n"]:
         gi["a5_cv"] = {
@@ -895,6 +1032,16 @@ def report_md(meta: dict[str, Any], m: dict[str, Any], gate: dict[str, Any]) -> 
             L.append(f"- A8b {gname}: ratio {_fmt(grp['ratio'])} = cmd {_fmt(grp['cmd_dq_p95_max_joint'])} / "
                      f"driver {_fmt(grp['operator_rate_p95'])} (n {grp['n_driver']}); per joint p95 "
                      + _fmt(grp["per_joint_p95"]))
+        if "a11" in md:
+            a = md["a11"]
+            z = a["info_zero_lag"]
+            L.append(f"- A11 (lag-tolerant <= {A11_MAX_DELAY_S * 1000:.0f} ms): wrist speed ratio p50/p95 "
+                     f"{_fmt(a['ratio']['p50'])}/{_fmt(a['ratio']['p95'])}; FK forearm err p95/max "
+                     f"{_fmt(a['forearm_err_deg']['p95'])}/{_fmt(a['forearm_err_deg']['max'])} deg, frames > 30 deg "
+                     f"{a['frames_forearm_err_gt_30deg']}, worst {a['worst_forearm_frames'][:3]}")
+            L.append(f"- A11 INFO zero-lag: ratio p95 {_fmt(z['ratio']['p95'])}, forearm err max "
+                     f"{_fmt(z['forearm_err_deg']['max'])} deg, frames > 30 deg {z['frames_forearm_err_gt_30deg']}; "
+                     f"L1 command lag (ms) {_fmt(a['lag_ms'])}")
         L.append("- operator hand-orientation turn rate (rad/frame): all " + _fmt(
             {k: md["operator_hand_rate_rad_per_frame"][k] for k in ("n", "p50", "p95")}) + ", without held hands "
             + _fmt({k: md["operator_hand_rate_fresh_rad_per_frame"][k] for k in ("n", "p50", "p95")}))

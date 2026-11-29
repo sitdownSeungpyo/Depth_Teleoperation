@@ -85,7 +85,65 @@ Thresholds unchanged; these change what is gated and on which denominator.
    (> 24 rad/s vs the last accepted hand → hold it, at most 3 frames) and a
    ≤ 100 ms dropout bridge; no added latency (nothing is delayed). 90-frame
    nsl_anthem smoke, A10 p95: 0.876 (IMAGE crops) → 0.738 (VIDEO crops) →
-   0.353 (+ gate) → 0.348 (+ hold, PASS).
+   0.353 (+ gate) → 0.348 (+ hold, PASS). Full clips on 1babfe9 still failed
+   (anthem 0.374, sofie 0.424 at 30 fps); second step (sidecar): One-Euro
+   smoothing of the palm orientation on SO(3), speed estimate capped by the 2D
+   image-shape change, cutoff lowered for edge-on palms (`ORI_SMOOTH_*`; lag
+   ≤ 50 ms at 3 rad/s for a well-spread palm, up to 3.3× for edge-on ones):
+   anthem 0.327 → 0.310, sofie 0.361 → 0.349 at 30 fps (PASS, sofie marginal).
+   A 2D-veto variant of the outlier gate gave no measurable gain and was dropped.
+
+7. **B4 + A11 (hw-safety review, 2026-11-29; thresholds fixed before the fix
+   lands).** A6 excludes limit-saturated frames and is per-frame direction only,
+   so it hid: on ubp a sideways arm crossing horizontal flips the shoulder
+   pitch/yaw branch (forearm error up to 176°, wrist 1.5 m/s); a straight arm's
+   shoulder yaw jumps ±π under 0.5–2° keypoint noise; the wrist yaw swings on
+   hand dropout / engage (reviewer scripts `scratchpad/hwrev/`). New criteria,
+   evaluated on what the robot is SENT (TeleopStep filter + SafetyLayer 3 rad/s
+   slew), forward kinematics of the lane's model:
+   - **B4a** (synthetic, noise-free, both Mode A kinematics + Mode N): slow
+     continuous trajectories (smooth ease-in/out profile s = (1 − cos πx)/2,
+     no velocity step) — sideways raise through horizontal −5° → +5°
+     over 2 s with the forearm straight / up / forward, forward reach (hanging
+     → horizontal), elbow bend 0 → 100° from straight, hanging: at **every**
+     frame (saturated included) FK forearm direction error ≤ **5°** and FK wrist
+     speed ≤ **1.5 ×** operator wrist speed **+ 0.05 m/s**.
+   - **B4b**: operator still at hanging / forward reach / T-pose with i.i.d.
+     keypoint direction noise 0.5° and 1°: FK wrist speed p99 ≤ **0.05 m/s**
+     and every arm joint's excursion ≤ **5°**.
+   - **B4c**: 5-frame hand dropout with arm and hand otherwise steady (wrist
+     joints at ≈ +26° / ±32°): wrist joints move ≤ **2°** (Mode A only).
+   - **A11** (public video, per mode): commanded FK wrist speed / (operator
+     wrist speed scaled by robot / operator arm length + 0.05 m/s) p95 ≤ **1.5**,
+     and **no** cmd frame with FK forearm direction error > **30°** (all
+     frames, saturated included).
+   Implementation: `tools/eval_video/dynamics.py` (B4, `--gate`),
+   `run_eval._a11` (A11); operator link lengths in B4 = the lane's robot link
+   lengths, so speeds are directly comparable.
+
+8. **Lag-tolerant B4a / A11 (2026-11-29).** B4a and A11 are meant to catch
+   branch flips and overshoot, not the approved 3 rad/s output slew or filter
+   lag. Evidence (zero-lag definition, 1babfe9): B4a forward reach / elbow bend
+   failed on every lane, numik included, with 10.6–11.9° at the mid-motion
+   peak returning to ~0 at the end hold; A11 forearm errors > 30° came in
+   consecutive runs on all modes (anthem 76–117 frames, sofie 23–58) while the
+   pre-slew command stayed ≤ 23–44°, the signing operators turning at ~3.7
+   rad/s (above the slew). Redefinition, thresholds unchanged:
+   - forearm error per frame = **min over delay d ∈ [0, D]** of the FK forearm
+     direction vs the operator's at t − d; B4a D = **150 ms**, A11 D = **250 ms**;
+     B4a ≤ 5° every frame, A11 no frame > 30°;
+   - speed: the reference is the best-matching delayed operator wrist speed
+     (max over the same d); a frame where the robot wrist moves toward the
+     operator's current wrist (cos ≥ 0.7, ending closer, no overshoot) no
+     faster than the slew-limited joints can produce (3 rad/s × Σ_j ‖J_j‖, FK
+     Jacobian) is catching up and not penalised; anything faster, or moving
+     away, counts (B4a: excess ≤ 0; A11: ratio p95 ≤ 1.5 with catching-up
+     frames capped at 1);
+   - the zero-lag numbers are reported as INFO, plus **L1** (INFO): command lag
+     = cross-correlation peak of the commanded vs operator forearm direction
+     (ms, per mode / scenario; none when the operator does not move ≥ 2°).
+   Sanity check: the ubp forearm-forward horizontal crossing (forearm error
+   175°) still FAILs under the lag-tolerant definition.
 
 **FK models (harness fix, 2026-11-29).** Mode A emits joints for the table named
 by `retarget.robot.kinematics` (core/retarget.py `KINEMATICS`; production
@@ -148,6 +206,7 @@ run used.
 | A8 | smoothness — INFO (decision 4) | filtered `|Δq|` p95 ≤ 0.05 rad/frame (max over arm joints); sent velocity ≤ 3 rad/s | filtered = TeleopStep filter output (consecutive cmd frames); sent = what `SafetyLayer` passed to the (capture) publisher, velocity per joint between consecutive sends on the virtual clock. Context metric: operator segment turn rate (rad/frame). `a8_supplement` = commanded max-joint `|Δq|` p95 vs operator turn-rate p95 (`ratio`, `pipeline_added_p95`). |
 | A8b | pipeline-added jitter (decisions 4, 5) | per joint group ratio ≤ 1.2 per mode; max sent velocity ≤ 3 rad/s | arm group: filtered max-joint `|Δq|` p95 / operator upper-arm + forearm turn-rate p95; wrist group: filtered max-joint `|Δq|` p95 / operator hand-orientation turn-rate p95 (hand frame from hand wrist / index MCP / pinky MCP, pairs without a hand excluded from both); both on the smoothed aligned input of the IK, consecutive cmd frames; missing ratio of a commanded group = FAIL. Also reported: `wrist_at_velocity_cap`. |
 | A10 | hand-orientation input (decision 6) | p95 ≤ 0.35 rad/frame at 30 fps (× fps/30) | operator hand frame (hand wrist / index MCP / pinky MCP on the aligned IK input) relative rotation between consecutive cmd frames; max over modes. Not PASS → the A8b wrist group is INVALID. Info: the same rate without sidecar-held hands. |
+| A11 | commanded motion vs operator (decisions 7, 8) | wrist speed ratio p95 ≤ 1.5; lag-tolerant FK forearm error ≤ 30° on every frame | per mode, every cmd frame incl. limit-saturated ones; commanded = the SENT pose at the frame time; forearm error = min over d ∈ [0, 250 ms] vs the operator at t − d; ratio = FK wrist speed (relative to the shoulder) / (best-matching delayed operator wrist speed relative to the shoulder × robot/operator arm length + 0.05 m/s), slew-limited catch-up capped at 1. INFO: zero-lag versions, L1 command lag. |
 | A9 | limit saturation | ≤ 10 % per joint | filtered command within 1e-3 rad of `filter.mechanical_limits × joint_limits_factor`. (Elbow at 0 = a straight arm also counts.) |
 
 ## B. Synthetic ground truth (offline, deterministic: `synth_gt.py`, `tests/test_eval_synthetic_gt.py`)
@@ -174,6 +233,7 @@ last frame is compared.
 | B1 | noise-free: analytic max joint error ≤ 0.5°; numik max wrist position error ≤ 1 mm |
 | B2 | σ = 1 px 2D noise, σ = 5 mm depth (and 5 mm world-landmark) noise: joint error p95 ≤ 5° |
 | B3 | one joint of one arm +0.3 rad from a base pose: that joint moves with the GT sign by ≥ 0.5 × 0.3 rad, the other arm by < 0.5° |
+| B4a/b/c | closed-loop dynamics through filter + 3 rad/s slew (decision 7; `python tools/eval_video/dynamics.py --gate`) |
 
 `--gt-forward-sign -1` builds GT in the convention the *current* aligner/model
 pair implies (model −z = forward). It is a **harness self-check** only (numik

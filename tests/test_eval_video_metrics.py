@@ -133,7 +133,10 @@ def _good() -> dict:
         "a8": {"numik": {"dq_p95": 0.03, "max_velocity": 3.0}},
         "a8b": {"analytic_ubp": {"groups": {"arm": 1.1, "wrist": 1.15}, "max_velocity": 3.0},
                 "numik": {"groups": {"arm": 1.2}, "max_velocity": 2.0}},
-        "a9": {"numik": 0.02}, "a10": {"p95_rad_per_frame": 0.2, "fps": 30.0}, "shoulder_frac": 0.30,
+        "a9": {"numik": 0.02}, "a10": {"p95_rad_per_frame": 0.2, "fps": 30.0},
+        "a11": {"analytic_ubp": {"ratio_p95": 1.1, "forearm_err_max_deg": 8.0},
+                "numik": {"ratio_p95": 1.3, "forearm_err_max_deg": 12.0}},
+        "shoulder_frac": 0.30,
     }
 
 
@@ -141,7 +144,7 @@ def test_gate_statuses() -> None:
     g = M.evaluate_gate(_good())
     assert {k: v["status"] for k, v in g.items()} == {
         "A1": M.PASS, "A2": M.PASS, "A3": M.PASS, "A4": M.PASS, "A5": M.PASS, "A6": M.PASS,
-        "A7": M.PASS, "A8": M.INFO, "A8b": M.PASS, "A9": M.PASS, "A10": M.PASS,
+        "A7": M.PASS, "A8": M.INFO, "A8b": M.PASS, "A9": M.PASS, "A10": M.PASS, "A11": M.PASS,
     }
     assert g["A8"]["verdict"] == M.PASS
     assert not M.gate_failed(g)

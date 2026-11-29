@@ -145,6 +145,103 @@ def rotation_angle(r0: NDArray[np.float64], r1: NDArray[np.float64]) -> float:
     return float(np.arccos(min(1.0, max(-1.0, c))))
 
 
+def _log_so3(r: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Rotation vector (axis x angle) of a rotation matrix."""
+    th = rotation_angle(np.eye(3), r)
+    if th < 1e-9:
+        return np.zeros(3)
+    if th > np.pi - 1e-6:
+        a = (r + np.eye(3)) / 2.0
+        ax = a[:, int(np.argmax(np.diag(a)))]
+        return ax / np.linalg.norm(ax) * th
+    w = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
+    return w / (2.0 * np.sin(th)) * th
+
+
+def _exp_so3(w: NDArray[np.float64]) -> NDArray[np.float64]:
+    th = float(np.linalg.norm(w))
+    if th < 1e-12:
+        return np.eye(3)
+    k = w / th
+    kk = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + np.sin(th) * kk + (1.0 - np.cos(th)) * (kk @ kk)
+
+
+# Palm-orientation smoothing (One-Euro on SO(3)): per side, the filtered palm
+# frame Rf moves toward the measured frame R by alpha(cutoff) along the geodesic,
+# cutoff = ORI_SMOOTH_FC + ORI_SMOOTH_BETA x speed. The speed estimate is the 3D
+# palm angular speed but capped by the 2D image-shape change speed (angle and
+# log-length of index-MCP->pinky-MCP and wrist->middle-MCP): MediaPipe's 3D hand
+# orientation jitters while its 2D landmarks are stable, so a 3D jump the image
+# does not support does not open the filter. All 21 wrist-relative landmarks are
+# rotated by Rf R^T (hand shape kept, orientation smoothed). Measured lag at a
+# steady 3 rad/s hand rotation: <= 50 ms on every axis for a well-spread palm
+# (tests/test_hand_backend_crop.py); edge-on palms (see ORI_SMOOTH_DEGEN_*) are
+# smoothed harder, up to 1 / ORI_SMOOTH_DEGEN_MIN (3.3x) that lag.
+ORI_SMOOTH_FC = 2.2     # Hz, cutoff at rest
+ORI_SMOOTH_BETA = 0.2   # Hz per rad/s
+ORI_SMOOTH_DC = 1.0     # Hz, speed-estimate low-pass
+ORI_REASSIGN_HAND_SIZES = 1.0  # wrist image jump (x hand size) that resets the filter
+# Edge-on palms (index-pinky MCP spread small vs the wrist->MCP length) carry an
+# unreliable 3D across-direction: the cutoff is scaled by
+# clip(spread_ratio / ORI_SMOOTH_DEGEN_RATIO, ORI_SMOOTH_DEGEN_MIN, 1).
+ORI_SMOOTH_DEGEN_RATIO = 0.6   # 0 disables
+ORI_SMOOTH_DEGEN_MIN = 0.3
+
+
+def _shape2d(img: NDArray[np.float64] | None) -> NDArray[np.float64] | None:
+    if img is None or len(img) <= HAND_PINKY_MCP_IDX:
+        return None
+    a = img[HAND_INDEX_MCP_IDX] - img[HAND_PINKY_MCP_IDX]
+    b = img[HAND_MIDDLE_MCP_IDX] - img[HAND_WRIST_IDX]
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na < 1e-9 or nb < 1e-9:
+        return None
+    return np.array([np.arctan2(a[1], a[0]), np.log(na), np.arctan2(b[1], b[0]), np.log(nb)])
+
+
+def _palm_quality(lm: dict[int, NDArray[np.float64]]) -> float:
+    """1 for a well-spread palm, down to ORI_SMOOTH_DEGEN_MIN for an edge-on one."""
+    if ORI_SMOOTH_DEGEN_RATIO <= 0:
+        return 1.0
+    w, i, k = lm[HAND_WRIST_IDX], lm[HAND_INDEX_MCP_IDX], lm[HAND_PINKY_MCP_IDX]
+    ratio = float(np.linalg.norm(i - k)) / max(float(np.linalg.norm(0.5 * (i + k) - w)), 1e-9)
+    return float(min(1.0, max(ORI_SMOOTH_DEGEN_MIN, ratio / ORI_SMOOTH_DEGEN_RATIO)))
+
+
+def _alpha(cutoff: float, dt: float) -> float:
+    return 1.0 / (1.0 + 1.0 / (2.0 * np.pi * cutoff * dt))
+
+
+class _OrientationFilter:
+    """One side's palm-orientation One-Euro state (see ORI_SMOOTH_*)."""
+
+    def __init__(self) -> None:
+        self.r: NDArray[np.float64] | None = None
+        self.shape: NDArray[np.float64] | None = None
+        self.speed = 0.0
+
+    def __call__(self, r: NDArray[np.float64], img: NDArray[np.float64] | None, dt: float,
+                 quality: float = 1.0) -> NDArray[np.float64]:
+        shape = _shape2d(img)
+        if self.r is None:
+            self.r, self.shape, self.speed = r, shape, 0.0
+            return r
+        w = _log_so3(self.r.T @ r)
+        sp = float(np.linalg.norm(w)) / dt
+        if shape is not None and self.shape is not None:
+            d = shape - self.shape
+            d[0] = np.arctan2(np.sin(d[0]), np.cos(d[0]))
+            d[2] = np.arctan2(np.sin(d[2]), np.cos(d[2]))
+            sp = min(sp, float(np.sum(np.abs(d))) / dt)
+        self.shape = shape
+        a_d = _alpha(ORI_SMOOTH_DC, dt)
+        self.speed = a_d * sp + (1.0 - a_d) * self.speed
+        cutoff = (ORI_SMOOTH_FC + ORI_SMOOTH_BETA * self.speed) * quality
+        self.r = self.r @ _exp_so3(_alpha(cutoff, dt) * w)
+        return self.r
+
+
 @dataclass
 class _Candidate:
     wrist_px: tuple[float, float]  # hand landmark 0, full-image pixels
@@ -232,10 +329,11 @@ class MediaPipeHandBackend(HandBackend):
     forwarded, wrist-relative; consumers pick the indices they use
     (``HAND_LANDMARK_TO_SUFFIX``).
 
-    Temporal post-processing per side (deterministic, from ``timestamp_ms``; no
-    added latency -- nothing is delayed, outliers are replaced by the last
-    accepted hand): the orientation outlier gate (``ORI_*``) and the dropout
-    bridge (``HOLD_MAX_MS``). Replaced hands carry ``source="held"``.
+    Temporal post-processing per side (deterministic, from ``timestamp_ms``):
+    the orientation outlier gate (``ORI_*``) and the dropout bridge
+    (``HOLD_MAX_MS``) replace outliers / gaps by the last accepted hand
+    (``source="held"``, no delay); then the palm-orientation One-Euro
+    (``ORI_SMOOTH_*``, <= 50 ms lag at 3 rad/s) smooths the orientation.
     """
 
     accepts_hand_scale = True  # detect() takes ``hand_scale_px`` (itu_sidecar.pipeline)
@@ -250,6 +348,9 @@ class MediaPipeHandBackend(HandBackend):
         # side -> (last accepted HandDetection, its rotation or None, timestamp_ms)
         self._last: dict[str, tuple[HandDetection, NDArray[np.float64] | None, int]] = {}
         self._pending: dict[str, int] = {}
+        # palm-orientation smoothing per side: (filter, last output, its timestamp)
+        self._ori_filters: dict[str, tuple[_OrientationFilter, HandDetection, int]] = {}
+        self.smooth = True
         self.stats = {"crop_hits": 0, "full_hits": 0, "full_calls": 0,
                       "ori_held": 0, "dropout_held": 0}
 
@@ -387,7 +488,47 @@ class MediaPipeHandBackend(HandBackend):
         dets = {s: HandDetection(side=s, landmarks=c.landmarks, confidence=c.confidence,
                                  image_px=c.image_px, source=c.source)
                 for s, c in out.items()}
-        return self._temporal(dets, set(wrists_px), timestamp_ms)
+        return self._smooth(self._temporal(dets, set(wrists_px), timestamp_ms), timestamp_ms)
+
+    def _smooth(self, dets: list[HandDetection], ts: int) -> list[HandDetection]:
+        """Palm-orientation One-Euro per side (ORI_SMOOTH_*). A held hand re-emits
+        the last SMOOTHED hand; the filter resets after ORI_RESET_MS without a
+        hand or when the hand's image wrist jumps by more than
+        ORI_REASSIGN_HAND_SIZES hand sizes (another hand assigned to the side)."""
+        if not self.smooth:
+            return dets
+        out: list[HandDetection] = []
+        for det in dets:
+            side = det.side
+            state = self._ori_filters.get(side)
+            if state is not None and ts - state[2] > ORI_RESET_MS:
+                state = None
+            if det.source == "held":
+                if state is not None:
+                    out.append(replace(state[1], source="held"))
+                    self._ori_filters[side] = (state[0], state[1], ts)
+                else:
+                    out.append(det)
+                continue
+            r = hand_rotation(det.landmarks)
+            if r is None:
+                out.append(det)
+                continue
+            if state is not None and det.image_px is not None and state[1].image_px is not None:
+                img, prev = det.image_px, state[1].image_px
+                size = float(np.linalg.norm(img[HAND_MIDDLE_MCP_IDX] - img[HAND_WRIST_IDX])) \
+                    if len(img) > HAND_MIDDLE_MCP_IDX else 0.0
+                if size > 0 and float(np.linalg.norm(img[HAND_WRIST_IDX] - prev[HAND_WRIST_IDX])) \
+                        > ORI_REASSIGN_HAND_SIZES * size:
+                    state = None
+            filt = _OrientationFilter() if state is None else state[0]
+            dt = 1.0 / 30.0 if state is None else max(ts - state[2], 1) / 1000.0
+            rf = filt(r, det.image_px, dt, _palm_quality(det.landmarks))
+            corr = rf @ r.T
+            sm = replace(det, landmarks={i: corr @ v for i, v in det.landmarks.items()})
+            self._ori_filters[side] = (filt, sm, ts)
+            out.append(sm)
+        return out
 
     def _temporal(
         self, dets: dict[str, HandDetection], sides: set[str], ts: int
