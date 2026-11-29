@@ -226,17 +226,34 @@ def test_shipped_direction_table_covers_servos_and_is_flagged_unvalidated() -> N
 
 # ------------------------------------------------- hw-safety F-C / F-D (fake bus)
 class _Bus:
-    """Fake SDK bus: records goal writes / torque enables in call order."""
+    """Fake SDK bus with a per-servo register model. Records goal sync writes,
+    torque writes and 4-byte writes in call order (reads are not recorded)."""
 
     def __init__(self, present: dict[int, int], torque_rc: int = COMM_SUCCESS,
                  write_rc: int = COMM_SUCCESS) -> None:
         self.present, self.torque_rc, self.write_rc = present, torque_rc, write_rc
         self.events: list[tuple] = []
+        self.goal: dict[int, int] = {i: 0 for i in present}  # stale Goal register
+        self.torque: dict[int, int] = {i: 0 for i in present}
+        self.hw_error: dict[int, int] = {}
+        self.drive_mode: dict[int, int] = {}
+        self.torque_fail_ids: set[int] = set()
+        self.drop_goal_write = False  # sync write "succeeds" but servos never latch it
+        self.goal_offset = 0  # Goal readback differs from what was written
+        self.goal_read_rc = COMM_SUCCESS
+        self.present_rc = COMM_SUCCESS
+        self.read1_rc: dict[tuple[int, int], int] = {}  # (id, addr) -> rc
+        self.read1_err: dict[tuple[int, int], int] = {}  # (id, addr) -> status err byte
+        self.write4_rc = COMM_SUCCESS
+        self.closed = False
 
 
 def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
+    from publisher.dynamixel_publisher import ADDR_GOAL_POSITION
+
     class SyncRead:
-        def __init__(self, *a) -> None:
+        def __init__(self, port, packet, addr, length) -> None:
+            self.addr = addr
             self.ids: list[int] = []
 
         def addParam(self, i):  # noqa: N802
@@ -244,12 +261,14 @@ def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
             return True
 
         def txRxPacket(self):  # noqa: N802
-            return COMM_SUCCESS
+            return bus.goal_read_rc if self.addr == ADDR_GOAL_POSITION else bus.present_rc
 
         def isAvailable(self, i, a, n):  # noqa: N802
             return i in bus.present
 
         def getData(self, i, a, n):  # noqa: N802
+            if a == ADDR_GOAL_POSITION:
+                return bus.goal[i] + bus.goal_offset
             return bus.present[i]
 
     class SyncWrite:
@@ -265,6 +284,8 @@ def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
 
         def txPacket(self):  # noqa: N802
             bus.events.append(("goal", dict(self.params)))
+            if bus.write_rc == COMM_SUCCESS and not bus.drop_goal_write:
+                bus.goal.update(self.params)
             return bus.write_rc
 
     class Port:
@@ -274,13 +295,26 @@ def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
         def setBaudRate(self, b):  # noqa: N802
             return True
         def closePort(self):  # noqa: N802
-            pass
+            bus.closed = True
 
     class Packet:
         def __init__(self, proto) -> None: ...
         def write1ByteTxRx(self, port, i, addr, val):  # noqa: N802
             bus.events.append(("torque", i, val))
-            return (bus.torque_rc if val == 1 else COMM_SUCCESS), 0
+            if val == 1 and (bus.torque_rc != COMM_SUCCESS or i in bus.torque_fail_ids):
+                return (bus.torque_rc if bus.torque_rc != COMM_SUCCESS else -1001), 0
+            bus.torque[i] = val
+            return COMM_SUCCESS, 0
+        def write4ByteTxRx(self, port, i, addr, val):  # noqa: N802
+            bus.events.append(("write4", i, addr, val))
+            return bus.write4_rc, 0
+        def read1ByteTxRx(self, port, i, addr):  # noqa: N802
+            from publisher.dynamixel_publisher import (
+                ADDR_DRIVE_MODE, ADDR_HARDWARE_ERROR_STATUS, ADDR_TORQUE_ENABLE)
+            value = {ADDR_TORQUE_ENABLE: bus.torque.get(i, 0),
+                     ADDR_HARDWARE_ERROR_STATUS: bus.hw_error.get(i, 0),
+                     ADDR_DRIVE_MODE: bus.drive_mode.get(i, 0)}[addr]
+            return value, bus.read1_rc.get((i, addr), COMM_SUCCESS), bus.read1_err.get((i, addr), 0)
         def getTxRxResult(self, rc):  # noqa: N802
             return f"rc{rc}"
 
@@ -293,7 +327,8 @@ def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
 
 def _pub(**kw) -> DynamixelPublisher:
     args = dict(port="FAKE", baud=1, servos={"a": ServoSpec(1, "MX-64"), "b": ServoSpec(2, "MX-28")},
-                directions={"a": JointDirection(), "b": JointDirection()}, rate_hz=50)
+                directions={"a": JointDirection(), "b": JointDirection()}, rate_hz=50,
+                profile_velocity=150, profile_acceleration=100)
     args.update(kw)
     return DynamixelPublisher(**args)
 
@@ -383,3 +418,439 @@ def test_jog_mode_window_rate_and_other_joints_held(monkeypatch: pytest.MonkeyPa
     _bus_sdk(monkeypatch, _Bus({1: DXL_CENTER + 400, 2: DXL_CENTER}))  # a at +0.61 rad
     with pytest.raises(DynamixelFault, match="outside the"):
         _pub(mode="jog", jog_joint="a")._open()  # noqa: SLF001
+
+
+# ------------------------------------------- hw-safety review rr3 (fake bus only)
+def _three_servo_pub(**kw) -> DynamixelPublisher:
+    return _pub(servos={"a": ServoSpec(1, "MX-64"), "b": ServoSpec(2, "MX-28"),
+                        "c": ServoSpec(3, "XL430")},
+                directions={"a": JointDirection(), "b": JointDirection(), "c": JointDirection()},
+                directions_validated=True, **kw)
+
+
+def _torque_writes(bus: _Bus, val: int) -> list[int]:
+    return [e[1] for e in bus.events if e[0] == "torque" and e[2] == val]
+
+
+def test_partial_torque_enable_failure_rolls_back_exactly_this_starts_servos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER, 3: DXL_CENTER})
+    bus.torque[1] = 1  # left holding by a previous on_exit=hold session: not ours
+    bus.torque_fail_ids = {3}
+    _bus_sdk(monkeypatch, bus)
+    pub = _three_servo_pub()
+    with pytest.raises(DynamixelFault, match="torque enable failed for c"):
+        pub.start()
+    assert pub.faulted
+    assert _torque_writes(bus, 1) == [2, 3]  # 1 was already on: not re-enabled
+    assert _torque_writes(bus, 0) == [3, 2]  # rollback, reverse order, incl. the failed one
+    assert bus.torque == {1: 1, 2: 0, 3: 0}
+    assert bus.closed and pub._port_handler is None  # noqa: SLF001
+    pub.stop()  # harmless after a failed start (port closed, nothing written)
+    assert _torque_writes(bus, 0) == [3, 2]
+
+
+def test_goal_readback_mismatch_or_failure_refuses_torque(monkeypatch: pytest.MonkeyPatch) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    for setup, match in (
+        (lambda b: setattr(b, "goal_offset", 10), "goal != present"),
+        (lambda b: setattr(b, "drop_goal_write", True), "goal != present"),  # stale register 0
+        (lambda b: setattr(b, "goal_read_rc", -3001), "goal-position readback failed"),
+    ):
+        bus = _Bus({1: DXL_CENTER + 300, 2: DXL_CENTER - 100})
+        setup(bus)
+        _bus_sdk(monkeypatch, bus)
+        pub = _pub(directions_validated=True)
+        with pytest.raises(DynamixelFault, match=match):
+            pub.start()
+        assert _torque_writes(bus, 1) == [] and bus.torque == {1: 0, 2: 0}
+        assert bus.closed
+    # within tolerance (+-2 units) is accepted
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.goal_offset = 2
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True)
+    pub.start()
+    pub.stop()
+    assert _torque_writes(bus, 1) == [1, 2]
+
+
+def test_profile_velocity_acceleration_written_before_torque_and_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from publisher.dynamixel_publisher import (
+        ADDR_PROFILE_ACCELERATION, ADDR_PROFILE_VELOCITY, DynamixelFault)
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True)
+    pub._open()  # noqa: SLF001
+    w4 = [(e[1], e[2], e[3]) for e in bus.events if e[0] == "write4"]
+    assert sorted(w4) == sorted([(1, ADDR_PROFILE_ACCELERATION, 100), (2, ADDR_PROFILE_ACCELERATION, 100),
+                                 (1, ADDR_PROFILE_VELOCITY, 150), (2, ADDR_PROFILE_VELOCITY, 150)])
+    last_w4 = max(i for i, e in enumerate(bus.events) if e[0] == "write4")
+    first_torque = min(i for i, e in enumerate(bus.events) if e[0] == "torque")
+    assert last_w4 < first_torque
+    # unset -> refused before anything is written
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match="profile_velocity / profile_acceleration not set"):
+        _pub(directions_validated=True, profile_velocity=None).start()
+    assert bus.events == []
+    # 0 (= unlimited on the servo) / out of range / non-int refused at construction
+    for bad in (0, -1, 40000, 1.5, True):
+        with pytest.raises(ValueError, match="profile_velocity"):
+            _pub(profile_velocity=bad)
+    # a failed (status-checked) profile write refuses torque
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.write4_rc = -3001
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match="profile acceleration write failed"):
+        _pub(directions_validated=True).start()
+    assert _torque_writes(bus, 1) == []
+
+
+def test_start_refused_on_hardware_error_time_based_profile_or_unknown_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from publisher.dynamixel_publisher import ADDR_HARDWARE_ERROR_STATUS, DynamixelFault
+
+    for setup, match in (
+        (lambda b: b.hw_error.update({2: 0x20}), "Hardware Error Status 0x20 at start"),
+        (lambda b: b.read1_err.update({(1, ADDR_HARDWARE_ERROR_STATUS): 0x80}), "alert bit"),
+        (lambda b: b.read1_rc.update({(2, ADDR_HARDWARE_ERROR_STATUS): -3001}), "read of addr 70"),
+        (lambda b: b.drive_mode.update({1: 0x04}), "time-based"),
+    ):
+        bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+        setup(bus)
+        _bus_sdk(monkeypatch, bus)
+        with pytest.raises(DynamixelFault, match=match):
+            _pub(directions_validated=True).start()
+        assert bus.events == []  # nothing written to any servo
+    with pytest.raises(ValueError, match="unsupported dynamixel model"):
+        _pub(servos={"a": ServoSpec(1, "AX-12"), "b": ServoSpec(2, "MX-28")})
+
+
+def _ticking(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    t = [100.0]
+    monkeypatch.setattr("publisher.dynamixel_publisher.time.monotonic", lambda: t[0])
+    return t
+
+
+def _cmd(**pos: float) -> JointCommand:
+    return JointCommand(timestamp=0.0, positions=dict(pos), source_frame_ts=0.0)
+
+
+def test_hardware_error_bit_during_operation_faults_and_estops(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.safety import SafetyConfig, SafetyLayer
+    from publisher.dynamixel_publisher import ADDR_HARDWARE_ERROR_STATUS, DynamixelFault
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, hw_error_check_hz=5.0)
+    pub._open()  # noqa: SLF001
+    t = _ticking(monkeypatch)
+    safety = SafetyLayer(publisher=pub, config=SafetyConfig(watchdog_thread=False,
+                                                            allow_without_deadman=True))
+    for _ in range(50):  # 0.5 s healthy at 100 Hz
+        t[0] += 0.01
+        pub._emit(_cmd(a=0.0))  # noqa: SLF001
+    assert not pub.faulted
+    bus.hw_error[2] = 0x20  # overload on servo b
+    with pytest.raises(DynamixelFault, match=r"b \(id=2\): Hardware Error Status 0x20"):
+        for _ in range(100):  # one full sweep takes 1/5 s
+            t[0] += 0.01
+            pub._emit(_cmd(a=0.0))  # noqa: SLF001
+    assert pub.faulted
+    safety.watchdog_tick()
+    assert safety.estopped
+    with pytest.raises(DynamixelFault):  # stays faulted: no more goal writes
+        pub._emit(_cmd(a=0.0))  # noqa: SLF001
+    # alert bit in the status packet alone (status register read 0) also faults
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True)
+    pub._open()  # noqa: SLF001
+    bus.read1_err[(1, ADDR_HARDWARE_ERROR_STATUS)] = 0x80
+    with pytest.raises(DynamixelFault, match="Hardware Error Status"):
+        for _ in range(100):
+            t[0] += 0.01
+            pub._emit(_cmd(a=0.0))  # noqa: SLF001
+
+
+def test_hardware_status_polling_is_rate_limited_one_read_per_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    reads: list[int] = []
+    pub = _pub(directions_validated=True, hw_error_check_hz=4.0)
+    pub._open()  # noqa: SLF001
+    orig = pub._packet_handler.read1ByteTxRx  # noqa: SLF001
+
+    def counting(port, i, addr):
+        reads.append(i)
+        return orig(port, i, addr)
+
+    pub._packet_handler.read1ByteTxRx = counting  # noqa: SLF001
+    t = _ticking(monkeypatch)
+    for _ in range(100):  # 1 s at 100 Hz
+        t[0] += 0.01
+        before = len(reads)
+        pub._emit(_cmd(a=0.0))  # noqa: SLF001
+        assert len(reads) - before <= 1
+    assert 7 <= len(reads) <= 9  # 4 Hz sweep x 2 servos = 8 reads/s
+    assert set(reads) == {1, 2}
+
+
+def test_consecutive_read_failures_fault(monkeypatch: pytest.MonkeyPatch) -> None:
+    from publisher.dynamixel_publisher import ADDR_HARDWARE_ERROR_STATUS, DynamixelFault
+
+    # Hardware Error Status reads of ONE servo failing (the other answers fine).
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, read_fail_limit=3)
+    pub._open()  # noqa: SLF001
+    t = _ticking(monkeypatch)
+    bus.read1_rc[(2, ADDR_HARDWARE_ERROR_STATUS)] = -3001
+    n = 0
+    with pytest.raises(DynamixelFault, match=r"b \(id=2\): 3 consecutive"):
+        for n in range(1, 200):
+            t[0] += 0.01
+            pub._emit(_cmd(a=0.0))  # noqa: SLF001
+    assert pub.faulted and n > 10  # not on the first failure
+
+    # Present Position reads (current_joint_state): N consecutive -> faulted;
+    # a success in between resets the count.
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, read_fail_limit=3)
+    pub._open()  # noqa: SLF001
+    bus.present_rc = -3001
+    assert pub.current_joint_state() == {} and pub.current_joint_state() == {}
+    bus.present_rc = COMM_SUCCESS
+    assert pub.current_joint_state() != {}
+    bus.present_rc = -3001
+    assert pub.current_joint_state() == {} and pub.current_joint_state() == {}
+    assert not pub.faulted
+    assert pub.current_joint_state() == {}
+    assert pub.faulted
+    with pytest.raises(DynamixelFault, match="3 consecutive present-position read failures"):
+        pub._emit(_cmd(a=0.0))  # noqa: SLF001
+
+
+def test_on_exit_hold_keeps_torque_and_logs_loudly(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True)  # default on_exit = hold
+    pub.start()
+    with caplog.at_level(logging.CRITICAL):
+        pub.stop()
+    assert _torque_writes(bus, 0) == [] and bus.torque == {1: 1, 2: 1}
+    assert bus.closed
+    assert any("on_exit=hold" in r.getMessage() and "STIFF" in r.getMessage()
+               and "hardware E-stop" in r.getMessage() for r in caplog.records)
+    with pytest.raises(ValueError, match="on_exit"):
+        _pub(on_exit="limp")
+
+
+def test_on_exit_release_turns_torque_off_unless_estop_or_fault(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, on_exit="release")
+    pub.start()
+    with caplog.at_level(logging.WARNING):
+        pub.stop()
+    assert sorted(_torque_writes(bus, 0)) == [1, 2] and bus.torque == {1: 0, 2: 0}
+    assert any("on_exit=release" in r.getMessage() and "DROP" in r.getMessage()
+               for r in caplog.records)
+
+    # after an E-stop (SafetyLayer calls on_estop) -> never released
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, on_exit="release")
+    pub.start()
+    pub.on_estop()
+    pub.stop()
+    assert _torque_writes(bus, 0) == [] and bus.torque == {1: 1, 2: 1}
+
+    # after a fault -> never released
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, on_exit="release")
+    pub.start()
+    pub._latch_fault("test fault")  # noqa: SLF001
+    pub.stop()
+    assert _torque_writes(bus, 0) == [] and bus.torque == {1: 1, 2: 1}
+
+
+def test_estop_via_safety_layer_marks_publisher_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.safety import SafetyConfig, SafetyLayer
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, on_exit="release")
+    safety = SafetyLayer(publisher=pub, config=SafetyConfig(watchdog_thread=False,
+                                                            allow_without_deadman=True))
+    safety.start()
+    safety.trigger_estop("test")
+    safety.stop()
+    assert _torque_writes(bus, 0) == [] and bus.torque == {1: 1, 2: 1}
+
+
+def test_jog_script_target_within_jog_window_and_speed() -> None:
+    from publisher.dynamixel_publisher import (
+        JOG_LIMIT_RAD, JOG_MAX_VELOCITY_RAD_S, jog_script_target)
+
+    dt = 0.001
+    vals = [jog_script_target(k * dt) for k in range(10_000)]
+    assert max(abs(v) for v in vals) <= min(0.2, JOG_LIMIT_RAD)
+    assert max(abs(b - a) / dt for a, b in zip(vals, vals[1:])) <= min(0.3, JOG_MAX_VELOCITY_RAD_S)
+
+
+# ----------------------------------------------------------- app/main.py gates
+def test_hardware_publisher_refused_without_deadman() -> None:
+    from app.main import DeadmanRequiredError, check_deadman_policy, run
+
+    for kind, jog in (("dynamixel", None), ("dynamixel", "a"), ("udp", None)):
+        with pytest.raises(DeadmanRequiredError, match="--deadman"):
+            # refused before the config is even read / any device is opened
+            run(config_path="does/not/exist.yaml", tracker_kind="realsense",
+                publisher_kind=kind, require_deadman=False, dxl_jog=jog)
+    check_deadman_policy("dynamixel", True)
+    for sim in ("mock", "mujoco", "pybullet"):
+        check_deadman_policy(sim, False)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--publisher", "dynamixel"],
+        ["--publisher", "dynamixel", "--dxl-jog", "r_elbow"],
+        ["--publisher", "dynamixel", "--allow-no-deadman"],
+        ["--publisher", "dynamixel", "--deadman", "--allow-no-deadman"],
+        ["--publisher", "udp"],
+        ["--publisher", "mock"],  # sim without deadman needs the explicit flag
+        ["--publisher", "dynamixel", "--deadman", "--dxl-jog-scripted"],
+    ],
+)
+def test_cli_refuses_unsafe_deadman_combinations(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    import app.main as app_main
+
+    def boom(**kw):
+        raise AssertionError("run() must not be reached")
+
+    monkeypatch.setattr(app_main, "run", boom)
+    monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", *argv])
+    with pytest.raises(SystemExit) as exc:
+        app_main.main()
+    assert exc.value.code == 2
+
+
+def test_cli_allows_sim_with_explicit_allow_no_deadman(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.main as app_main
+
+    got: dict = {}
+    monkeypatch.setattr(app_main, "run", lambda **kw: got.update(kw))
+    monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher", "mock",
+                                      "--allow-no-deadman"])
+    app_main.main()
+    assert got["publisher_kind"] == "mock" and got["require_deadman"] is False
+    monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher",
+                                      "dynamixel", "--deadman", "--dxl-jog", "r_elbow",
+                                      "--dxl-jog-scripted"])
+    app_main.main()
+    assert got["require_deadman"] is True and got["dxl_jog_scripted"] is True
+
+
+def test_failed_publisher_start_still_stops_tracker_and_publisher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.main as app_main
+
+    calls: list[str] = []
+
+    class Tracker:
+        def start(self):
+            calls.append("tracker.start")
+
+        def stop(self):
+            calls.append("tracker.stop")
+
+        def stream(self):
+            return iter(())
+
+    class FailingPublisher:
+        faulted = False
+
+        def start(self):
+            calls.append("pub.start")
+            raise RuntimeError("torque enable failed (fake)")
+
+        def stop(self):
+            calls.append("pub.stop")
+
+        def set_target(self, c):
+            raise AssertionError("nothing may be sent")
+
+        def current(self):
+            return None
+
+    monkeypatch.setattr(app_main, "_build_tracker", lambda *a: Tracker())
+    monkeypatch.setattr(app_main, "_build_publisher", lambda *a: FailingPublisher())
+    with pytest.raises(RuntimeError, match="torque enable failed"):
+        app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
+                     publisher_kind="mock", duration_s=1.0)
+    assert calls == ["tracker.start", "pub.start", "pub.stop", "tracker.stop"]
+
+
+def test_build_publisher_reads_backstop_and_exit_config() -> None:
+    from app.main import _build_publisher, _load_config
+
+    cfg = _load_config("config/ubp.yaml")
+    pub = _build_publisher(cfg, "dynamixel")
+    assert pub._profile_velocity == 150 and pub._profile_acceleration == 100  # noqa: SLF001
+    assert pub._on_exit == "hold" and pub._read_fail_limit == 3  # noqa: SLF001
+    assert pub._port_handler is None  # noqa: SLF001 - construction opens nothing
+    del cfg["publisher"]["dynamixel"]["profile_velocity"]
+    assert _build_publisher(cfg, "dynamixel")._profile_velocity is None  # noqa: SLF001 - start refuses
+
+
+def test_scripted_jog_loop_commands_only_the_jog_joint() -> None:
+    from app.main import _run_jog_scripted
+
+    t = [0.0]
+    events: list = []
+
+    class FakeSafety:
+        estopped = False
+
+        def start(self):
+            events.append("start")
+
+        def stop(self):
+            events.append("stop")
+
+        def update(self, cmd, conf):
+            events.append((dict(cmd.positions), conf))
+
+    out = _run_jog_scripted(FakeSafety(), None, "r", "r_elbow", 0.01, 2.0,
+                            clock=lambda: t[0], sleep=lambda d: t.__setitem__(0, t[0] + d))
+    cmds = [e for e in events if isinstance(e, tuple)]
+    assert events[0] == "start" and events[-1] == "stop"
+    assert 190 <= len(cmds) <= 202 and out["frames"] == len(cmds)
+    assert all(set(p) == {"r_elbow"} and abs(p["r_elbow"]) <= 0.15 and c == 1.0 for p, c in cmds)

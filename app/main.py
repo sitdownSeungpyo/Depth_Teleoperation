@@ -20,7 +20,14 @@ import yaml
 
 from core.aligner import resolve_gravity_up
 from core.safety import PynputHotkey, SafetyLayer
-from core.teleop_step import TeleopStep, build_filter, build_safety_config, cycle_dt_from_cfg
+from core.teleop_step import (
+    SIM_PUBLISHERS,
+    TeleopStep,
+    build_filter,
+    build_safety_config,
+    cycle_dt_from_cfg,
+)
+from core.types import JointCommand
 from publisher.mock_publisher import MockPublisher
 from publisher.udp_publisher import UdpPublisherSkeleton
 from tracker.body_backend import BodyBackend, MediaPipeBodyBackend
@@ -28,6 +35,23 @@ from tracker.hand_backend import HandBackend, MediaPipeHandBackend
 from tracker.mock_tracker import MockTracker
 
 log = logging.getLogger(__name__)
+
+
+class DeadmanRequiredError(ValueError):
+    """A non-simulator publisher (real hardware) was asked to run without the
+    deadman / E-stop hotkeys."""
+
+
+def check_deadman_policy(publisher_kind: str, require_deadman: bool) -> None:
+    """Every non-sim publisher (dynamixel incl. --dxl-jog, udp, ...) needs the
+    deadman hotkey: without it core.teleop_step sets allow_without_deadman and
+    commands flow with no deadman and no E-stop key. No override exists."""
+    if publisher_kind not in SIM_PUBLISHERS and not require_deadman:
+        raise DeadmanRequiredError(
+            f"refusing to run publisher {publisher_kind!r} without --deadman: it drives real "
+            "hardware, and without the hotkey backend there is no deadman and no E-stop key. "
+            "Re-run with --deadman (--allow-no-deadman is simulator-only)."
+        )
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -97,8 +121,22 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str, dxl_jog: str | No
                                in (cfg.get("filter") or {}).get("mechanical_limits", {}).items()},
             mode="jog" if dxl_jog else "teleop",
             jog_joint=dxl_jog,
+            # No code defaults for the servo-side backstop: unset -> start refused.
+            profile_velocity=_opt_int(dxl_cfg.get("profile_velocity")),
+            profile_acceleration=_opt_int(dxl_cfg.get("profile_acceleration")),
+            on_exit=str(dxl_cfg.get("on_exit", "hold")),
+            hw_error_check_hz=float(dxl_cfg.get("hw_error_check_hz", 4.0)),
+            read_fail_limit=int(dxl_cfg.get("read_fail_limit", 3)),
         )
     raise ValueError(f"unknown publisher: {publisher_kind}")
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or float(value) != int(value):
+        raise ValueError(f"expected an integer register value, got {value!r}")
+    return int(value)
 
 
 def _build_body_backend(rs_cfg: dict[str, Any], pose_cfg: dict[str, Any]) -> BodyBackend:
@@ -261,6 +299,56 @@ def _poll_reset_key(safety: SafetyLayer, hotkey: Any, reset_key: str, was_presse
     return pressed
 
 
+def _run_jog_scripted(
+    safety: SafetyLayer,
+    hotkey: Any,
+    reset_key: str,
+    joint: str,
+    loop_dt: float,
+    duration_s: float | None,
+    clock: Any = time.perf_counter,
+    sleep: Any = time.sleep,
+) -> dict[str, float]:
+    """--dxl-jog-scripted: no tracker; ``joint`` follows jog_script_target(t)
+    (fixed sine, |A| 0.15 rad, peak 0.24 rad/s) through the normal safety layer
+    (deadman / E-stop hold / slew / watchdog) and the publisher's jog window and
+    rate limit. For bench direction checks without an operator in view."""
+    from publisher.dynamixel_publisher import jog_script_target
+
+    log.warning("!!! scripted jog: %s follows a fixed sine (amplitude 0.15 rad) while the "
+                "deadman is held — NOT the tracked pose !!!", joint)
+    sent = 0
+    reset_was_pressed = False
+    t0 = clock()
+    try:
+        safety.start()
+        next_tick = clock()
+        while True:
+            now = clock()
+            if duration_s is not None and now - t0 > duration_s:
+                break
+            reset_was_pressed = _poll_reset_key(safety, hotkey, reset_key, reset_was_pressed)
+            safety.update(JointCommand(timestamp=now,
+                                       positions={joint: jog_script_target(now - t0)},
+                                       source_frame_ts=now), 1.0)
+            sent += 1
+            next_tick += loop_dt
+            delay = next_tick - clock()
+            if delay > 0:
+                sleep(delay)
+            else:
+                next_tick = clock()
+    except Exception as exc:
+        log.exception("scripted jog failed")
+        if not safety.estopped:
+            safety.trigger_estop(f"control error: {type(exc).__name__}")
+        raise
+    finally:
+        safety.stop()
+    return {"frames": float(sent), "rate_hz": sent / max(clock() - t0, 1e-6),
+            "latency_p95_s": 0.0, "latency_p50_s": 0.0}
+
+
 def _percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
@@ -275,7 +363,14 @@ def run(
     duration_s: float | None = None,
     require_deadman: bool = False,
     dxl_jog: str | None = None,
+    dxl_jog_scripted: bool = False,
 ) -> dict[str, float]:
+    # Before anything touches a device (camera, serial port).
+    check_deadman_policy(publisher_kind, require_deadman)
+    if dxl_jog is not None and publisher_kind != "dynamixel":
+        raise ValueError("--dxl-jog requires --publisher dynamixel")
+    if dxl_jog_scripted and dxl_jog is None:
+        raise ValueError("--dxl-jog-scripted requires --dxl-jog JOINT")
     cfg = _load_config(config_path)
     main_cfg = cfg.get("main", {})
     loop_rate = float(main_cfg.get("loop_rate_hz", 60))
@@ -283,9 +378,14 @@ def run(
     log_every = int(main_cfg.get("latency_log_every", 30))
     p95_budget = float(main_cfg.get("latency_p95_budget_s", 0.1))
 
+    if dxl_jog_scripted:
+        publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
+        safety, hotkey, reset_key = _build_safety(
+            cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
+        )
+        return _run_jog_scripted(safety, hotkey, reset_key, str(dxl_jog), loop_dt, duration_s)
+
     tracker = _build_tracker(cfg, tracker_kind, replay)
-    if dxl_jog is not None and publisher_kind != "dynamixel":
-        raise ValueError("--dxl-jog requires --publisher dynamixel")
     publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
     safety, hotkey, reset_key = _build_safety(
         cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
@@ -312,9 +412,6 @@ def run(
     start = time.perf_counter()
     post_calib_start: float | None = None
     frame_count = 0
-
-    tracker.start()
-    safety.start()
 
     # D8 (cpp/docs/APP_LOOP_AND_IPC.md §5.5): the control loop never blocks in
     # tracker.stream(). A pump thread iterates it into a 1-slot drop-oldest
@@ -346,10 +443,15 @@ def run(
             stream_done.set()
 
     pump = threading.Thread(target=_pump, name="tracker-pump", daemon=True)
-    pump.start()
-    step.start(time.perf_counter())
 
+    # Start-up is inside the try: a failed start (e.g. the publisher refusing,
+    # after rolling back its own torque enables) still stops the safety layer /
+    # publisher and the tracker in the finally block.
     try:
+        tracker.start()
+        safety.start()
+        pump.start()
+        step.start(time.perf_counter())
         while True:
             # Wake at least every cycle, and exactly at the next D8 threshold.
             timeout = step.cycle_dt
@@ -416,11 +518,14 @@ def run(
         raise
     finally:
         pump_stop.set()
-        safety.stop()
-        tracker.stop()
-        pump.join(timeout=2.0)
-        if pump.is_alive():
-            log.error("tracker pump thread did not stop within 2 s")
+        try:
+            safety.stop()
+        finally:
+            tracker.stop()
+            if pump.ident is not None:
+                pump.join(timeout=2.0)
+                if pump.is_alive():
+                    log.error("tracker pump thread did not stop within 2 s")
 
     end = time.perf_counter()
     base = post_calib_start if post_calib_start is not None else start
@@ -457,18 +562,47 @@ def main() -> None:
     parser.add_argument(
         "--deadman",
         action="store_true",
-        help="require dead-man hotkey to be held for commands to flow (default: off)",
+        help="require dead-man hotkey to be held for commands to flow. REQUIRED for every "
+             "non-simulator publisher (dynamixel, udp)",
+    )
+    parser.add_argument(
+        "--allow-no-deadman",
+        action="store_true",
+        help="simulator publishers only (mock/mujoco/pybullet): run WITHOUT a deadman / "
+             "E-stop key. Refused with any hardware publisher",
     )
     parser.add_argument(
         "--dxl-jog",
         default=None,
         metavar="JOINT",
         help="dynamixel bench jog mode: only JOINT moves, within +-0.2 rad at <= 0.3 rad/s "
-             "(the only mode allowed with joint_directions.validated: false)",
+             "(the only mode allowed with joint_directions.validated: false). JOINT still "
+             "FOLLOWS THE LIVE TRACKED POSE; see --dxl-jog-scripted",
+    )
+    parser.add_argument(
+        "--dxl-jog-scripted",
+        action="store_true",
+        help="with --dxl-jog: ignore tracking (no camera); JOINT follows a fixed sine "
+             "(amplitude 0.15 rad, peak 0.24 rad/s) while the deadman is held",
     )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
+    if args.publisher not in SIM_PUBLISHERS:
+        if args.allow_no_deadman:
+            parser.error(f"--allow-no-deadman is simulator-only; refused with --publisher "
+                         f"{args.publisher} (real hardware)")
+        if not args.deadman:
+            parser.error(f"--publisher {args.publisher} drives real hardware: --deadman is "
+                         "required (deadman + E-stop hotkeys)")
+    elif not args.deadman and not args.allow_no_deadman:
+        parser.error("no deadman: pass --deadman, or --allow-no-deadman to run this simulator "
+                     "without one")
+    if args.dxl_jog_scripted and args.dxl_jog is None:
+        parser.error("--dxl-jog-scripted requires --dxl-jog JOINT")
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.allow_no_deadman and not args.deadman:
+        log.warning("!!! --allow-no-deadman: simulator %s runs WITHOUT a deadman or E-stop key !!!",
+                    args.publisher)
     run(
         config_path=args.config,
         tracker_kind=args.tracker,
@@ -477,6 +611,7 @@ def main() -> None:
         duration_s=args.duration,
         require_deadman=args.deadman,
         dxl_jog=args.dxl_jog,
+        dxl_jog_scripted=args.dxl_jog_scripted,
     )
 
 

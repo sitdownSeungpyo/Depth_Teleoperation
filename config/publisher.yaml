@@ -14,6 +14,26 @@ publisher:
   dynamixel:
     port: COM5              # PYO님 환경에 맞게 변경
     baud: 1000000
+    # ★ 서보 자체 속도/가속 백스톱 (Profile Velocity addr 112 / Profile Acceleration
+    #   addr 108, velocity-based profile, RAW 레지스터 단위). 필수 — 없으면 시작 거부,
+    #   0(=무제한) 거부. 소프트웨어 한계(safety 출력 slew 3.0 rad/s, filter 가속
+    #   30 rad/s²)보다 약간 위로 두어 정상 동작은 막지 않고 소프트웨어 이상 시만 잡음.
+    #   단위 환산은 ROBOTIS e-Manual 값(0.229 rpm/unit, 214.577 rev/min²/unit) 기준 —
+    #   실기 미검증:
+    #     profile_velocity 150     ≈ 34.4 rpm ≈ 3.6 rad/s
+    #     profile_acceleration 100 ≈ 21458 rev/min² ≈ 37 rad/s²
+    profile_velocity: 150
+    profile_acceleration: 100
+    # 종료 시 토크: hold(기본, 운영 결정 D10) = 토크 ON 유지, 마지막 목표 자세로 굳어
+    #   있음 → 하드웨어 E-stop/전원 스위치로 내릴 것(팔 받친 뒤). release = 모든 서보
+    #   토크 OFF → 중력 받는 팔이 떨어짐, 반드시 받친 상태에서만(명시적 opt-in).
+    #   E-stop 또는 fault 이후에는 설정과 무관하게 절대 자동 release 하지 않음.
+    on_exit: hold
+    # 동작 중 Hardware Error Status(addr 70) 감시: tick 당 서보 1개 round-robin,
+    # 전체 한 바퀴 hw_error_check_hz. 0 아닌 값 → fault → watchdog E-stop.
+    hw_error_check_hz: 4
+    # 같은 서보의 error-status 읽기 / present-position 읽기가 연속 N번 실패하면 fault.
+    read_fail_limit: 3
     # Servo ID + 모델 — 사용자 확정 후 ID 채우기 (14 DOF, no torso_yaw)
     servos:
       r_shoulder_pitch: {id: 1,  model: MX-64}

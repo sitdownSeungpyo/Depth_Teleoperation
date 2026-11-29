@@ -25,13 +25,29 @@ from publisher.base import InterpolatingPublisherBase
 
 log = logging.getLogger(__name__)
 
-# Protocol 2.0 control table — MX-64, MX-28, XL430 모두 동일
+# Protocol 2.0 control table — MX-64, MX-28 (2.0 firmware), XL430, 2XL430 모두 동일
+# (ROBOTIS e-Manual X-series / MX(2.0) tables; not board-verified here).
+ADDR_DRIVE_MODE = 10  # bit 2: 0 = velocity-based profile, 1 = time-based
+DRIVE_MODE_TIME_BASED_BIT = 0x04
 ADDR_TORQUE_ENABLE = 64
+ADDR_HARDWARE_ERROR_STATUS = 70  # 1 byte; non-zero = overload / overheat / voltage / ...
+ADDR_PROFILE_ACCELERATION = 108  # 4 byte, velocity-based: 214.577 rev/min^2 per unit
+ADDR_PROFILE_VELOCITY = 112  # 4 byte, velocity-based: 0.229 rev/min per unit, 0 = unlimited
 ADDR_GOAL_POSITION = 116
 LEN_GOAL_POSITION = 4
 ADDR_PRESENT_POSITION = 132
 LEN_PRESENT_POSITION = 4
 FEEDBACK_ERROR_LOG_INTERVAL_S = 5.0
+# Models whose control table is the one above. Any other model string is
+# refused: the profile / error-status addresses would be a guess.
+SUPPORTED_MODELS = frozenset({"MX-64", "MX-28", "XL430", "2XL430"})
+# Protocol 2.0 status-packet error byte: bit 7 = Alert (Hardware Error Status
+# is non-zero), bits 0-6 = instruction error number.
+STATUS_ALERT_BIT = 0x80
+# Goal Position readback before torque enable must match what was written.
+GOAL_READBACK_TOL_UNITS = 2
+PROFILE_REGISTER_MAX = 32767
+ON_EXIT_MODES = ("hold", "release")
 
 DXL_RESOLUTION = 4096  # units per revolution
 DXL_CENTER = 2048  # unit at angle 0
@@ -41,10 +57,24 @@ DXL_CENTER = 2048  # unit at angle 0
 # at <= JOG_MAX_VELOCITY_RAD_S; every other servo holds its present position.
 JOG_LIMIT_RAD = 0.2
 JOG_MAX_VELOCITY_RAD_S = 0.3
+# Scripted jog (app.main --dxl-jog-scripted): the jog joint follows a fixed sine
+# instead of the tracked pose (direction checks without an operator in front of
+# the camera). Peak velocity 2*pi*A/T = 0.236 rad/s <= JOG_MAX_VELOCITY_RAD_S;
+# the jog window / rate limiter and the safety layer still apply on top.
+JOG_SCRIPT_AMPLITUDE_RAD = 0.15
+JOG_SCRIPT_PERIOD_S = 4.0
+assert JOG_SCRIPT_AMPLITUDE_RAD <= JOG_LIMIT_RAD
+assert 2.0 * math.pi * JOG_SCRIPT_AMPLITUDE_RAD / JOG_SCRIPT_PERIOD_S <= JOG_MAX_VELOCITY_RAD_S
+
+
+def jog_script_target(t_s: float) -> float:
+    """Scripted jog target (model rad) ``t_s`` seconds after the script started."""
+    return JOG_SCRIPT_AMPLITUDE_RAD * math.sin(2.0 * math.pi * t_s / JOG_SCRIPT_PERIOD_S)
 
 
 class DynamixelFault(RuntimeError):
-    """A bus / servo operation failed (torque enable, goal write)."""
+    """A bus / servo operation failed (torque enable, goal write / readback,
+    Hardware Error Status, repeated read failures)."""
 
 
 def angle_rad_to_dxl_unit(angle_rad: float) -> int:
@@ -144,13 +174,36 @@ class DynamixelPublisher(InterpolatingPublisherBase):
     wrong way. ``mode="jog"`` (bench procedure, allowed unvalidated) moves only
     ``jog_joint``, clamped to +-JOG_LIMIT_RAD (model) at <= JOG_MAX_VELOCITY_RAD_S,
     and refuses to start if that joint's present position is outside the window.
+    NOTE: jog mode still FOLLOWS THE LIVE TRACKED POSE of that joint (the
+    operator's arm, through the safety layer) — it only limits how far and how
+    fast. For a direction check without an operator use app.main
+    ``--dxl-jog-scripted`` (fixed sine, :func:`jog_script_target`).
 
-    Start sequence (hw-safety F-D): read Present Position of every servo, write
-    it as Goal Position, then enable torque — torque-on causes no motion. A
-    servo absent from a command (never commanded, e.g. a wrist not yet seen)
-    is held at its present / last commanded position. Torque-enable, goal-write
-    and read failures raise :class:`DynamixelFault` (start refused; during
-    operation the worker stops and ``faulted`` -> watchdog E-stop).
+    Start sequence (hw-safety F-D): per servo, Hardware Error Status must be 0,
+    Drive Mode velocity-based, and the current Torque Enable state is noted;
+    Present Position of every servo is written as Goal Position and Goal
+    Position is read back (mismatch -> refused); Profile Velocity / Profile
+    Acceleration are written (``profile_velocity`` / ``profile_acceleration``,
+    raw register units, REQUIRED: a servo-side speed / acceleration backstop);
+    then torque is enabled — torque-on causes no motion. If any step fails, the
+    servos THIS start enabled are torqued off again (they were torque-off
+    before), the port is closed and :class:`DynamixelFault` is raised. A servo
+    absent from a command is held at its present / last commanded position.
+
+    During operation the worker also reads ONE servo's Hardware Error Status
+    per tick, rate-limited to a full sweep at ``hw_error_check_hz``: a non-zero
+    status (or the status-packet alert bit), ``read_fail_limit`` consecutive
+    failed reads of one servo, or ``read_fail_limit`` consecutive failed
+    Present Position reads (:meth:`current_joint_state`) latch ``faulted``: the
+    worker stops sending and the safety watchdog E-stops.
+
+    Exit (``on_exit``): ``"hold"`` (default, operator decision D10) leaves the
+    torque ON, holding the last goal sent — the robot stays STIFF after the
+    program ends and must be powered down via the hardware E-stop / power
+    switch. ``"release"`` (explicit opt-in) turns torque off on every servo:
+    gravity-loaded arms DROP, support them first. After an E-stop
+    (:meth:`on_estop`) or a fault the publisher never releases automatically,
+    whatever ``on_exit`` says.
     """
 
     def __init__(
@@ -167,8 +220,31 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         mechanical_limits: dict[str, tuple[float, float]] | None = None,
         mode: str = "teleop",
         jog_joint: str | None = None,
+        profile_velocity: int | None = None,
+        profile_acceleration: int | None = None,
+        on_exit: str = "hold",
+        hw_error_check_hz: float = 4.0,
+        read_fail_limit: int = 3,
     ) -> None:
         super().__init__(rate_hz=rate_hz)
+        unsupported = sorted(f"{j}={s.model}" for j, s in servos.items()
+                             if s.model not in SUPPORTED_MODELS)
+        if unsupported:
+            raise ValueError("unsupported dynamixel model(s) (control table unknown): "
+                             + ", ".join(unsupported))
+        for name, value in (("profile_velocity", profile_velocity),
+                            ("profile_acceleration", profile_acceleration)):
+            # None is allowed here and refused at start (no silent default);
+            # 0 means "unlimited" on the servo and is refused.
+            if value is not None and not (isinstance(value, int) and not isinstance(value, bool)
+                                          and 1 <= value <= PROFILE_REGISTER_MAX):
+                raise ValueError(f"{name} must be an int in 1..{PROFILE_REGISTER_MAX}, got {value!r}")
+        if on_exit not in ON_EXIT_MODES:
+            raise ValueError(f"dynamixel on_exit must be one of {ON_EXIT_MODES}, got {on_exit!r}")
+        if not (math.isfinite(hw_error_check_hz) and hw_error_check_hz > 0.0):
+            raise ValueError(f"hw_error_check_hz must be > 0, got {hw_error_check_hz!r}")
+        if int(read_fail_limit) < 1:
+            raise ValueError(f"read_fail_limit must be >= 1, got {read_fail_limit!r}")
         missing = sorted(j for j in servos if j not in directions)
         if missing:
             raise ValueError(
@@ -200,6 +276,20 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         # the safety layer may read Present Position from the control thread.
         self._bus_lock = threading.Lock()
         self._feedback_error_logged_at: float | None = None
+        self._profile_velocity = profile_velocity
+        self._profile_acceleration = profile_acceleration
+        self._on_exit = on_exit
+        self._hw_check_interval_s = 1.0 / (float(hw_error_check_hz) * max(len(servos), 1))
+        self._read_fail_limit = int(read_fail_limit)
+        # Servos whose torque THIS start turned on (rolled back on a failed start).
+        self._enabled_by_start: list[str] = []
+        self._estop_seen = False
+        self._fault_reason: str | None = None
+        self._present_fail_streak = 0
+        self._hw_fail: dict[str, int] = {j: 0 for j in servos}
+        self._hw_idx = 0
+        self._hw_next_at: float | None = None
+        self._hw_error_logged_at: float | None = None
 
     def _open(self) -> None:
         try:
@@ -227,6 +317,32 @@ class DynamixelPublisher(InterpolatingPublisherBase):
             ADDR_GOAL_POSITION, LEN_GOAL_POSITION,
         )
 
+        if self._profile_velocity is None or self._profile_acceleration is None:
+            raise DynamixelFault(
+                "publisher.dynamixel.profile_velocity / profile_acceleration not set; "
+                "refusing to enable torque without the servo-side speed backstop"
+            )
+        # Per-servo pre-checks (nothing written yet): no latched hardware error,
+        # a velocity-based profile (time-based would make Profile Velocity a
+        # duration, i.e. no speed backstop), and the current torque state (a
+        # servo left torque-on by an on_exit=hold session is not ours to turn
+        # off if this start fails).
+        was_on: dict[str, bool] = {}
+        for joint, spec in self._servos.items():
+            hw = self._read1(joint, ADDR_HARDWARE_ERROR_STATUS, COMM_SUCCESS)
+            if hw != 0:
+                raise DynamixelFault(
+                    f"{joint} (id={spec.id}) Hardware Error Status 0x{hw:02x} at start; "
+                    "fix the cause and power-cycle the servo"
+                )
+            drive = self._read1(joint, ADDR_DRIVE_MODE, COMM_SUCCESS)
+            if drive & DRIVE_MODE_TIME_BASED_BIT:
+                raise DynamixelFault(
+                    f"{joint} (id={spec.id}) Drive Mode 0x{drive:02x} is time-based; "
+                    "Profile Velocity would not limit speed"
+                )
+            was_on[joint] = self._read1(joint, ADDR_TORQUE_ENABLE, COMM_SUCCESS) != 0
+
         # Goal := present position for every servo BEFORE torque enable, so
         # enabling torque does not move a servo to a stale Goal register.
         present = self._read_present_units()
@@ -243,12 +359,46 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                 )
             self._jog_last = model
         self._write_goal_units(dict(present), COMM_SUCCESS)
+        # The sync write has no status packet: read Goal Position back.
+        goal = self._sync_read_units(ADDR_GOAL_POSITION, LEN_GOAL_POSITION)
+        if goal is None:
+            raise DynamixelFault("goal-position readback failed at start; refusing to enable torque")
+        bad = [f"{j} (id={self._servos[j].id}) goal={goal[j]} present={present[j]}"
+               for j in self._servos
+               if abs(_signed32(goal[j]) - _signed32(present[j])) > GOAL_READBACK_TOL_UNITS]
+        if bad:
+            raise DynamixelFault("goal != present after the goal write; refusing to enable torque: "
+                                 + "; ".join(bad))
+
+        # Servo-side backstop (RAM area; status-checked per servo).
+        for addr, value, name in ((ADDR_PROFILE_ACCELERATION, self._profile_acceleration,
+                                   "profile acceleration"),
+                                  (ADDR_PROFILE_VELOCITY, self._profile_velocity,
+                                   "profile velocity")):
+            for joint, spec in self._servos.items():
+                with self._bus_lock:
+                    rc, err = self._packet_handler.write4ByteTxRx(
+                        self._port_handler, spec.id, addr, int(value)
+                    )
+                if rc != COMM_SUCCESS or err != 0:
+                    raise DynamixelFault(
+                        f"{name} write failed for {joint} (id={spec.id}): "
+                        f"{self._comm_str(rc)} (rc={rc}) err={err}"
+                    )
 
         if self._torque_on_start:
             for joint, spec in self._servos.items():
-                rc, err = self._packet_handler.write1ByteTxRx(
-                    self._port_handler, spec.id, ADDR_TORQUE_ENABLE, 1
-                )
+                if was_on[joint]:
+                    log.warning("torque was already ON for %s (id=%d), e.g. left holding by a "
+                                "previous on_exit=hold session", joint, spec.id)
+                    continue
+                # Recorded BEFORE the write: a lost status packet may still have
+                # enabled it, so a rollback turns it off too.
+                self._enabled_by_start.append(joint)
+                with self._bus_lock:
+                    rc, err = self._packet_handler.write1ByteTxRx(
+                        self._port_handler, spec.id, ADDR_TORQUE_ENABLE, 1
+                    )
                 if rc != COMM_SUCCESS or err != 0:
                     self._faulted = True
                     raise DynamixelFault(
@@ -256,16 +406,31 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                     )
                 log.info("torque enabled: %s id=%d model=%s", joint, spec.id, spec.model)
 
+    def _read1(self, joint: str, addr: int, comm_success: int) -> int:
+        """Read one byte of one servo; DynamixelFault on a comm / status error or
+        the status-packet alert bit (= Hardware Error Status non-zero)."""
+        spec = self._servos[joint]
+        with self._bus_lock:
+            data, rc, err = self._packet_handler.read1ByteTxRx(self._port_handler, spec.id, addr)
+        if rc != comm_success or err != 0:
+            alert = " (alert bit: hardware error)" if err & STATUS_ALERT_BIT else ""
+            raise DynamixelFault(
+                f"read of addr {addr} failed for {joint} (id={spec.id}): "
+                f"{self._comm_str(rc)} (rc={rc}) err={err}{alert}"
+            )
+        return int(data)
+
     def _read_present_units(self) -> dict[str, int] | None:
         """Raw Present Position (DXL units) of every servo; None on any failure."""
+        return self._sync_read_units(ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
+
+    def _sync_read_units(self, addr: int, length: int) -> dict[str, int] | None:
+        """Raw ``length``-byte register ``addr`` of every servo; None on any failure."""
         from dynamixel_sdk import COMM_SUCCESS, GroupSyncRead
 
         with self._bus_lock:
             try:
-                reader = GroupSyncRead(
-                    self._port_handler, self._packet_handler,
-                    ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION,
-                )
+                reader = GroupSyncRead(self._port_handler, self._packet_handler, addr, length)
                 for spec in self._servos.values():
                     if not reader.addParam(spec.id):
                         return None
@@ -273,13 +438,12 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                     return None
                 out: dict[str, int] = {}
                 for joint, spec in self._servos.items():
-                    if not reader.isAvailable(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION):
+                    if not reader.isAvailable(spec.id, addr, length):
                         return None
-                    out[joint] = int(reader.getData(spec.id, ADDR_PRESENT_POSITION,
-                                                    LEN_PRESENT_POSITION))
+                    out[joint] = int(reader.getData(spec.id, addr, length))
                 return out
             except Exception:  # noqa: BLE001 - any bus error == no reading
-                log.exception("present-position read failed")
+                log.exception("sync read of addr %d failed", addr)
                 return None
 
     def _write_goal_units(self, units: dict[str, int], comm_success: int) -> None:
@@ -308,34 +472,124 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                 "moves, within +-%.2f rad at <= %.2f rad/s. !!!",
                 self._jog_joint, JOG_LIMIT_RAD, JOG_MAX_VELOCITY_RAD_S,
             )
-        self._open()
-        super().start()
+        if self._mode == "jog":
+            log.warning("jog mode: %s follows its COMMANDED value (the live tracked pose unless "
+                        "--dxl-jog-scripted), window / rate limited", self._jog_joint)
+        self._enabled_by_start = []
+        self._estop_seen = False
+        self._fault_reason = None
+        self._present_fail_streak = 0
+        self._hw_fail = {j: 0 for j in self._servos}
+        self._hw_next_at = None
+        try:
+            self._open()
+            super().start()
+        except BaseException:
+            self._abort_start()
+            raise
 
-    def stop(self) -> None:
-        super().stop()
+    def _abort_start(self) -> None:
+        """Failed start: torque OFF exactly the servos this start enabled (they
+        were torque-off before it), then close the port. Never raises."""
+        log.error("dynamixel start failed; rolling back")
+        if self._port_handler is not None and self._packet_handler is not None:
+            comm_success = _comm_success()
+            for joint in reversed(self._enabled_by_start):
+                spec = self._servos[joint]
+                try:
+                    rc, err = self._packet_handler.write1ByteTxRx(
+                        self._port_handler, spec.id, ADDR_TORQUE_ENABLE, 0
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    rc, err = None, f"{type(exc).__name__}: {exc}"
+                if rc != comm_success or err != 0:
+                    log.critical("!!! rollback torque OFF failed for %s (id=%d): rc=%s err=%s — "
+                                 "servo may still be STIFF; use the hardware E-stop !!!",
+                                 joint, spec.id, rc, err)
+                else:
+                    log.warning("rollback: torque off %s (id=%d)", joint, spec.id)
+        self._enabled_by_start = []
+        self._close_port()
+
+    def _close_port(self) -> None:
         if self._port_handler is not None:
             try:
-                # 토크는 안전을 위해 다음 세션에서 명시적으로 켜도록 disable
-                if self._torque_on_start and self._packet_handler is not None:
-                    for spec in self._servos.values():
-                        try:
-                            self._packet_handler.write1ByteTxRx(
-                                self._port_handler, spec.id, ADDR_TORQUE_ENABLE, 0
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
                 self._port_handler.closePort()
             except Exception as exc:  # noqa: BLE001
                 log.warning("port close failed: %s", exc)
-            self._port_handler = None
+        self._port_handler = None
+        self._group_sync_write = None
+
+    def on_estop(self) -> None:
+        """SafetyLayer E-stop hook (D10): torque stays ON holding the last sent
+        pose; marks the session so stop() never releases torque."""
+        self._estop_seen = True
+        log.warning("dynamixel: E-stop latched — torque stays ON holding the last goal and "
+                    "will NOT be released at exit (hardware E-stop / power switch to release)")
+
+    def stop(self) -> None:
+        super().stop()
+        if self._port_handler is None:
+            return
+        if not self._bus_lock.acquire(timeout=1.0):
+            log.critical("!!! dynamixel stop: bus busy (worker stuck?) — torque state unchanged, "
+                         "the robot may be STIFF; use the hardware E-stop / power switch !!!")
+            self._close_port()
+            return
+        try:
+            self._stop_locked()
+        finally:
+            self._bus_lock.release()
+
+    def _stop_locked(self) -> None:
+        release = self._on_exit == "release" and self._torque_on_start
+        if release and (self._estop_seen or self._faulted):
+            log.critical("!!! on_exit=release IGNORED after %s: torque stays ON holding the last "
+                         "goal. Support the arms, then power down via the hardware E-stop / "
+                         "power switch. !!!",
+                         "an E-stop" if self._estop_seen else
+                         f"a fault ({self._fault_reason or 'publisher fault'})")
+            release = False
+        if release:
+            comm_success = _comm_success()
+            log.warning("!!! on_exit=release: turning torque OFF on every servo — "
+                        "gravity-loaded arms DROP; they must be supported !!!")
+            for joint, spec in self._servos.items():
+                try:
+                    rc, err = self._packet_handler.write1ByteTxRx(
+                        self._port_handler, spec.id, ADDR_TORQUE_ENABLE, 0
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    rc, err = None, f"{type(exc).__name__}: {exc}"
+                if rc != comm_success or err != 0:
+                    log.critical("!!! torque OFF failed for %s (id=%d): rc=%s err=%s — the servo "
+                                 "may still be STIFF !!!", joint, spec.id, rc, err)
+        elif self._torque_on_start:
+            log.critical("!!! on_exit=hold: torque stays ON — the robot is STIFF, holding the "
+                         "last goal after exit. Power it down via the hardware E-stop / power "
+                         "switch (support the arms first). !!!")
+        self._close_port()
+
+    def _latch_fault(self, reason: str) -> None:
+        """Latch a fault: ``faulted`` -> watchdog E-stop; the worker raises on its
+        next tick and stops sending."""
+        if self._fault_reason is None:
+            self._fault_reason = reason
+            log.error("dynamixel fault: %s", reason)
+        self._faulted = True
 
     def _feedback_error(self, msg: str, *args: Any) -> dict[str, float]:
-        """Log a Present-Position read failure (rate-limited) and return {}."""
+        """Log a Present-Position read failure (rate-limited), count it toward a
+        fault (``read_fail_limit`` consecutive -> faulted) and return {}."""
         now = time.monotonic()
         last = self._feedback_error_logged_at
         if last is None or now - last >= FEEDBACK_ERROR_LOG_INTERVAL_S:
             log.error("present-position read failed: " + msg, *args)
             self._feedback_error_logged_at = now
+        self._present_fail_streak += 1
+        if self._present_fail_streak >= self._read_fail_limit:
+            self._latch_fault(f"{self._present_fail_streak} consecutive present-position "
+                              "read failures")
         return {}
 
     def _comm_str(self, rc: int) -> str:
@@ -381,6 +635,7 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                         return self._feedback_error("no data from %s (id=%d)", joint, spec.id)
                     raw = reader.getData(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
                     out[joint] = self._directions[joint].to_model(dxl_unit_to_angle_rad(raw))
+                self._present_fail_streak = 0
                 return out
             except Exception as exc:  # noqa: BLE001 - any bus error == no feedback
                 return self._feedback_error("%s: %s", type(exc).__name__, exc)
@@ -406,6 +661,8 @@ class DynamixelPublisher(InterpolatingPublisherBase):
     def _emit_locked(self, command: JointCommand) -> None:
         if self._port_handler is None or self._group_sync_write is None:
             return
+        if self._fault_reason is not None:
+            raise DynamixelFault(self._fault_reason)
         from dynamixel_sdk import COMM_SUCCESS
 
         if self._mode == "jog":
@@ -422,6 +679,59 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         # worker stops and `faulted` makes the watchdog E-stop.
         self._write_goal_units({j: self._hold_units[j] for j in self._servos if j in self._hold_units},
                                COMM_SUCCESS)
+        self._poll_hardware_error(COMM_SUCCESS)
+
+    def _poll_hardware_error(self, comm_success: int) -> None:
+        """Read Hardware Error Status of ONE servo (round robin): at most one
+        read per tick, a full sweep at ``hw_error_check_hz``. Raises
+        DynamixelFault (worker stops -> faulted -> watchdog E-stop) on a
+        non-zero status / alert bit, or on ``read_fail_limit`` consecutive
+        failed reads of the same servo. Bus lock held."""
+        now = time.monotonic()
+        if self._hw_next_at is not None and now < self._hw_next_at:
+            return
+        self._hw_next_at = now + self._hw_check_interval_s
+        joints = list(self._servos)
+        joint = joints[self._hw_idx % len(joints)]
+        self._hw_idx += 1
+        spec = self._servos[joint]
+        try:
+            data, rc, err = self._packet_handler.read1ByteTxRx(
+                self._port_handler, spec.id, ADDR_HARDWARE_ERROR_STATUS
+            )
+        except Exception as exc:  # noqa: BLE001 - counts as a failed read
+            data, rc, err = 0, None, f"{type(exc).__name__}: {exc}"
+        if rc != comm_success or not isinstance(err, int) or (err & ~STATUS_ALERT_BIT):
+            self._hw_fail[joint] += 1
+            last = self._hw_error_logged_at
+            if last is None or now - last >= FEEDBACK_ERROR_LOG_INTERVAL_S:
+                log.error("hardware-error-status read failed for %s (id=%d): rc=%s err=%s",
+                          joint, spec.id, rc, err)
+                self._hw_error_logged_at = now
+            if self._hw_fail[joint] >= self._read_fail_limit:
+                self._latch_fault(f"{joint} (id={spec.id}): {self._hw_fail[joint]} consecutive "
+                                  "Hardware Error Status read failures")
+                raise DynamixelFault(str(self._fault_reason))
+            return
+        self._hw_fail[joint] = 0
+        if int(data) != 0 or err & STATUS_ALERT_BIT:
+            self._latch_fault(f"{joint} (id={spec.id}): Hardware Error Status 0x{int(data):02x} "
+                              f"(status err=0x{err:02x}) — overload / overheat / voltage / "
+                              "encoder; the servo may have shut its torque off")
+            raise DynamixelFault(str(self._fault_reason))
+
+
+def _signed32(unit: int) -> int:
+    unit = int(unit) & 0xFFFFFFFF
+    return unit - 0x100000000 if unit >= 0x80000000 else unit
+
+
+def _comm_success() -> int:
+    try:
+        from dynamixel_sdk import COMM_SUCCESS
+    except ImportError:
+        return 0
+    return int(COMM_SUCCESS)
 
 
 def build_servos_from_config(servos_cfg: dict[str, Any]) -> dict[str, ServoSpec]:
