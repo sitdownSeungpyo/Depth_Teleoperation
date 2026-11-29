@@ -57,6 +57,7 @@ class SafetyCalls {
   virtual bool deadman_held() { return true; }
   virtual void latch_hold(const std::string& /*reason*/) {}
   virtual std::optional<std::string> hold_latched() const { return std::nullopt; }
+  virtual bool hold_pending() { return false; }
   virtual JointMap initial_reference_pose() { return {}; }
 };
 
@@ -71,6 +72,7 @@ class SafetyLayerCalls final : public SafetyCalls {
   bool deadman_held() override { return s_.deadman_held(); }
   void latch_hold(const std::string& reason) override { s_.latch_hold(reason); }
   std::optional<std::string> hold_latched() const override { return s_.hold_latched(); }
+  bool hold_pending() override { return s_.hold_pending(); }
   JointMap initial_reference_pose() override { return s_.initial_reference_pose(); }
 
  private:

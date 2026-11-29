@@ -384,9 +384,11 @@ void ControlPipeline::remember_raw(const JointMap& raw) {
 
 void ControlPipeline::resync_after_interruption(double now) {
   const SafetyLayer::DebugState st = safety_->debug_state();
-  // Not commanding (E-stopped, deadman released, operator HOLD latched) ->
-  // resync on the first commanding frame (Python _resync_after_interruption).
-  const bool paused = st.estopped || !safety_->deadman_held() || safety_->hold_latched().has_value();
+  // Not commanding (E-stopped, deadman released, operator HOLD still blocking)
+  // -> resync on the first commanding frame (Python _resync_after_interruption).
+  // The HOLD-clearing press already counts (hold_pending() false): update()
+  // clears the latch later in this frame (re-review #5 item 2).
+  const bool paused = st.estopped || !safety_->deadman_held() || safety_->hold_pending();
   if (paused || st.ramping) resync_ = true;
   if (!resync_ || paused) return;
   const JointMap sent = safety_->sent_pose();

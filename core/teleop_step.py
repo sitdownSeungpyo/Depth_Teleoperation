@@ -435,11 +435,13 @@ class TeleopStep:
         158-198 deg of joint travel). Canonical only when nothing was sent."""
         st = self._safety.debug_state()
         # Not commanding: E-stopped, deadman released (the filter keeps tracking
-        # while the robot holds) or the operator HOLD latched -> resync on the
-        # first commanding frame (the deadman press edge / reset).
+        # while the robot holds) or the operator HOLD still blocking -> resync
+        # on the first commanding frame (the deadman press edge / reset). The
+        # HOLD-clearing press already counts (hold_pending() False there):
+        # update() clears the latch later in this frame (re-review #5 item 2).
         paused = (
             st["estopped"] or not self._safety.deadman_held()
-            or self._safety.hold_latched() is not None
+            or self._safety.hold_pending()
         )
         if paused or st["ramping"]:
             self._resync = True

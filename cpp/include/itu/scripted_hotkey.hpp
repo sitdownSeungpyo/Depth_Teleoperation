@@ -27,7 +27,9 @@ class ScriptedHotkey : public HotkeyBackend {
     std::lock_guard<std::mutex> lk(m_);
     if (e.key != "deadman" && e.key != "estop" && e.key != "reset") return false;
     bool& st = held_[e.key];
+    if (e.key == "estop" && e.pressed && !st) estop_edge_ = true;
     const bool edge = e.key == "reset" && e.pressed && !st;
+    if (edge) estop_edge_ = false;  // the reset answers any earlier estop press
     st = e.pressed;
     return edge;
   }
@@ -39,9 +41,20 @@ class ScriptedHotkey : public HotkeyBackend {
     return it != held_.end() && it->second;
   }
 
+  // estop: the level, or a press edge not read yet (read once, like
+  // Win32HotkeyBackend): a press + release between two safety samples still
+  // latches (hw-safety re-review #5 item 1; Python ScriptedHotkey.consume_press).
   bool is_pressed(const std::string& key) override {
     if (key == deadman_key_) return held("deadman");
-    if (key == estop_key_) return held("estop");
+    if (key == estop_key_) {
+      bool edge;
+      {
+        std::lock_guard<std::mutex> lk(m_);
+        edge = estop_edge_;
+        estop_edge_ = false;
+      }
+      return edge || held("estop");
+    }
     return false;
   }
   void start() override {}
@@ -52,6 +65,7 @@ class ScriptedHotkey : public HotkeyBackend {
   std::string estop_key_;
   mutable std::mutex m_;
   std::map<std::string, bool> held_;
+  bool estop_edge_ = false;  // guarded by m_
 };
 
 }  // namespace itu

@@ -181,6 +181,12 @@ std::optional<std::string> SafetyLayer::hold_latched() const {
   return hold_latched_;
 }
 
+bool SafetyLayer::hold_pending() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (!hold_latched_) return false;
+  return !(hold_release_seen_ && deadman_held_locked());
+}
+
 JointMap SafetyLayer::initial_reference_pose() {
   std::lock_guard<std::mutex> lk(mtx_);
   return cfg_.require_reference ? robot_pose_locked() : JointMap{};
@@ -254,6 +260,10 @@ bool SafetyLayer::deadman_held_locked() {
   return hotkey_->is_pressed(cfg_.deadman_key);
 }
 
+// Level, or an unread press edge (Win32HotkeyBackend / ScriptedHotkey report it
+// through is_pressed once). Called by update(), note_alive() and
+// watchdog_tick(): a tap during update()-free stretches (calibration,
+// retarget errors, before the first command) is not lost (re-review #5 item 1).
 void SafetyLayer::check_estop_key() {
   if (hotkey_ != nullptr && hotkey_->is_pressed(cfg_.estop_key)) trigger_estop("estop hotkey");
 }
@@ -480,6 +490,7 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
       hold_locked(now);
       return;
     }
+    if (out.empty() && sent_pose_.empty()) return;  // nothing ever sent (re-review #5 item 3)
     send_locked(out, ramped, now);
     return;
   }
@@ -519,6 +530,7 @@ void SafetyLayer::watchdog_tick() {
     trigger_estop("publisher fault");
     return;
   }
+  check_estop_key();  // also between update()s (re-review #5 item 1)
   bool stalled;
   {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -528,6 +540,7 @@ void SafetyLayer::watchdog_tick() {
 }
 
 void SafetyLayer::note_alive() {
+  check_estop_key();  // may latch (takes mtx_ itself); re-review #5 item 1
   std::lock_guard<std::mutex> lk(mtx_);
   last_update_ = clock_();
   armed_ = true;

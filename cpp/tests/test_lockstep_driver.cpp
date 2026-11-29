@@ -329,3 +329,34 @@ TEST(CapturePublisher, RecordsEverySetTargetWithClockTimeAndTakeNew) {
   pub.stop();
   EXPECT_FALSE(pub.running());
 }
+
+// hw-safety re-review #5 item 1: an estop press + release between two safety
+// samples latches (the edge is read once); a reset answers an earlier press.
+TEST(ScriptedHotkey, Rr5EstopTapBetweenSamplesLatchesOnce) {
+  ScriptedHotkey hk("space", "esc");
+  hk.apply({"estop", true, 0.0});
+  hk.apply({"estop", false, 0.01});
+  EXPECT_TRUE(hk.is_pressed("esc"));   // the unread edge
+  EXPECT_FALSE(hk.is_pressed("esc"));  // read once
+  hk.apply({"estop", true, 0.02});
+  hk.apply({"estop", true, 0.03});  // still held: not a new edge
+  hk.apply({"estop", false, 0.04});
+  EXPECT_TRUE(hk.is_pressed("esc"));
+  EXPECT_FALSE(hk.is_pressed("esc"));
+  hk.apply({"estop", true, 0.05});
+  hk.apply({"estop", false, 0.06});
+  EXPECT_TRUE(hk.apply({"reset", true, 0.07}));
+  EXPECT_FALSE(hk.is_pressed("esc"));  // answered by the reset
+
+  VirtualClock clock{0.0};
+  CapturePublisher pub([&] { return clock.t; });
+  SafetyConfig sc;
+  sc.watchdog_thread = false;
+  SafetyLayer safety(&pub, sc, &hk, [&] { return clock.t; });
+  safety.start();
+  hk.apply({"estop", true, 0.1});
+  hk.apply({"estop", false, 0.1});
+  clock.t = 0.1;
+  safety.watchdog_tick();
+  EXPECT_TRUE(safety.estopped());
+}

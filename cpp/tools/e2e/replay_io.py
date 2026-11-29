@@ -378,6 +378,9 @@ class ScriptedHotkey:
         self._deadman_key = deadman_key
         self._estop_key = estop_key
         self._held: dict[str, bool] = {}
+        # estop press edge not consumed yet (consume_press): a press + release
+        # between two safety samples still latches (hw-safety re-review #5 item 1).
+        self._estop_edge = False
 
     def apply(self, key: str, pressed: bool) -> bool:
         """Apply one event; True on a reset PRESS edge (caller resets the E-stop)."""
@@ -385,7 +388,12 @@ class ScriptedHotkey:
             return False
         was = self._held.get(key, False)
         self._held[key] = pressed
-        return key == "reset" and pressed and not was
+        if key == "estop" and pressed and not was:
+            self._estop_edge = True
+        reset_edge = key == "reset" and pressed and not was
+        if reset_edge:
+            self._estop_edge = False  # the reset answers any earlier estop press
+        return reset_edge
 
     def held(self, event_key: str) -> bool:
         return self._held.get(event_key, False)
@@ -396,6 +404,13 @@ class ScriptedHotkey:
         if key == self._estop_key:
             return self.held("estop")
         return False
+
+    def consume_press(self, key: str) -> bool:
+        """True once per estop press edge since the last call (estop key only)."""
+        if key != self._estop_key or not self._estop_edge:
+            return False
+        self._estop_edge = False
+        return True
 
     def start(self) -> None:
         pass

@@ -54,6 +54,9 @@ class SpySafety:
     def hold_latched(self) -> str | None:
         return None
 
+    def hold_pending(self) -> bool:
+        return False
+
     def initial_reference_pose(self) -> dict[str, float]:
         return {}
 

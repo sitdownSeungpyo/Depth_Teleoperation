@@ -478,7 +478,9 @@ resume by themselves). The HOLD does **not** block the D8 sequence: while tracki
 lost the robot still does grace → ramp to `safe_pose` (from the sent pose, speed-up
 limited) → E-stop at `source_estop_s`; otherwise it holds the sent pose. It is enforced
 only with a deadman hotkey backend (sim / CI without one: logged once, ignored). The first
-commanding frame after the press resyncs: filter reseeded from the sent pose, and the
+commanding frame after the press resyncs — the press frame itself (`hold_pending()` is
+false there while the latch clears later inside `update()`; re-review #5 item 2). In the
+HOLD branch nothing is sent while nothing was ever sent (item 3). Resync: filter reseeded from the sent pose, and the
 shoulder decomposition continues from the sent pose (its branch), canonical only when
 nothing was ever sent. The flag is sticky: a replaced, untaken frame (LatestSlot) or a
 RESULT that is not delivered as a body frame (stale / late / no depth / unsupported)
@@ -812,8 +814,12 @@ Rules:
   by `safety.update()`, the estop edge latches directly from the poll thread (SafetyLayer is
   thread-safe), and the reset edge is an atomic flag the control thread takes on every
   wake-up. Only scripted (replay) events go through the FIFO.
-- The live E-stop hotkey is also read inside `safety.update()` itself
-  (`check_estop_key` [V safety.cpp:293]), so the FIFO is not the only E-stop path.
+- The live E-stop hotkey is also read inside `safety.update()`, `note_alive()` and
+  `watchdog_tick()` (`check_estop_key`; hw-safety re-review #5 item 1), so the FIFO is not
+  the only E-stop path and a tap during update()-free stretches (calibration, retarget
+  errors) is not lost. The backends keep an estop press edge until it is read once
+  (Win32HotkeyBackend / ScriptedHotkey: `is_pressed`; Python PynputHotkey / replay
+  ScriptedHotkey: `consume_press`); a scripted reset edge discards an unread one.
 - SafetyLayer is the only object touched by two threads (control + watchdog), and it is
   already mutex-guarded [V safety.hpp:70-80].
 - No allocation-free guarantee is attempted (std::map in types). The control thread is not

@@ -1,0 +1,23 @@
+# 첫 실기 텔레옵(벤치) 전용 저속 프로파일 — ubp.yaml 위에 값 몇 개만 덮어씀.
+# 실행: --config .\config\bench_first_teleop.yaml (ubp.yaml 대신). 기본값은 바꾸지
+# 않음(eval / golden 이 ubp.yaml / default.yaml 값을 사용).
+# hw-safety re-review #5 조건 4: 기본 출력 속도 3.0 rad/s, D8 ramp 최고 ≈1.05·Δ rad/s
+# 는 첫 텔레옵에 "저속"이 아님.
+include:
+  - ubp.yaml
+
+safety:
+  # 출력 slew 한계 3.0 -> 1.0 rad/s (D8 ramp 도 이 한계를 넘지 않음).
+  max_output_velocity_rad_s: 1.0
+  # D8 ramp 1.5 -> 2.0 s: cosine ramp 최고 속도 π/(2·2.0)·Δ ≈ 0.79·Δ rad/s.
+  # grace(0.5) + ramp(2.0) = 2.5 s < source_estop_s(3.0 s, ubp 기본 유지).
+  # Δ > ~2.5 rad 이면 slew 1.0 rad/s 때문에 E-stop(3.0 s) 전에 safe_pose 에 못 닿고
+  # 그 자리에서 정지(E-stop 은 마지막 송신 자세 유지).
+  ramp_to_safe_s: 2.0
+
+publisher:
+  dynamixel:
+    # 서보 백스톱도 비례해서 낮춤: 150 (≈3.6 rad/s) -> 50 ≈ 11.5 rpm ≈ 1.2 rad/s
+    # (0.229 rpm/unit, ROBOTIS e-Manual 기준 — 실기 미검증). 소프트웨어 한계 1.0 보다
+    # 약간 위: 정상 동작은 막지 않고 소프트웨어 이상 시만 잡음.
+    profile_velocity: 50

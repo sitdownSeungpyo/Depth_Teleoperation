@@ -199,6 +199,12 @@ confidence + whether the hand was detected.
   `--dxl-jog`) drives `JOINT` with a fixed sine instead of the tracked pose.
 - **Bench checklist:** follow the jog-phase bench checklist in `cpp/HANDOFF.md`
   ("Bench checklist additions") before any teleop run.
+- **First teleop on the bench: low-speed profile.** Use
+  `--config .\config\bench_first_teleop.yaml` instead of `ubp.yaml`. It includes
+  `ubp.yaml` and overrides only `safety.max_output_velocity_rad_s` (3.0 → 1.0 rad/s),
+  `safety.ramp_to_safe_s` (1.5 → 2.0 s; grace + ramp stays below
+  `safety.source_estop_s`) and the servo backstop `publisher.dynamixel.profile_velocity`
+  (150 → 50, about 1.2 rad/s). Move to `ubp.yaml` only after the bench run went well.
 - **Dynamixel Wizard pre-check (every servo, torque off):** Operating Mode =
   Position Control (3); Drive Mode bit 0 (Reverse) matches
   `joint_directions.joints.<joint>.servo_reverse` (default `false`) and bit 2 = 0

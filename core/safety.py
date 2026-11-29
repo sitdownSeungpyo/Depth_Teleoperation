@@ -29,17 +29,28 @@ log = logging.getLogger(__name__)
 
 
 class HotkeyBackend(Protocol):
+    """Level backend. Optionally also ``consume_press(key) -> bool``: True once
+    per press edge of ``key`` since the last call, so a tap shorter than the
+    safety layer's sampling interval is not lost (PynputHotkey has it; a
+    level-only backend is sampled on every update / note_alive / watchdog_tick)."""
+
     def is_pressed(self, key: str) -> bool: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
 
 
 class PynputHotkey:
-    """Global hotkey state via pynput. Listener runs on a background thread."""
+    """Global hotkey state via pynput. Listener runs on a background thread.
+
+    Level (``is_pressed``) plus a press-edge latch (``consume_press``): a key
+    pressed and released between two samples of the safety layer (an ESC tap)
+    is still seen once (hw-safety re-review #5 item 1; C++ Win32HotkeyBackend
+    keeps its estop edge "unread" the same way)."""
 
     def __init__(self, keys: list[str]) -> None:
         self._wanted = {k.lower() for k in keys}
         self._held: set[str] = set()
+        self._pressed: set[str] = set()  # press edges not consumed yet
         self._lock = threading.Lock()
         self._listener: Any = None
 
@@ -58,6 +69,8 @@ class PynputHotkey:
         name = self._normalise(key)
         if name is not None and name in self._wanted:
             with self._lock:
+                if name not in self._held:  # OS key repeat is not a new edge
+                    self._pressed.add(name)
                 self._held.add(name)
 
     def _on_release(self, key: Any) -> None:
@@ -70,7 +83,18 @@ class PynputHotkey:
         with self._lock:
             return key.lower() in self._held
 
+    def consume_press(self, key: str) -> bool:
+        """True once per press edge of ``key`` since the last call."""
+        k = key.lower()
+        with self._lock:
+            if k in self._pressed:
+                self._pressed.discard(k)
+                return True
+            return False
+
     def start(self) -> None:
+        with self._lock:
+            self._pressed.clear()  # no edge from before this run
         try:
             from pynput.keyboard import Listener  # type: ignore
         except ImportError:
@@ -295,6 +319,17 @@ class SafetyLayer:
         with self._lock:
             return self._hold_latched
 
+    def hold_pending(self) -> bool:
+        """True while the operator HOLD would still block tracking on the next
+        update(): latched, and either no deadman release seen by update() yet or
+        the deadman not held now. False on the press that clears it, so the
+        pipeline resyncs on THAT frame, before update() clears the latch
+        (hw-safety re-review #5 item 2). Read-only."""
+        with self._lock:
+            if self._hold_latched is None:
+                return False
+            return not (self._hold_release_seen and self._deadman_held())
+
     def initial_reference_pose(self) -> dict[str, float]:
         """Finite pose feedback when ``require_reference`` (hardware), else {}:
         the pose the filter should start from before anything was sent."""
@@ -369,7 +404,18 @@ class SafetyLayer:
         return self._hotkey.is_pressed(self._cfg.deadman_key)
 
     def _check_estop_key(self) -> None:
-        if self._hotkey is not None and self._hotkey.is_pressed(self._cfg.estop_key):
+        """Latch E-stop if the estop key is held or was pressed since the last
+        check (edge latch, when the backend has ``consume_press``). Called by
+        update(), note_alive() and watchdog_tick(): a tap during update()-free
+        stretches (calibration, retarget errors, before the first command) is
+        not lost (hw-safety re-review #5 item 1). Lock NOT held."""
+        hk = self._hotkey
+        if hk is None:
+            return
+        consume = getattr(hk, "consume_press", None)
+        # Always consume (also while held): a stale edge must not re-latch after a reset.
+        tapped = bool(consume(self._cfg.estop_key)) if callable(consume) else False
+        if tapped or hk.is_pressed(self._cfg.estop_key):
             self.trigger_estop("estop hotkey")
 
     def _maybe_ramp(
@@ -575,6 +621,8 @@ class SafetyLayer:
                     self._log_nonfinite(now)
                     self._hold(now)
                     return
+                if not out and not self._sent_pose:
+                    return  # nothing ever sent: no pose to ramp from (re-review #5 item 3)
                 self._send_locked(out, command, now)
                 return
 
@@ -608,13 +656,15 @@ class SafetyLayer:
         """E-stop on a main-loop stall or a publisher fault.
 
         Runs on the watchdog thread when ``watchdog_thread`` is enabled; also
-        callable directly (tests with an injected clock). Liveness is refreshed
+        callable directly (tests with an injected clock). Also samples the
+        E-stop key (re-review #5 item 1). Liveness is refreshed
         only by update() with a finite command and by note_alive(); the stall
         check is armed by the first such refresh.
         """
         if bool(getattr(self._pub, "faulted", False)):
             self.trigger_estop("publisher fault")
             return
+        self._check_estop_key()
         with self._lock:
             stalled = self._armed and self._clock() - self._last_update > (
                 self._cfg.cycle_dt_s * self._cfg.watchdog_factor
@@ -628,7 +678,9 @@ class SafetyLayer:
         Use this during initialisation phases (e.g. operator-arm calibration) where
         we are processing frames but cannot yet emit valid joint targets — without
         this, the watchdog would fire because no ``update()`` has happened yet.
+        Samples the E-stop key too (re-review #5 item 1).
         """
+        self._check_estop_key()
         with self._lock:
             self._last_update = self._clock()
             self._armed = True

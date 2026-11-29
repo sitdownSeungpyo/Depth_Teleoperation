@@ -893,3 +893,91 @@ TEST(Safety, HoldKeepsD8RampFromSentPoseAndWristSpeedUpLimited) {
   s2.update(cmd({{"r_wrist_yaw", 1.0}}), 1.0);
   EXPECT_NEAR(pub2.sent().back().at("r_wrist_yaw"), 30.0 / 900.0, 1e-12);  // a dt^2 from rest
 }
+
+// ---- hw-safety re-review #5 (Python tests/test_hw_safety_rr5.py) ------------
+
+// Item 1: an ESC held only during update()-free frames (calibration:
+// note_alive; or watchdog ticks shorter than a stall) latches the E-stop, and
+// later updates do not move the robot.
+TEST(Safety, Rr5EstopKeySampledByNoteAliveAndWatchdogTick) {
+  for (const bool use_note_alive : {true, false}) {
+    RecordingPublisher pub;
+    FakeHotkey hot;
+    double t = 0.0;
+    auto cfg = base_cfg();
+    cfg.cycle_dt_s = 1.0 / 30.0;
+    cfg.safe_pose = {{"a", 0.0}};
+    cfg.max_output_acceleration_rad_s2 = 30.0;
+    SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+    s.start();
+    hot.press("space");
+    for (int k = 0; k < 5; ++k) {
+      t = k / 30.0;
+      s.update(cmd({{"a", 0.0}}), 1.0);
+    }
+    hot.press("esc");
+    const int n = use_note_alive ? 9 : 2;  // watchdog: shorter than the 3-cycle stall
+    for (int k = 5; k < 5 + n; ++k) {
+      t = k / 30.0;
+      if (use_note_alive)
+        s.note_alive();
+      else
+        s.watchdog_tick();
+    }
+    hot.release("esc");
+    EXPECT_TRUE(s.estopped()) << use_note_alive;
+    EXPECT_EQ(s.estop_reason(), "estop hotkey");
+    for (int k = 5 + n; k < 30; ++k) {
+      t = k / 30.0;
+      s.update(cmd({{"a", 1.0}}), 1.0);
+    }
+    EXPECT_TRUE(s.estopped());
+    EXPECT_EQ(pub.sent().back().at("a"), 0.0);
+  }
+}
+
+// Item 2 helper: hold_pending() is false exactly on the HOLD-clearing press.
+TEST(Safety, Rr5HoldPendingFalseOnTheClearingPress) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.5}}));
+  EXPECT_FALSE(s.hold_pending());
+  s.latch_hold("source lost");
+  EXPECT_TRUE(s.hold_pending());  // held, but no release seen yet
+  hot.release("space");
+  EXPECT_TRUE(s.hold_pending());  // released: not commanding
+  s.update(cmd({{"j", 0.5}}));    // update() sees the release
+  EXPECT_TRUE(s.hold_pending());
+  hot.press("space");
+  EXPECT_FALSE(s.hold_pending());  // this press clears it on the next update()
+  EXPECT_TRUE(s.hold_latched());
+  s.update(cmd({{"j", 0.5}}));
+  EXPECT_FALSE(s.hold_latched());
+  EXPECT_FALSE(s.hold_pending());
+}
+
+// Item 3: startup HOLD + deadman held + low confidence past the grace: the
+// HOLD branch ramps from nothing and must not send an empty command.
+TEST(Safety, Rr5HoldBranchSendsNothingWhenNothingWasEverSent) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 1.0 / 30.0;
+  cfg.loss_grace_period_s = 0.5;
+  cfg.max_output_acceleration_rad_s2 = 30.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  s.start();
+  hot.press("space");
+  s.latch_hold("operator re-acquired");
+  for (int k = 0; k < 60; ++k) {
+    t = k / 30.0;
+    s.update(cmd({{"r_shoulder_pitch", 1.0}}), 0.0);
+  }
+  EXPECT_TRUE(s.debug_state().ramping);
+  EXPECT_TRUE(pub.sent().empty());
+  EXPECT_TRUE(s.sent_pose().empty());
+}

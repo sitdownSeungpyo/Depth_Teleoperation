@@ -45,7 +45,11 @@ class SpySafety : public SafetyCalls {
   SafetyLayer::DebugState debug_state() const override { return state; }
   JointMap sent_pose() const override { return sent; }
   void latch_hold(const std::string& reason) override { holds.push_back(reason); }
+  std::optional<std::string> hold_latched() const override { return hold; }
+  bool hold_pending() override { return pending; }
   std::vector<std::string> holds;
+  std::optional<std::string> hold;  // HOLD latch as reported
+  bool pending = false;             // hold_pending() as reported
   void clear() {
     calls.clear();
     updates.clear();
@@ -631,4 +635,51 @@ TEST(ControlPipeline, AccelerationLimitRequiredForNonSim) {
   cfg["filter"].remove("max_acceleration_rad_s2");
   EXPECT_THROW(build_safety_config(cfg, loop_dt, true, "udp"), std::invalid_argument);
   EXPECT_FALSE(build_safety_config(cfg, loop_dt, false, "mock").max_output_acceleration_rad_s2);
+}
+
+// Re-review #5 item 2: the HOLD-clearing deadman press (HOLD still latched,
+// hold_pending() false: update() clears it later in the frame) resyncs on THAT
+// frame, not one frame late (Python test_hw_safety_rr5 item 2).
+TEST(ControlPipeline, Rr5HoldClearingPressResyncsOnThatFrame) {
+  Fixture fx;
+  const auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames, 32);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  JointMap sent = last.filtered->positions;
+  sent["r_shoulder_pitch"] += 1.0;  // the robot was ramped elsewhere (D8 under HOLD)
+  fx.spy.sent = sent;
+  fx.spy.hold = "source lost";
+  fx.spy.pending = true;  // HOLD blocking: no reseed
+  const StepResult during = fx.pipe.on_frame(frames[32], frames[32].timestamp, std::nullopt);
+  ASSERT_EQ(during.stage, Stage::Cmd);
+  EXPECT_LT(std::abs(during.filtered->positions.at("r_shoulder_pitch") -
+                     last.filtered->positions.at("r_shoulder_pitch")),
+            0.5);
+  fx.spy.pending = false;  // the clearing press: still latched until update()
+  const StepResult press = fx.pipe.on_frame(frames[33], frames[33].timestamp, std::nullopt);
+  ASSERT_EQ(press.stage, Stage::Cmd);
+  const double cap = fx.cfg.limiter.limits.at("r_shoulder_pitch").max_velocity * fx.cfg.cycle_dt;
+  EXPECT_LE(std::abs(press.filtered->positions.at("r_shoulder_pitch") - sent.at("r_shoulder_pitch")),
+            cap + 1e-9);
+}
+
+// Re-review #5 condition 4: the bench low-speed profile loads in C++ too
+// (include of ubp.yaml) and passes the hardware safety-config builder.
+TEST(ControlPipelineConfig, Rr5BenchFirstTeleopProfile) {
+  const YAML::Node cfg = load_config(kRepo + "/config/bench_first_teleop.yaml");
+  const double loop_dt = default_loop_dt(cfg);
+  const SafetyConfig sc = build_safety_config(cfg, loop_dt, true, "dynamixel");
+  EXPECT_EQ(sc.max_output_velocity_rad_s, 1.0);
+  EXPECT_EQ(sc.ramp_to_safe_s, 2.0);
+  EXPECT_TRUE(sc.require_reference);
+  ASSERT_TRUE(sc.max_output_acceleration_rad_s2);
+  EXPECT_EQ(*sc.max_output_acceleration_rad_s2, 30.0);
+  const auto [timeout, estop] = source_loss_limits(cfg, sc.cycle_dt_s);
+  (void)timeout;
+  EXPECT_LT(sc.loss_grace_period_s + sc.ramp_to_safe_s, estop);
+  EXPECT_EQ(cfg["publisher"]["dynamixel"]["profile_velocity"].as<int>(), 50);
+  const SafetyConfig base =
+      build_safety_config(load_config(kRepo + "/config/ubp.yaml"), loop_dt, true, "dynamixel");
+  EXPECT_EQ(base.max_output_velocity_rad_s, 3.0);  // defaults unchanged
+  EXPECT_EQ(base.ramp_to_safe_s, 1.5);
 }

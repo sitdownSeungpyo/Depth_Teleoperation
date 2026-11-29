@@ -135,7 +135,9 @@ class SafetyLayer {
 
   void update(const JointCommand& command, double mean_confidence = 1.0);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
-  // publisher fault. Called by the watchdog thread; public for tests.
+  // publisher fault. Called by the watchdog thread; public for tests. Both
+  // watchdog_tick() and note_alive() also sample the E-stop key, as update()
+  // does (re-review #5 item 1).
   void watchdog_tick();
   void note_alive();
 
@@ -159,6 +161,11 @@ class SafetyLayer {
   // backend (logged once and ignored without one: sim / CI).
   void latch_hold(const std::string& reason);
   std::optional<std::string> hold_latched() const;
+  // True while the HOLD would still block tracking on the next update():
+  // latched, and no deadman release seen by update() yet or the deadman not held
+  // now. False on the press that clears it, so the pipeline resyncs on THAT
+  // frame (Python hold_pending; re-review #5 item 2).
+  bool hold_pending();
   // Finite pose feedback when require_reference, else {} (filter start seed).
   JointMap initial_reference_pose();
 
