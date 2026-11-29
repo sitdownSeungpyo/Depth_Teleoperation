@@ -38,6 +38,9 @@ struct SkeletonFrame {
   double timestamp = 0.0;
   KeypointMap keypoints;
   ConfidenceMap confidence;
+  // Operator acquired on this frame (first acquisition / re-acquisition; IPC
+  // RESULT body.operator_reacquired). Python SkeletonFrame.operator_reacquired.
+  bool operator_reacquired = false;
 
   double mean_confidence() const {
     if (confidence.empty()) return 0.0;

@@ -57,6 +57,7 @@ SkeletonFrame KeypointSmoother::smooth(const SkeletonFrame& frame) {
   SkeletonFrame out;
   out.timestamp = frame.timestamp;
   out.confidence = frame.confidence;
+  out.operator_reacquired = frame.operator_reacquired;
   for (const auto& [name, pos] : frame.keypoints) {
     double conf = 0.0;
     if (auto it = frame.confidence.find(name); it != frame.confidence.end()) conf = it->second;

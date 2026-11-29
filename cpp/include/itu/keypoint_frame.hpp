@@ -68,6 +68,8 @@ struct KeypointFrame {
   // (the sidecar already used them to crop the hands).
   std::array<std::optional<Eigen::Vector2d>, 2> wrist_image_xy;
   std::vector<HandObservation> hands;  // in RESULT order
+  // RESULT body.operator_reacquired (minor 1; absent -> false).
+  bool operator_reacquired = false;
 };
 
 }  // namespace itu

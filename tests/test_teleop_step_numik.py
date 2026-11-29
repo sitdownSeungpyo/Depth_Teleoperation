@@ -47,6 +47,7 @@ def _quiet_logs(caplog: pytest.LogCaptureFixture) -> None:
 class SpySafety:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.holds: list[str] = []
 
     def note_alive(self) -> None:
         self.calls.append(("note_alive",))
@@ -62,6 +63,18 @@ class SpySafety:
 
     def sent_pose(self) -> dict[str, float]:
         return {}
+
+    def deadman_held(self) -> bool:
+        return True
+
+    def hold_latched(self) -> str | None:
+        return None
+
+    def initial_reference_pose(self) -> dict[str, float]:
+        return {}
+
+    def latch_hold(self, reason: str) -> None:
+        self.holds.append(reason)  # recorded apart from the call sequence
 
 
 def _canon(n: str) -> str:

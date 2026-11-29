@@ -425,7 +425,7 @@ scope. Socket options are listed in §4.2.
 - Token: 32 lowercase hex characters (128 bit). `token_equal` (both sides) compares every
   byte without an early exit; only a length difference (public) shortcuts.
 
-### 4.4 Messages (schema version `major=1, minor=0`)
+### 4.4 Messages (schema version `major=1, minor=1`)
 
 | type | name | dir | payload |
 |---|---|---|---|
@@ -463,6 +463,24 @@ Field rules the codec enforces [D] (unknown keys are always ignored):
   statuses need `infer_ms` (number), `body` (object, or `null` unless `ok`), `hands`
   (array) and `error` (`null`/string; a string when `status:"error"`). `bbox_xyxy` and
   `wrist_image_xy` are optional. Coordinates and confidences may be `null` (non-finite).
+- RESULT, minor 1: `body.operator_reacquired` (optional JSON bool, absent = `false`; a
+  non-bool is `malformed_payload`). `true` on the frame where the sidecar's operator lock
+  acquires an operator: the first acquisition after start and every re-acquisition after
+  a loss (possibly a different person). C++ copies it to `SkeletonFrame::operator_reacquired`;
+  `ControlPipeline` then latches the SafetyLayer operator HOLD (below).
+
+**Operator HOLD (hw-safety re-review #3, item 1).** `SafetyLayer.latch_hold(reason)` makes
+every update re-send the sent pose until the deadman is released and pressed again (an
+edge; not cleared by the filter or by time). It is latched on `operator_reacquired` and
+whenever the source / operator lock is lost for longer than `source_timeout_s`
+(`on_source_timeout` after the first command). It is enforced only with a deadman hotkey
+backend: without one (`allow_without_deadman`, sim / CI) there is no edge to clear it, so
+it is logged once and ignored. The first commanding frame after the press resyncs the
+pipeline (canonical decomposition, filter reseeded from the sent pose).
+**Older sidecar (HELLO `minor` < 1)**, which never sends the field: the C++ frame source
+treats the first `ok` RESULT of each session as `operator_reacquired = true` (HOLD at every
+session start, warning logged); later losses latch through the source-timeout rule. A
+re-acquisition with no gap ≥ `source_timeout_s` is not detectable from such a sidecar.
 
 ### 4.5 RESULT schema (`KeypointFrame` on the wire)
 

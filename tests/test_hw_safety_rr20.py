@@ -140,7 +140,7 @@ def test_fb_stale_reference_after_d8_gap_resumes_on_the_operator_pose(final: str
 
 
 # ---------------------------------------------------------------- F-B (cont.py)
-def test_fb_over_the_top_abduction_never_freezes_at_a_limit() -> None:
+def test_fb_over_the_top_abduction_saturates_then_recovers_on_resync() -> None:
     fwd = D.FWD
 
     def slerp(a: np.ndarray, b: np.ndarray, s: float) -> np.ndarray:
@@ -162,12 +162,54 @@ def test_fb_over_the_top_abduction_never_freezes_at_a_limit() -> None:
     seq += [withflex(slerp(fwd, end, 0.5 * (1 - math.cos(math.pi * k / 59)))) for k in range(60)]
     seq += [withflex(end) for _ in range(30)]
     seq = [(u / np.linalg.norm(u), f / np.linalg.norm(f)) for u, f in seq]
-    tr = _run(_cfg(), seq)
-    last = tr["results"][-1].filtered.positions
-    q = tuple(math.degrees(last[j]) for j in ARM)
+    # Re-review #3 item 3 superseded "switch branch to escape the limit": the
+    # arm now saturates on its branch mid-motion (no 140 deg joint-space swing)
+    # and recovers on a resync — here a deadman release -> press at the end.
+    from dataclasses import replace
+
+    import replay_io
+    from core.safety import SafetyLayer
+    from core.teleop_step import TeleopStep, build_safety_config, cycle_dt_from_cfg, default_loop_dt
+
+    class HK:
+        held = True
+
+        def is_pressed(self, k: str) -> bool:
+            return k == "space" and self.held
+
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+
+    cfg = _cfg()
+    seq += [seq[-1]] * 60
+    sk = [D.skeleton({"right": uf, "left": (D.DOWN, D.DOWN)}, (0.25, 0.25)) for uf in seq]
+    frames = G.frames_world3d(cfg, [G.to_camera(s_, G.CAM["distance"]) for s_ in sk], None, 0.0)
+    loop_dt = default_loop_dt(cfg)
+    scfg = replace(build_safety_config(cfg, loop_dt, True, "mock"), watchdog_thread=False)
+    clk = replay_io.VirtualClock(0.0)
+    pub = replay_io.CapturePublisher(None)
+    hk = HK()
+    saf = SafetyLayer(publisher=pub, config=scfg, hotkey=hk, clock=clk.now)
+    step = TeleopStep(cfg, saf, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt), publisher_kind="mock")
+    saf.start()
+    step.start(0.0)
+    n = len(frames)
+    prev = None
+    for i, fr in enumerate(frames):
+        clk.t = fr["t"]
+        hk.held = not (n - 55 <= i < n - 50)  # release -> press near the end
+        step.on_source_timeout(clk.t)
+        step.on_frame(fr["skeleton"], now=clk.t, gravity_up=None)
+        q = [pub.sent[-1].positions[j] for j in ARM] if pub.sent else None
+        if prev is not None and q is not None:
+            assert max(abs(a - b) for a, b in zip(q, prev)) <= 3.0 / 30.0 * 4 + 1e-6, i
+        prev = q
+    saf.stop()
+    q = tuple(math.degrees(pub.sent[-1].positions[j]) for j in ARM)
     u_r, f_r = _fk_dirs(q)
     u_o, f_o = seq[-1]
-    # before the fix: frozen at (74, 162, 149, 21) deg indefinitely
+    # before #2: frozen at (74, 162, 149, 21) deg indefinitely; after a resync
+    # it tracks the operator.
     assert _ang(u_r, u_o) < 3.0 and _ang(f_r, f_o) < 3.0, q
 
 

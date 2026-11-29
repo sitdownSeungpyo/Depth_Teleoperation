@@ -61,7 +61,12 @@ TEST(Retarget, ContinuitySequencesGolden) {
       if (has_prev)
         for (auto it = st["prev"].begin(); it != st["prev"].end(); ++it)
           prev[it.key()] = it.value().get<double>();
-      const JointMap out = retarget_arm(a, side, robot, cal, false, has_prev ? &prev : nullptr);
+      JointRangeMap limits;
+      if (seq.contains("limits"))
+        for (auto it = seq["limits"].begin(); it != seq["limits"].end(); ++it)
+          limits[it.key()] = {it.value()[0].get<double>(), it.value()[1].get<double>()};
+      const JointMap out = retarget_arm(a, side, robot, cal, false, has_prev ? &prev : nullptr,
+                                        limits.empty() ? nullptr : &limits);
       const auto& exp = st["expected"];
       ASSERT_EQ(out.size(), exp.size());
       for (auto it = exp.begin(); it != exp.end(); ++it)

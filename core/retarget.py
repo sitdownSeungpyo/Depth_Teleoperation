@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -252,6 +253,19 @@ BRANCH_HYSTERESIS = 0.2
 # the previous command is on is kept (a jump far from the pole keeps the
 # canonical B1 instead of picking whichever branch happens to be nearer).
 BRANCH_SWITCH_CONE = 0.35
+# Joint-space distance (max |Δ| of pitch/roll/yaw) below which the two shoulder
+# branches count as coinciding: a limit-driven branch switch is allowed there.
+BRANCH_JUNCTION = math.radians(10.0)
+LIMIT_WARN_INTERVAL_S = 1.0
+_limit_warned_at: list[float] = [-math.inf]
+
+
+def _warn_limited(msg: str, *args: object) -> None:
+    """log.warning at most once per LIMIT_WARN_INTERVAL_S (control-rate path)."""
+    now = time.monotonic()
+    if now - _limit_warned_at[0] >= LIMIT_WARN_INTERVAL_S:
+        _limit_warned_at[0] = now
+        log.warning(msg, *args)
 
 
 def kinematics_for(name: str) -> ModelKinematics:
@@ -394,10 +408,12 @@ def _arm_angles(
     branch B1 and wraps, blends toward 0 (deterministic, stateless).
 
     ``violation`` (pitch, roll, yaw) -> rad outside the joint soft limits
-    (0 = inside): a branch outside the limits is replaced by the other one
-    when that one violates less (hw-safety F-B: a branch the limiter can never
-    reach froze the arm at the limit); when both violate, the smaller
-    violation wins and a warning is logged."""
+    (0 = inside): without ``prev`` (canonical start / after a resync), or near
+    the branch junction (BRANCH_JUNCTION), a branch outside the limits is
+    replaced by the other one when that one violates less; mid-motion the
+    current branch is kept and saturates at its limit (rate-limited warning).
+    Recovery from a saturated branch: pass the junction, or a resync (e.g. a
+    deadman release -> press)."""
     pp, pr, py = prev if prev is not None else (0.0, 0.0, 0.0)
     cands = []
     flexes = []
@@ -433,10 +449,17 @@ def _arm_angles(
         pick = other if switch else on
     if violation is not None:
         v = [violation(c) for c in cands]
-        if v[pick] > 0.0 and v[1 - pick] < v[pick]:
+        # Escape a limit by switching branch only where the switch is not a
+        # motion: with no continuity reference (canonical start / after a
+        # resync) or near the junction, where both branches nearly coincide in
+        # joint space. Mid-motion the current branch is kept and saturates at
+        # its limit (hw-safety re-review #3, item 3: the switch swung the arm
+        # ~140 deg through joint space, upper arm up to 88 deg off).
+        near = max(abs(_wrap_pi(a - b)) for a, b in zip(cands[0], cands[1])) < BRANCH_JUNCTION
+        if v[pick] > 0.0 and v[1 - pick] < v[pick] and (prev is None or near):
             pick = 1 - pick
         if v[pick] > 0.0:
-            log.warning("no shoulder branch inside the soft limits (%.3f rad outside)", v[pick])
+            _warn_limited("shoulder branch outside the soft limits (%.3f rad); saturating", v[pick])
     pitch, roll, yaw = cands[pick]
     flex = flexes[pick]
     r_fore = (

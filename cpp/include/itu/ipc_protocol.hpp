@@ -37,7 +37,8 @@ inline constexpr std::size_t kFrameSubHeaderSize = 32;
 inline constexpr std::uint8_t kFrameFormatRgb8 = 1;
 inline constexpr const char* kProtoName = "itu-ipc";
 inline constexpr std::int64_t kProtoMajor = 1;
-inline constexpr std::int64_t kProtoMinor = 0;
+// minor 1: RESULT body.operator_reacquired (optional bool, default false).
+inline constexpr std::int64_t kProtoMinor = 1;
 inline constexpr int kMaxJsonDepth = 32;  // container nesting, root object = 1
 inline constexpr std::size_t kTokenHexLen = 32;  // 128-bit token, lowercase hex
 

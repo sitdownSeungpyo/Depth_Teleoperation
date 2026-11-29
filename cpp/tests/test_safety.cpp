@@ -777,3 +777,76 @@ TEST(Safety, ScenarioGolden) {
     }
   }
 }
+
+// --- hw-safety re-review #3 -------------------------------------------------
+
+// Item 2: the slew stage limits the arm speed-up (0 -> full slew in one cycle
+// was ~90 rad/s^2 on every deadman press); braking is not limited.
+TEST(Safety, SlewAccelerationLimitsSpeedUpAfterDeadmanPress) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 1.0 / 30.0;
+  cfg.max_output_acceleration_rad_s2 = 30.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"r_shoulder_pitch", 0.0}, {"r_elbow", 0.0}}));
+  hot.release("space");
+  for (int i = 0; i < 5; ++i) {
+    t += 1.0 / 30.0;
+    s.update(cmd({{"r_shoulder_pitch", -1.5}, {"r_elbow", 0.0}}));  // held: robot stays
+  }
+  hot.press("space");
+  std::vector<double> p;
+  for (int i = 0; i < 8; ++i) {
+    t += 1.0 / 30.0;
+    s.update(cmd({{"r_shoulder_pitch", -1.5}, {"r_elbow", 0.0}}));
+    p.push_back(pub.sent().back().at("r_shoulder_pitch"));
+  }
+  const double dt = 1.0 / 30.0;
+  double vprev = 0.0;
+  double prevp = 0.0;
+  for (double x : p) {
+    const double v = (x - prevp) / dt;
+    EXPECT_LE(std::abs(v) - std::abs(vprev), 30.0 * dt + 1e-9);
+    EXPECT_LE(std::abs(v), 3.0 + 1e-9);
+    vprev = v;
+    prevp = x;
+  }
+  EXPECT_NEAR(p[0], -30.0 * dt * dt, 1e-12);  // first step from rest: a dt^2
+}
+
+// Item 1: operator HOLD latch — holds the sent pose until a deadman release ->
+// press edge (not time, not the input); not enforced without a hotkey.
+TEST(Safety, OperatorHoldLatchClearsOnlyOnDeadmanEdge) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.max_output_velocity_rad_s = 0.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"j", 0.5}}));
+  s.latch_hold("operator re-acquired");
+  ASSERT_TRUE(s.hold_latched());
+  for (int i = 0; i < 20; ++i) {
+    t += 0.1;
+    s.update(cmd({{"j", 1.0 + i}}));
+  }
+  EXPECT_EQ(pub.sent().back().at("j"), 0.5);  // held while pressed: time does not clear it
+  hot.release("space");
+  s.update(cmd({{"j", 2.0}}));
+  EXPECT_EQ(pub.sent().back().at("j"), 0.5);
+  hot.press("space");
+  s.update(cmd({{"j", 2.0}}));
+  EXPECT_FALSE(s.hold_latched());
+  EXPECT_EQ(pub.sent().back().at("j"), 2.0);
+
+  RecordingPublisher pub2;
+  auto cfg2 = base_cfg();
+  cfg2.allow_without_deadman = true;
+  SafetyLayer s2(&pub2, cfg2, nullptr, [&t] { return t; });
+  s2.latch_hold("operator re-acquired");
+  EXPECT_FALSE(s2.hold_latched());  // no hotkey: logged, not enforced
+}

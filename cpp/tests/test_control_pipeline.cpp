@@ -44,6 +44,8 @@ class SpySafety : public SafetyCalls {
   }
   SafetyLayer::DebugState debug_state() const override { return state; }
   JointMap sent_pose() const override { return sent; }
+  void latch_hold(const std::string& reason) override { holds.push_back(reason); }
+  std::vector<std::string> holds;
   void clear() {
     calls.clear();
     updates.clear();
@@ -358,6 +360,7 @@ TEST(ControlPipelineConfig, FromYamlMirrorsTeleopStepBuilders) {
   EXPECT_EQ(d.cycle_dt, 1.0 / 30.0);
   EXPECT_EQ(d.source_timeout_s, 2.0 / 30.0);
   EXPECT_EQ(d.source_estop_s, 3.0);
+  EXPECT_EQ(d.hold_after_loss_s, 0.5);
   // default.yaml has no keypoint_smoother: TeleopStep defaults.
   EXPECT_EQ(d.keypoint_smoother.min_cutoff, 0.5);
   EXPECT_EQ(d.keypoint_smoother.beta, 0.005);
@@ -565,4 +568,25 @@ TEST(ControlPipeline, ResyncAfterRampOrEstopReseedsFromSentPose) {
   EXPECT_GT(std::abs(after.filtered->positions.at("r_shoulder_pitch") -
                      last.filtered->positions.at("r_shoulder_pitch")),
             1.0 - cap - 1e-9);
+}
+
+// hw-safety re-review #3 item 1: operator re-acquisition and a source loss
+// longer than the timeout latch the SafetyLayer operator HOLD.
+TEST(ControlPipeline, OperatorReacquiredAndSourceLossLatchHold) {
+  Fixture fx;
+  auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames, 32);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  EXPECT_TRUE(fx.spy.holds.empty());
+  SkeletonFrame f = frames[32];
+  f.operator_reacquired = true;
+  fx.pipe.on_frame(f, f.timestamp, std::nullopt);
+  ASSERT_EQ(fx.spy.holds.size(), 1u);
+  EXPECT_EQ(fx.spy.holds[0], "operator re-acquired");
+  // safety.hold_after_loss_s = 0.5: a 0.3 s loss is D8 only, 1.0 s latches.
+  ASSERT_TRUE(fx.pipe.on_source_timeout(f.timestamp + 0.3));
+  EXPECT_EQ(fx.spy.holds.size(), 1u);
+  ASSERT_TRUE(fx.pipe.on_source_timeout(f.timestamp + 1.0));
+  ASSERT_EQ(fx.spy.holds.size(), 2u);
+  EXPECT_EQ(fx.spy.holds[1], "source lost");
 }

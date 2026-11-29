@@ -132,6 +132,7 @@ class KeypointSmoother:
             timestamp=frame.timestamp,
             keypoints=out_kp,
             confidence=frame.confidence,
+            operator_reacquired=frame.operator_reacquired,
         )
 
     def reset(self) -> None:

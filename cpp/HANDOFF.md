@@ -868,3 +868,14 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   AppRunner throws. Dynamixel `joint_directions` table (placeholder, NOT bench-validated).
 - **Open / unvalidated on hardware**: real UBP joint directions and zero offsets; wrist-yaw
   zero (palm forward) vs. the robot hand's real zero; HMR2 joint ordering.
+- **Bench checklist additions (hw-safety re-review #3)**: slow T-pose pole crossing
+  (arm sideways along the shoulder-pitch axis, elbow bent): expect shoulder pitch and yaw
+  to counter-rotate (host probe rr3/pole.py: ~155–170° joint path each, ~15° more than
+  before re-review #3; hand within 6.8 cm) — accepted kinematic limitation, CRITERIA.md
+  decision 12 addendum.
+  Operator HOLD: after `operator_reacquired` or a source / lock loss >=
+  `safety.hold_after_loss_s` (0.5 s) the robot holds until a deadman release -> press;
+  a saturated shoulder branch (arm over the top past the roll limit) recovers on the
+  same edge or by passing the branch junction. Deadman press / E-stop reset / first
+  command accelerate at <= 30 rad/s^2 (`filter.max_acceleration_rad_s2`, also the
+  safety slew stage).

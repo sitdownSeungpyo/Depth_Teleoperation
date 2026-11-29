@@ -223,6 +223,15 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
   const bool sim =
       publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet";
   c.require_reference = !sim;
+  // Same speed-up limit as the filter (hw-safety re-review #3, item 2).
+  if (const YAML::Node f = child(cfg, "filter"); present(f)) {
+    if (const YAML::Node acc = child(f, "max_acceleration_rad_s2"); present(acc) && !acc.IsNull()) {
+      const double a = as_double(acc, "filter.max_acceleration_rad_s2");
+      if (!(std::isfinite(a) && a > 0.0))
+        throw std::runtime_error("config: filter.max_acceleration_rad_s2 must be finite and > 0 (or null)");
+      c.max_output_acceleration_rad_s2 = a;
+    }
+  }
   if (!(c.max_output_velocity_rad_s > 0.0)) {  // <= 0 or NaN: slew limiter disabled
     // The output slew limiter is the last bound on step jumps (e.g. after a
     // new-session filter reset); a non-sim publisher must not run without it.
@@ -258,6 +267,11 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
   ControlPipelineConfig c;
   c.cycle_dt = cycle_dt ? *cycle_dt : cycle_dt_from_cfg(cfg, default_loop_dt(cfg));
   std::tie(c.source_timeout_s, c.source_estop_s) = source_loss_limits(cfg, c.cycle_dt);
+  if (const YAML::Node h = child(child(cfg, "safety"), "hold_after_loss_s"); present(h) && !h.IsNull()) {
+    c.hold_after_loss_s = as_double(h, "safety.hold_after_loss_s");
+    if (!(std::isfinite(c.hold_after_loss_s) && c.hold_after_loss_s > 0.0))
+      throw std::invalid_argument("safety.hold_after_loss_s must be finite and > 0");
+  }
 
   // build_filter
   const YAML::Node f = require(cfg, "filter", "filter");
@@ -366,8 +380,11 @@ void ControlPipeline::remember_raw(const JointMap& raw) {
 
 void ControlPipeline::resync_after_interruption(double now) {
   const SafetyLayer::DebugState st = safety_->debug_state();
-  if (st.estopped || st.ramping) resync_ = true;
-  if (!resync_ || st.estopped) return;
+  // Not commanding (E-stopped, deadman released, operator HOLD latched) ->
+  // resync on the first commanding frame (Python _resync_after_interruption).
+  const bool paused = st.estopped || !safety_->deadman_held() || safety_->hold_latched().has_value();
+  if (paused || st.ramping) resync_ = true;
+  if (!resync_ || paused) return;
   const JointMap sent = safety_->sent_pose();
   if (!sent.empty()) {
     filter_.reseed(sent, now - cfg_.cycle_dt);  // one normal cycle step from the sent pose
@@ -381,6 +398,7 @@ void ControlPipeline::on_new_session(bool require_recalibration) {
   smoother_.reset();
   filter_.reset();
   last_raw_.clear();  // the old session's decomposition must not shape the new one
+  resync_ = true;     // resume from the sent pose (hw-safety re-review #3)
   if (require_recalibration) {
     calibration_.reset();
     collector_ = CalibrationCollector(cfg_.calibration_frames);
@@ -431,6 +449,8 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   c.positions = last_filtered_->positions;
   c.source_frame_ts = last_filtered_->source_frame_ts;
   resync_ = true;           // resume from the sent pose, canonical decomposition
+  if (lost_for >= cfg_.hold_after_loss_s)
+    safety_->latch_hold("source lost");  // HOLD until a deadman release -> press
   safety_->update(c, 0.0);  // grace, then ramp to safe_pose
   if (lost_for >= cfg_.source_estop_s) safety_->trigger_estop("source lost");
   return res;
@@ -439,12 +459,23 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
 StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_in, double now,
                                      const std::optional<Eigen::Vector3d>& gravity_up) {
   StepResult res;
+  if (last_filtered_ && now - last_usable_t_ >= cfg_.hold_after_loss_s) {
+    // A gap this long ended without on_source_timeout seeing it: same rule.
+    safety_->latch_hold("source lost");
+    resync_ = true;
+  }
   if (!frame_in) {  // no body detected
     safety_->note_alive();
     res.stage = StepResult::Stage::NoBody;
     return res;
   }
 
+  if (frame_in->operator_reacquired) {
+    // First acquisition / re-acquisition (possibly a bystander): HOLD until a
+    // deadman release -> press (hw-safety re-review #3, item 1).
+    safety_->latch_hold("operator re-acquired");
+    resync_ = true;
+  }
   // Smooth keypoints BEFORE alignment + IK (singularity noise suppression).
   const SkeletonFrame frame = smoother_.smooth(*frame_in);
   res.mean_confidence = numpy_mean_confidence(frame);
@@ -460,6 +491,15 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   }
 
   resync_after_interruption(now);
+  if (!seeded_ && !last_filtered_) {
+    // Hardware (require_reference) with pose feedback: start from the robot pose.
+    const JointMap pose = safety_->initial_reference_pose();
+    if (!pose.empty()) {
+      filter_.reseed(pose, now - cfg_.cycle_dt);
+      for (const auto& [j, v] : pose) ik_seed_[j] = v;
+    }
+    seeded_ = true;
+  }
   if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res));
 
   if (!calibration_) {

@@ -751,6 +751,11 @@ TEST(IpcSanitize, Pixel2DAndHandsAreSanitisedIntoAKeypointFrame) {
   EXPECT_EQ(st.nonfinite, 1u);
   EXPECT_EQ(st.conf_clamped, 1u);
   EXPECT_EQ(st.dropped_hands, 3u);
+  EXPECT_FALSE(kf.operator_reacquired);  // minor-1 field absent -> false
+  res["body"]["operator_reacquired"] = true;
+  itu::KeypointFrame kf2;
+  itu::result_to_keypoint_frame(res, 10.0, kf2);
+  EXPECT_TRUE(kf2.operator_reacquired);
   res["body"]["kind"] = "voxels";
   EXPECT_THROW(itu::result_to_keypoint_frame(res, 10.0, kf), std::invalid_argument);
 }

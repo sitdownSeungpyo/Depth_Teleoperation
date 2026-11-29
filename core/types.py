@@ -64,6 +64,11 @@ class SkeletonFrame:
     timestamp: float
     keypoints: dict[str, np.ndarray]
     confidence: dict[str, float]
+    # The tracker (operator lock) acquired an operator on this frame: the first
+    # acquisition after start or a re-acquisition after a loss (IPC RESULT
+    # body.operator_reacquired). SafetyLayer latches a HOLD on it that only a
+    # deadman release -> press edge clears (hw-safety re-review #3, item 1).
+    operator_reacquired: bool = False
 
     def mean_confidence(self) -> float:
         if not self.confidence:

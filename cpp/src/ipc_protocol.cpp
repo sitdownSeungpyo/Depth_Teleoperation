@@ -126,6 +126,8 @@ void validate_body(const json& b) {
     if (!(c.is_null() || c.is_number())) bad("body.confidence." + name + " must be a number/null");
   if (auto it = b.find("bbox_xyxy"); it != b.end() && !it->is_null())
     num_array(*it, 4, "body.bbox_xyxy");
+  if (auto it = b.find("operator_reacquired"); it != b.end() && !it->is_boolean())
+    bad("body.operator_reacquired must be a bool");  // minor 1
   if (auto it = b.find("wrist_image_xy"); it != b.end() && !it->is_null()) {
     if (!it->is_object()) bad("body.wrist_image_xy must be an object");
     for (const char* side : {"left", "right"})

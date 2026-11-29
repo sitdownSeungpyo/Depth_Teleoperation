@@ -155,6 +155,37 @@ JointMap SafetyLayer::sent_pose() const {
   return sent_pose_;
 }
 
+bool SafetyLayer::deadman_held() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return deadman_held_locked();
+}
+
+void SafetyLayer::latch_hold(const std::string& reason) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (hotkey_ == nullptr) {
+    if (!hold_unenforced_logged_)
+      log_message(LogLevel::Warn, "operator HOLD (" + reason +
+                                      ") not enforced: no deadman hotkey backend (sim/CI)");
+    hold_unenforced_logged_ = true;
+    return;
+  }
+  if (!hold_latched_)
+    log_message(LogLevel::Warn, "operator HOLD latched (" + reason +
+                                    "): release and press the deadman to resume");
+  hold_latched_ = reason;
+  hold_release_seen_ = false;
+}
+
+std::optional<std::string> SafetyLayer::hold_latched() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return hold_latched_;
+}
+
+JointMap SafetyLayer::initial_reference_pose() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return cfg_.require_reference ? robot_pose_locked() : JointMap{};
+}
+
 bool SafetyLayer::reset_estop() { return reset_estop_impl(nullptr, nullptr); }
 
 bool SafetyLayer::reset_estop_pressed_at(double press_t) {
@@ -321,6 +352,13 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
   std::optional<JointMap> feedback;
   JointMap out;
   std::map<std::string, std::tuple<double, double, double>> stepped;  // joint -> (ref, value, step)
+  const auto& acc = cfg_.max_output_acceleration_rad_s2;
+  const bool accel_on = acc.has_value() && *acc > 0.0 && !loss_.ramping;
+  auto is_arm = [](const std::string& j) {
+    for (const auto& g : arm_groups())
+      if (std::find(g.begin(), g.end(), j) != g.end()) return true;
+    return false;
+  };
   for (const auto& [joint, value] : cmd.positions) {
     std::optional<double> ref;
     double dt = dt_sent;
@@ -347,7 +385,13 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
       out[joint] = value;
       continue;
     }
-    const double step = vmax * dt;
+    double step = vmax * dt;
+    if (accel_on && value != *ref && is_arm(joint)) {
+      const auto vit = sent_vel_.find(joint);
+      const double vprev = vit == sent_vel_.end() ? 0.0 : vit->second;
+      const double v_along = std::max(0.0, std::copysign(1.0, value - *ref) * vprev);
+      step = std::min(step, (v_along + *acc * dt) * dt);
+    }
     out[joint] = std::min(std::max(value, *ref - step), *ref + step);
     stepped[joint] = {*ref, value, step};
   }
@@ -377,6 +421,7 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
 }
 
 void SafetyLayer::hold_locked(double now) {
+  sent_vel_.clear();  // holding: the output is at rest
   // Re-send the accumulated last-sent pose (nothing if none was ever sent).
   if (last_sent_.has_value()) {
     pub_->set_target(*last_sent_);
@@ -403,7 +448,16 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
   }
   last_update_ = now;
   armed_ = true;
-  if (estopped_.load() || !deadman_held_locked()) {
+  const bool held = deadman_held_locked();
+  if (hold_latched_) {
+    if (!held) {
+      hold_release_seen_ = true;
+    } else if (hold_release_seen_) {
+      log_message(LogLevel::Warn, "operator HOLD (" + *hold_latched_ + ") cleared by deadman press");
+      hold_latched_.reset();
+    }
+  }
+  if (estopped_.load() || !held || hold_latched_) {
     // Hold the last command actually sent; never synthesise a pose.
     hold_locked(now);
     return;
@@ -417,6 +471,16 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
     return;
   }
   if (out.empty() && sent_pose_.empty()) return;  // no reference, nothing ever sent
+  {
+    const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;
+    const double dt_v = last_send_time_.has_value()
+                            ? std::min(std::max(now - *last_send_time_, 0.0), cap)
+                            : cfg_.cycle_dt_s;
+    for (const auto& [j, v] : out) {
+      const auto it = sent_pose_.find(j);
+      sent_vel_[j] = (it == sent_pose_.end() || dt_v <= 0.0) ? 0.0 : (v - it->second) / dt_v;
+    }
+  }
   for (const auto& [j, v] : out) sent_pose_[j] = v;
   JointCommand cmd;
   cmd.timestamp = command.timestamp;

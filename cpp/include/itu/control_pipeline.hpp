@@ -54,6 +54,10 @@ class SafetyCalls {
   // E-stopped / ramping, nothing sent (test spies).
   virtual SafetyLayer::DebugState debug_state() const { return {}; }
   virtual JointMap sent_pose() const { return {}; }
+  virtual bool deadman_held() { return true; }
+  virtual void latch_hold(const std::string& /*reason*/) {}
+  virtual std::optional<std::string> hold_latched() const { return std::nullopt; }
+  virtual JointMap initial_reference_pose() { return {}; }
 };
 
 class SafetyLayerCalls final : public SafetyCalls {
@@ -64,6 +68,10 @@ class SafetyLayerCalls final : public SafetyCalls {
   void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }
   SafetyLayer::DebugState debug_state() const override { return s_.debug_state(); }
   JointMap sent_pose() const override { return s_.sent_pose(); }
+  bool deadman_held() override { return s_.deadman_held(); }
+  void latch_hold(const std::string& reason) override { s_.latch_hold(reason); }
+  std::optional<std::string> hold_latched() const override { return s_.hold_latched(); }
+  JointMap initial_reference_pose() override { return s_.initial_reference_pose(); }
 
  private:
   SafetyLayer& s_;
@@ -110,6 +118,7 @@ struct ControlPipelineConfig {
   double cycle_dt = 1.0 / 30.0;
   double source_timeout_s = 2.0 / 30.0;
   double source_estop_s = 3.0;
+  double hold_after_loss_s = 0.5;  // safety.hold_after_loss_s (operator HOLD after a loss)
   OneEuroParams keypoint_smoother{0.5, 0.005, 1.0};
   OneEuroParams one_euro;
   JointLimiterConfig limiter;
@@ -210,6 +219,7 @@ class ControlPipeline {
   JointMap last_raw_;
   int arm_missing_r_ = 0, arm_missing_l_ = 0;
   bool resync_ = false;
+  bool seeded_ = false;  // filter seeded from pose feedback before the first cmd
   // Retarget-unit soft limits (filter soft range / output_gain).
   std::map<std::string, std::pair<double, double>> retarget_limits_;
   static constexpr int kArmOmitFrames = 3;  // TeleopStep.ARM_OMIT_FRAMES

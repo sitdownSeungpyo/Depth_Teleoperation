@@ -167,7 +167,8 @@ Thresholds unchanged; these change what is gated and on which denominator.
     Tracking: label-agnostic torso distance / torso scale (max of shoulder
     width and shoulder-to-hip-midpoint distance); best > 0.5 or a second
     candidate within 0.25 of it -> no body this frame (D8 holds / ramps /
-    E-stops). Released after > 5 consecutive frames without the operator; the
+    E-stops). Released after > 5 consecutive frames without the operator
+    (re-acquisition is restricted to the enrolled operator: decision 13); the
     re-acquisition frame carries `Raw2D.reacquired`, on which RTMPose rebuilds
     its temporal depth-lift state (temporal median, segment gate, bone
     stabiliser, robust lifter) and the sidecar resets the L/R guard and the
@@ -216,6 +217,60 @@ Thresholds unchanged; these change what is gated and on which denominator.
     once a per-keypoint-group
     smoother (arm vs hand / wrist points) passes B4b without regressing the
     clips.
+    Addendum (2026-11-29): the per-keypoint-group smoother was tried and
+    abandoned — splitting the hand points off only fixed A10; every arm-point
+    setting below 1.5 Hz that helped B4 regressed nsl_anthem A11 / A7 (arm
+    0.7 / 1.0: B4b PASS, A11 38–41°, A7 0.969; 0.5 / 2.0: A11 43–44°, A7 0.959;
+    0.2 / 8: B4 PASS, A11 52.5°, A7 0.937; baseline 30.5 / 36.3°, 0.978). The
+    xfails stay. Known kinematic limitation (accepted, not gated): a slow
+    crossing of the ubp lateral pole (arm sideways, along the pitch axis,
+    passing ~3° off it with a bent elbow) counter-rotates shoulder pitch and
+    yaw by ~155–170° of joint path with a bounded 6.8 cm hand deviation
+    (`rr3/probe/pole.py`); the shoulder cone is not widened (that re-fails
+    B4a forward_reach).
+
+13. **Operator identity + `operator_reacquired` (SAFETY, hw-safety re-review #3,
+    2026-11-29).** Decision 10's lock released after a 6-frame gap and then
+    acquired *anyone* with a full upper body (a bystander, steered with the
+    operator's calibration); an occluder in the operator's image spot was
+    tracked. Now (`tracker/operator_lock.py` module doc):
+    - the first acquisition enrolls the operator: torso clothing-colour
+      signature (12 soft hue bins of chromatic + 4 brightness bins of
+      achromatic pixels of the shoulder-hip box shrunk 25 %, arm/hand pixels
+      masked out; mean of the first 30 accepted frames), torso scale and
+      position;
+    - tracking rejects a frame (no body; D8) on a signature step > 0.45
+      (Hellinger, vs the EMA of accepted frames), a distance > 0.72 from the
+      enrolled signature, or a torso-scale change > x1.3 vs the last 5 frames;
+    - after a loss only a candidate matching the signature (<= 0.72), within
+      1.5 torso scales of where the operator was last seen and x1.3 of its
+      scale, for 5 consecutive frames, is re-acquired; nobody else ever is.
+      A session never re-enrolls (new operator = sidecar / tracker restart);
+    - every acquiring frame (the first one included) sets
+      `Raw2D/BodyDetection.reacquired` -> RESULT `body.operator_reacquired`
+      (protocol minor 1) and `SkeletonFrame.operator_reacquired` (Python live
+      path, `RealSenseTracker`, which also resets the hand backend; RTMPose
+      rebuilds its depth-lift state itself). Core latches a HOLD on it that
+      only a deadman release -> press clears. `run_eval` records the flag per
+      frame but does not forward it (no deadman offline).
+
+    Measured margins (`scratchpad/scripts/idcal.py`; enrolled = mean of 30
+    frames): signature distance to the enrolled one, same person max 0.671
+    (nsl_anthem), 0.669 (wt_sofie), 0.347 (TUM right person); a different
+    person (TUM fr3 sitting_static, the other of two) min 0.499, p50 0.767,
+    10.4 % of frames < 0.7. Step vs EMA, same person max 0.443 / 0.435 /
+    0.416; at a person switch min 0.462. Frame-to-frame scale, same person max
+    1.055 in domain, 1.19 at TUM range. **Colour alone does not separate
+    people** (0.72 accepts ~10 % of the other TUM person's frames; the step
+    margin is 0.02): position, scale and the 5-frame confirmation make the
+    re-acquisition conservative, and the deadman re-press latch is the barrier.
+    Not detected: a person in the same clothes who takes the operator's place
+    at the same scale without a step (continuous track) or within 1.5 torso
+    scales after a loss -- the latch forces the operator to re-arm.
+    On the gate clips the identity checks rejected 0 of 927 (nsl_anthem) /
+    1486 (wt_sofie) tracked frames and 1 of 667 on tum_sitting_static
+    (RTMPose, scale jump); the sidecar output on nsl_anthem / wt_sofie is
+    identical to 1e17044 frame for frame.
 
 **In-domain validation of the production path requires a RealSense capture on
 the real rig (hardware step for the user).** See "A on RGB-D" below.
@@ -323,14 +378,14 @@ inspection.
 python -m app.check_camera
 # 2. record: 35 s after a 5 s countdown, live preview with the current prompt
 #    (ESC aborts, nothing saved); --no-preview for console prompts only
-python tools/eval_video/capture_realsense.py --out capturesig_01
+python tools/eval_video/capture_realsense.py --out captures\rig_01
 # 3. gate on the production path (RTMPose + recorded depth; camera.json picked up automatically)
-python tools/eval_video/run_eval.py --rgbd-dir capturesig_01 --backend rtmpose `
-    --hand-model <models>\hand_landmarker.task --out <out>ig_01_rtmpose --gate
+python tools/eval_video/run_eval.py --rgbd-dir captures\rig_01 --backend rtmpose `
+    --hand-model <models>\hand_landmarker.task --out <out>\rig_01_rtmpose --gate
 # 4. optional comparison: MediaPipe world landmarks on the same frames
-python tools/eval_video/run_eval.py --rgbd-dir capturesig_01 --backend mediapipe `
+python tools/eval_video/run_eval.py --rgbd-dir captures\rig_01 --backend mediapipe `
     --pose-model <models>\pose_landmarker_heavy.task --hand-model <models>\hand_landmarker.task `
-    --out <out>ig_01_mediapipe --gate
+    --out <out>\rig_01_mediapipe --gate
 ```
 
 Setup: one operator, camera at the rig's mounting position, operator 1–2 m

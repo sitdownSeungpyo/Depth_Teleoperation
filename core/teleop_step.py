@@ -150,6 +150,8 @@ def build_safety_config(
         allow_without_deadman=not with_hotkey,
         max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
         require_reference=publisher_kind not in SIM_PUBLISHERS,
+        # Same speed-up limit as the filter (hw-safety re-review #3, item 2).
+        max_output_acceleration_rad_s2=_optional_positive(cfg["filter"], "max_acceleration_rad_s2"),
     )
 
 
@@ -301,6 +303,10 @@ class TeleopStep:
             cycle_dt_from_cfg(cfg, default_loop_dt(cfg)) if cycle_dt is None else float(cycle_dt)
         )
         self.source_timeout_s, self.source_estop_s = source_loss_limits(cfg, self.cycle_dt)
+        hold = cfg["safety"].get("hold_after_loss_s")
+        self.hold_after_loss_s = 0.5 if hold is None else float(hold)
+        if not (math.isfinite(self.hold_after_loss_s) and self.hold_after_loss_s > 0.0):
+            raise ValueError(f"safety.hold_after_loss_s must be finite and > 0, got {hold!r}")
         self._last_usable_t = 0.0
         self._last_filtered: JointCommand | None = None
         self._filt = build_filter(cfg)
@@ -313,6 +319,7 @@ class TeleopStep:
         self._last_raw: dict[str, float] = {}
         self._arm_missing: dict[str, int] = {"r": 0, "l": 0}
         self._resync = False
+        self._seeded = False  # filter seeded from pose feedback before the first cmd
         # Retarget-unit soft limits (filter soft range / output_gain) for the
         # limit-aware shoulder branch choice.
         self._retarget_limits: dict[str, tuple[float, float]] = {}
@@ -418,9 +425,16 @@ class TeleopStep:
         from where the robot was commanded to be (velocity + acceleration
         limited) instead of from the pre-interruption filter state."""
         st = self._safety.debug_state()
-        if st["estopped"] or st["ramping"]:
+        # Not commanding: E-stopped, deadman released (the filter keeps tracking
+        # while the robot holds) or the operator HOLD latched -> resync on the
+        # first commanding frame (the deadman press edge / reset).
+        paused = (
+            st["estopped"] or not self._safety.deadman_held()
+            or self._safety.hold_latched() is not None
+        )
+        if paused or st["ramping"]:
             self._resync = True
-        if not self._resync or st["estopped"]:
+        if not self._resync or paused:
             return
         sent = self._safety.sent_pose()
         if sent:
@@ -459,6 +473,10 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("source_lost", None, None, 0.0)
         self._resync = True
+        if lost_for >= self.hold_after_loss_s:
+            # Source / operator lock lost >= hold_after_loss_s: HOLD until a
+            # deadman release -> press edge (hw-safety re-review #3, item 1).
+            safety.latch_hold("source lost")
         safety.update(
             JointCommand(
                 timestamp=now,
@@ -478,10 +496,20 @@ class TeleopStep:
         gravity_up: np.ndarray | None,
     ) -> StepResult:
         safety = self._safety
+        if self._last_filtered is not None and now - self._last_usable_t >= self.hold_after_loss_s:
+            # A gap this long ended without on_source_timeout seeing it
+            # (the loop slept through it): same HOLD rule.
+            safety.latch_hold("source lost")
+            self._resync = True
         if frame is None:  # no body detected (not produced by app/main.py today)
             safety.note_alive()
             return StepResult("no_body", None, None, 0.0)
 
+        if frame.operator_reacquired:
+            # First acquisition or a re-acquisition (possibly a different
+            # person, e.g. a bystander): HOLD until a deadman release -> press.
+            safety.latch_hold("operator re-acquired")
+            self._resync = True
         # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
         frame = self._kp_smoother.smooth(frame)
         mean_conf = frame.mean_confidence()
@@ -493,6 +521,15 @@ class TeleopStep:
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
         self._resync_after_interruption(now)
+        if not self._seeded and self._last_filtered is None:
+            # Hardware (require_reference) with pose feedback: the filter starts
+            # from where the robot is, so the first command does not step from
+            # the operator's pose toward it at full speed.
+            pose = safety.initial_reference_pose()
+            if pose:
+                self._filt.reseed(pose, now - self.cycle_dt)
+                self.ik_seed.update(pose)
+            self._seeded = True
         if self._rm is not None:
             return self._numik_frame(frame, aligned, now, mean_conf)
 

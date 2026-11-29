@@ -280,6 +280,7 @@ def run_scenario(
     last_raw: dict[str, float] = {}
     arm_missing = {"r": 0, "l": 0}
     resync = False
+    seeded = False
     retarget_limits = {}
     for j, lim in filt.limiter.limits.items():
         g = float(output_gain.get(j, 1.0))
@@ -308,6 +309,11 @@ def run_scenario(
                 stage = "align_err"
                 break
 
+            if not seeded and last_filtered is None:  # POST-FREEZE: seed from feedback
+                pose0 = safety.initial_reference_pose()
+                if pose0:
+                    filt.reseed(pose0, now - reseed_dt)
+                seeded = True
             st = safety.debug_state()  # POST-FREEZE resync (see above)
             if st["estopped"] or st["ramping"]:
                 resync = True

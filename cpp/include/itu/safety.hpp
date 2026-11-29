@@ -55,6 +55,11 @@ struct SafetyConfig {
   // true  -> do NOT send it (error logged once per joint). Use true on real
   // hardware whose pose may be unknown.
   bool require_reference = false;
+  // Arm (arm_groups()) speed-up limit of the slew stage, rad/s^2; nullopt =
+  // off (Python max_output_acceleration_rad_s2): step <= (previous SENT
+  // velocity along the step, >= 0, + a dt) dt. Braking is not limited; the D8
+  // ramp is exempt. Same value as filter.max_acceleration_rad_s2.
+  std::optional<double> max_output_acceleration_rad_s2;
 };
 
 inline constexpr double kNonfiniteLogIntervalS = 1.0;
@@ -146,6 +151,15 @@ class SafetyLayer {
   // Copy of the accumulated pose last sent to the publisher (every joint ever
   // sent, latest value); empty before the first send (Python sent_pose()).
   JointMap sent_pose() const;
+  // Whether the deadman counts as held right now.
+  bool deadman_held();
+  // Operator HOLD latch (Python latch_hold / hold_latched): output keeps
+  // sending the sent pose until a deadman release -> press edge. Enforced only
+  // with a hotkey backend (logged once and ignored without one: sim / CI).
+  void latch_hold(const std::string& reason);
+  std::optional<std::string> hold_latched() const;
+  // Finite pose feedback when require_reference, else {} (filter start seed).
+  JointMap initial_reference_pose();
 
  private:
   struct LossState {
@@ -189,6 +203,10 @@ class SafetyLayer {
   std::optional<double> feedback_retry_at_;
   std::optional<double> feedback_logged_at_;
   std::optional<double> nonfinite_logged_at_;
+  JointMap sent_vel_;                       // velocity of the last sent step (rad/s)
+  std::optional<std::string> hold_latched_;  // operator HOLD reason
+  bool hold_release_seen_ = false;
+  bool hold_unenforced_logged_ = false;
 
   std::mutex wd_mtx_;
   std::condition_variable wd_cv_;

@@ -636,6 +636,8 @@ BodySanitizeStats result_to_keypoint_frame(const json& result, double max_abs_m,
   const std::optional<BodyKind> kind = body_kind_from_string(kind_s);
   if (!kind) throw std::invalid_argument("unknown body kind '" + kind_s + "'");
   out.body_kind = *kind;
+  if (const auto r = body.find("operator_reacquired"); r != body.end() && r->is_boolean())
+    out.operator_reacquired = r->get<bool>();
   BodySanitizeStats st;
   if (*kind == BodyKind::Pixel2D) {
     const json& conf = body.at("confidence");
@@ -1149,6 +1151,13 @@ void IpcFrameSource::run_session() {
   // One assembler per session (fresh lift/filter state, like a respawned Python
   // backend); pixel2d lift variant from the backend the sidecar actually built.
   const std::string hello_backend = hello.value("body_backend", std::string());
+  const std::int64_t peer_minor = hello.value("minor", std::int64_t{0});
+  const bool legacy_peer = peer_minor < 1;  // no body.operator_reacquired
+  bool legacy_first_seen = false;
+  if (legacy_peer)
+    log_message(LogLevel::Warn, "ipc: sidecar protocol minor " + std::to_string(peer_minor) +
+                                    " < 1 reports no operator re-acquisition: the operator HOLD "
+                                    "latches at the session's first result");
   SkeletonAssembler assembler(AssemblerConfig::from_yaml(
       cfg_.assembler_cfg,
       (hello_backend == "rtmpose" || hello_backend == "mediapipe") ? hello_backend : ""));
@@ -1234,6 +1243,13 @@ void IpcFrameSource::run_session() {
                 std::optional<DepthImageView> dv;
                 if (pixel) dv = sent->depth->view();
                 fi.frame = assembler.assemble(kf, dv);
+                // A sidecar older than minor 1 never reports re-acquisition:
+                // treat its first ok RESULT of the session as one, so the
+                // operator HOLD latches at every session start (later losses
+                // latch via the source-timeout rule). See APP_LOOP_AND_IPC.md.
+                fi.frame.operator_reacquired =
+                    kf.operator_reacquired || (legacy_peer && !legacy_first_seen);
+                legacy_first_seen = true;
                 fi.no_body = false;
               } catch (const std::invalid_argument& e) {
                 ++stats_.unsupported_kind;

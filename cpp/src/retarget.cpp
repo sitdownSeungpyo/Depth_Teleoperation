@@ -6,6 +6,8 @@
 #include <Eigen/Geometry>  // Vector3d::cross
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -25,6 +27,7 @@ const Eigen::Vector3d kYawRefDir = Eigen::Vector3d(0.0, 1.0, 1.0) / std::sqrt(2.
 constexpr double kYawRefCone = 0.3;
 constexpr double kBranchHysteresis = 0.2;   // BRANCH_HYSTERESIS
 constexpr double kBranchSwitchCone = 0.35;  // BRANCH_SWITCH_CONE
+constexpr double kBranchJunction = 10.0 * kPi / 180.0;  // BRANCH_JUNCTION
 constexpr double kRepMargin = kPi / 4.0;    // REP_MARGIN
 constexpr double kRestOffsetMaxStd = 0.15;  // REST_OFFSET_MAX_STD (rad)
 const Eigen::Vector3d kRestDir(0.0, -1.0, 0.0);
@@ -195,12 +198,28 @@ ArmAngles arm_angles(const Eigen::Vector3d& u, const Eigen::Vector3d& f, const A
     const bool sw = n_s < kBranchSwitchCone && dist[other] < dist[on] - kBranchHysteresis;
     pick = sw ? other : on;
   }
-  if (violation) {  // limit-aware branch choice (hw-safety F-B)
+  if (violation) {
+    // Limit-driven branch switch only without a continuity reference or near
+    // the junction (both branches within kBranchJunction in joint space);
+    // mid-motion the current branch saturates (Python _arm_angles; hw-safety
+    // re-review #3 item 3).
     const double v[2] = {violation(cands[0]), violation(cands[1])};
-    if (v[pick] > 0.0 && v[1 - pick] < v[pick]) pick = 1 - pick;
-    if (v[pick] > 0.0)
-      log_message(LogLevel::Warn, "no shoulder branch inside the soft limits (" +
-                                      std::to_string(v[pick]) + " rad outside)");
+    double sep = 0.0;
+    for (std::size_t k = 0; k < 3; ++k)
+      sep = std::max(sep, std::abs(mathutil::wrap_pi(cands[0][k] - cands[1][k])));
+    const bool near = sep < kBranchJunction;
+    if (v[pick] > 0.0 && v[1 - pick] < v[pick] && (!prev || near)) pick = 1 - pick;
+    if (v[pick] > 0.0) {
+      // At most one warning per second (control-rate path).
+      static std::atomic<double> last_warn{-1e300};
+      const double t = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (t - last_warn.load() >= 1.0) {
+        last_warn.store(t);
+        log_message(LogLevel::Warn, "shoulder branch outside the soft limits (" +
+                                        std::to_string(v[pick]) + " rad); saturating");
+      }
+    }
   }
   const std::array<double, 3>& best = cands[pick];
   ArmAngles out;

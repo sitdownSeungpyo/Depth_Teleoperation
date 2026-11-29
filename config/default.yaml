@@ -72,6 +72,10 @@ safety:
   # for source_estop_s -> E-stop("source lost"). null timeout = 2 x cycle_dt (66.7 ms @ 30 fps).
   source_timeout_s: null
   source_estop_s: 3.0           # > loss_grace_period_s + ramp_to_safe_s (2.0 s)
+  # Operator HOLD (deadman release -> press to resume) after the source /
+  # operator lock was lost this long (s; = the D8 grace). Shorter stalls resume
+  # by themselves; a bystander takeover is caught by operator_reacquired.
+  hold_after_loss_s: 0.5
   safe_pose:
     r_shoulder_pitch: 1.4
     r_shoulder_roll: 0.1

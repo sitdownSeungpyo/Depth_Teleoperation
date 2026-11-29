@@ -251,6 +251,45 @@ def gen_retarget_sequences() -> list:
         seqs.append({"kinematics": kin, "side": side,
                      "rest_offsets": {k: float(v) for k, v in cal.rest_offsets.items()},
                      "steps": steps})
+
+    # Over-the-top abduction (130 deg) then forward with the soft limits passed:
+    # the branch saturates at the roll limit instead of switching mid-motion
+    # (hw-safety re-review #3 item 3); limit-driven switches only without prev
+    # or near the junction.
+    from core.config import load_config
+
+    mech = load_config(ROOT / "config" / "ubp.yaml")["filter"]["mechanical_limits"]
+    limits = {j: (lo * 0.9, hi * 0.9) for j, (lo, hi) in mech.items()}
+    robot = RobotGeometry(0.25, 0.25, (0.0, 0.0, 0.0), kinematics="ubp")
+    cal = Calibration(operator_arm_length=0.5)
+    sh = np.array([0.18, 0.0, 0.0])
+    fwd_dir = np.array([0.0, 0.0, 1.0])
+
+    def rot(axis, ang):  # noqa: ANN001
+        a = np.asarray(axis, float) / np.linalg.norm(axis)
+        k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+        return np.eye(3) + math.sin(ang) * k + (1 - math.cos(ang)) * (k @ k)
+
+    us = [rot(fwd_dir, math.radians(130.0 * k / 29)) @ down for k in range(30)]
+    a130 = us[-1]
+    for k in range(1, 21):
+        s_ = k / 20
+        v = (1 - s_) * a130 + s_ * fwd_dir
+        us.append(v / np.linalg.norm(v))
+    prev = None
+    steps = []
+    for u in us:
+        ax = np.cross(u, fwd_dir if abs(float(np.dot(u, fwd_dir))) < 0.9 else up)
+        f = rot(ax, math.radians(30.0)) @ u
+        kp = {"right_shoulder": sh, "right_elbow": sh + 0.28 * u, "right_wrist": sh + 0.28 * u + 0.26 * f}
+        o = retarget_arm(AlignedFrame(kp, np.eye(3), (0.0, 0.0, 0.0)), "right", robot, cal,
+                         prev=prev, limits=limits)
+        steps.append({"keypoints": {k: _v(v) for k, v in kp.items()},
+                      "prev": None if prev is None else {k: float(v) for k, v in prev.items()},
+                      "expected": {k: float(v) for k, v in o.items()}})
+        prev = o
+    seqs.append({"kinematics": "ubp", "side": "right", "rest_offsets": {},
+                 "limits": {j: [lo, hi] for j, (lo, hi) in limits.items()}, "steps": steps})
     return seqs
 
 
