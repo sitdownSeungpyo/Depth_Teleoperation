@@ -1,5 +1,8 @@
 #include "itu/safety.hpp"
 
+#include <tuple>
+#include <vector>
+
 #include <algorithm>  // std::max, std::min
 #include <chrono>
 #include <cmath>
@@ -312,6 +315,7 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
                              : cfg_.cycle_dt_s;
   std::optional<JointMap> feedback;
   JointMap out;
+  std::map<std::string, std::tuple<double, double, double>> stepped;  // joint -> (ref, value, step)
   for (const auto& [joint, value] : cmd.positions) {
     std::optional<double> ref;
     double dt = dt_sent;
@@ -340,6 +344,29 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
     }
     const double step = vmax * dt;
     out[joint] = std::min(std::max(value, *ref - step), *ref + step);
+    stepped[joint] = {*ref, value, step};
+  }
+  // Arm joints are slewed as a unit (arm_groups(); Python SafetyLayer._slew):
+  // all joints of an arm move the same fraction, the largest that keeps every
+  // joint within its own cap. Never exceeds the per-joint cap.
+  for (const auto& group : arm_groups()) {
+    std::vector<const std::string*> members;
+    for (const auto& j : group)
+      if (stepped.count(j)) members.push_back(&j);
+    if (members.size() < 2) continue;
+    double frac = 1.0;
+    for (const std::string* j : members) {
+      const auto& [ref, value, step] = stepped.at(*j);
+      const double d = std::abs(value - ref);
+      if (d > step) frac = std::min(frac, step / d);
+    }
+    if (frac < 1.0) {
+      for (const std::string* j : members) {
+        const auto& [ref, value, step] = stepped.at(*j);
+        (void)step;
+        out[*j] = ref + frac * (value - ref);
+      }
+    }
   }
   return out;
 }

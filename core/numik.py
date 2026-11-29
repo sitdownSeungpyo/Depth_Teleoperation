@@ -107,6 +107,10 @@ class ArmPositionIK:
     # last_status "stationary" = the closest reachable pose under the limits.
     STATIONARY_STEP = 1e-5
 
+    def _shoulder_at_limit(self, q: NDArray[np.float64]) -> bool:
+        """Any joint but the last (the elbow) at its lower/upper limit."""
+        return bool(np.any(q[:-1] <= self.lo[:-1]) or np.any(q[:-1] >= self.hi[:-1]))
+
     def _stalled(self, grad: NDArray[np.float64], q: NDArray[np.float64]) -> bool:
         """|Jᵀe| ~ 0 after dropping components that push into an active limit."""
         g = np.where(((q <= self.lo) & (grad < 0.0)) | ((q >= self.hi) & (grad > 0.0)), 0.0, grad)
@@ -153,6 +157,7 @@ class ArmPositionIK:
             if (
                 not nudged
                 and float(np.linalg.norm(err[:3])) > self.pos_tol
+                and not self._shoulder_at_limit(q_now)
                 and self._stalled(je.T @ err[:3], q_now)
             ):
                 # The upper arm is stuck at a stationary point that is not its
@@ -162,9 +167,11 @@ class ArmPositionIK:
                 # the forearm into a local minimum). DLS cannot leave it; step
                 # every joint by +STALL_NUDGE (clamped to its limits) once per
                 # solve. Deterministic (no RNG), so replays stay reproducible.
-                # Only the elbow task is tested: a target merely out of reach
-                # (e.g. elbow past its limit) leaves the elbow point reachable,
-                # so a constrained optimum is not nudged (no added jitter).
+                # Not when a shoulder joint (every joint but the last, the
+                # elbow, which does not move the elbow point) sits at a limit:
+                # that is a constrained optimum of an out-of-reach target (e.g.
+                # overhead, roll at its limit), and nudging it every frame only
+                # made the solve run out its iteration budget.
                 nudged = True
                 data.qpos[self.qadr] = np.clip(q_now + self.STALL_NUDGE, self.lo, self.hi)
                 continue

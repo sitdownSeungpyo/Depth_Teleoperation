@@ -58,13 +58,13 @@ def test_config_defaults_and_validation(cfg: dict[str, Any]) -> None:
         c["safety"]["source_timeout_s"], c["safety"]["source_estop_s"] = t, e
         with pytest.raises(ValueError):
             source_loss_limits(c, CYCLE)
-    step = TeleopStep(cfg, SpySafety())  # type: ignore[arg-type]
+    step = TeleopStep(cfg, SpySafety(), publisher_kind="mock")  # type: ignore[arg-type]
     assert step.cycle_dt == CYCLE and step.source_timeout_s == 2.0 * CYCLE
 
 
 def test_on_source_timeout_rule(cfg: dict[str, Any]) -> None:
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=CYCLE)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=CYCLE, publisher_kind="mock")  # type: ignore[arg-type]
     step.start(10.0)
     # not timed out: no call at all
     assert step.on_source_timeout(10.0 + 2.0 * CYCLE - 1e-9) is None
@@ -97,7 +97,7 @@ def _real_step(cfg: dict[str, Any]) -> tuple[TeleopStep, SafetyLayer, Any, list]
                          "set_target": lambda s, c: sent.append(c), "current": lambda s: None})()
     safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False),
                          clock=lambda: clock.t)
-    return TeleopStep(cfg, safety, cycle_dt=CYCLE), safety, clock, sent
+    return TeleopStep(cfg, safety, cycle_dt=CYCLE, publisher_kind="mock"), safety, clock, sent
 
 
 def test_usable_stages_reset_the_timer_unusable_do_not(cfg: dict[str, Any]) -> None:
@@ -343,7 +343,7 @@ def test_next_source_deadline_fires_exactly_at_deadline(cfg: dict[str, Any]) -> 
     hits = 0
     for last in (0.1, 1.7, 12.3456789, 1234.5678, 98765.4321, 1.0e6 + 0.3):
         for limit in (2.0 * CYCLE, 0.2, 0.7, 3.0):
-            step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE)  # type: ignore[arg-type]
+            step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE, publisher_kind="mock")  # type: ignore[arg-type]
             step.source_timeout_s, step.source_estop_s = limit, limit + 1.0
             step.start(last)
             naive = last + limit
@@ -359,7 +359,7 @@ def test_next_source_deadline_fires_exactly_at_deadline(cfg: dict[str, Any]) -> 
 
 
 def test_next_source_deadline_non_finite(cfg: dict[str, Any]) -> None:
-    step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, SpySafety(), cycle_dt=CYCLE, publisher_kind="mock")  # type: ignore[arg-type]
     step.start(10.0)
     assert step.next_source_deadline(float("nan")) is None
     assert step.next_source_deadline(float("inf")) is None

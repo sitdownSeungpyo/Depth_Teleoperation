@@ -2,13 +2,12 @@
 <!--
   upperbody_sim.xml — upper-body robot for visualizing the live estimation→IK
   pipeline. Link lengths/masses are ARBITRARY placeholders (no real robot/URDF/DH
-  yet). The JOINT AXES, however, are derived to match the paper's analytic IK
-  (Yi 2012, spec Eq.1-3) by a CLOSED-LOOP search: synthetic operator pose →
-  core.retarget (Eq.1-3) → this model's FK → compare to operator. The chosen axes
-  give 0.00 deg wrist-direction error for STRAIGHT arms (exact). Bent-arm poses
-  carry the paper IK's inherent 3-DOF approximation (it reaches the hand target,
-  trading upper-arm direction) — that is a property of Eq.3 (-theta_5), not a model
-  bug. See tests/test_sim_kinematics.py for the verification.
+  yet). The JOINT AXES were originally searched to match the paper's analytic IK
+  (Yi 2012 Eq.1-3); that IK is gone: core/retarget.py now decomposes exactly per
+  model (KINEMATICS["upperbody_sim"]), so FK reproduces upper-arm AND forearm
+  directions for bent arms too (tests/test_pose_math_regression.py). Note the
+  r_ arm is chirally a LEFT arm (side x up = elbow-flex side), which is why the
+  aligner's torso frame T is the front/back mirror of the proper torso frame.
 
   Joint axes are expressed in a torso-local y-up frame (+x right, +y up, +z fwd;
   arm rest -y), exactly as verified:

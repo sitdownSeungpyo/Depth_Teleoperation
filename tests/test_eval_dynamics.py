@@ -155,3 +155,35 @@ def test_wrist_speed_bound_is_positive_and_scales() -> None:
     b3 = fk.wrist_speed_bound("right", q, 3.0)
     assert b3 > 0 and fk.wrist_speed_bound("right", q, 6.0) == pytest.approx(2 * b3)
     assert fk.wrist_speed_bound("right", {}, 3.0) is None
+
+
+def test_a11_blocked_frames_are_listed_not_hidden() -> None:
+    """Decision 9: excluded side-frames leave the gated statistics but are listed;
+    another bad frame still counts."""
+    from types import SimpleNamespace
+
+    fk = R.FkEvaluator(R.fk_model_cfg("upperbody_sim"))
+    q0 = {j: 0.0 for s in ("right", "left") for j in fk.joints(s)}  # both arms hanging
+    hang = {f"{s}_{n}": np.array([x, y, 0.0]) for s, x in (("right", 0.18), ("left", -0.18))
+            for n, y in (("shoulder", 0.0), ("elbow", -0.25), ("wrist", -0.49))}
+    frames, res = [], []
+    for k in range(40):
+        kp = dict(hang)
+        if 10 <= k <= 25 or k >= 30:  # operator's left forearm sideways, robot stays hanging
+            kp["left_wrist"] = kp["left_elbow"] + np.array([-0.24, 0.0, 0.0])
+        frames.append({"k": k, "t": k / 30})
+        res.append(SimpleNamespace(stage="cmd", aligned=SimpleNamespace(keypoints=kp)))
+    sent = [(k / 30, q0) for k in range(40)]
+    view = set(range(40))
+    base = R._a11(frames, res, sent, fk, view, 3.0)
+    # lag tolerance 250 ms = 8 frames: frames 18-25 and 38-39 exceed 30 deg
+    assert base["frames_forearm_err_gt_30deg"] == 10 and base["blocked"] is None
+    blk = {"side": "left", "frames": list(range(18, 26)), "reason": "test"}
+    out = R._a11(frames, res, sent, fk, view, 3.0, blk)
+    assert [x["frame"] for x in out["blocked"]["frames"]] == list(range(18, 26))
+    assert all(x["deg"] > 30 for x in out["blocked"]["frames"])
+    assert out["frames_forearm_err_gt_30deg"] == 2  # frames 38-39 still count
+    assert out["forearm_err_deg"]["max"] > 30
+    # the wrong side is not excluded
+    other = R._a11(frames, res, sent, fk, view, 3.0, dict(blk, side="right"))
+    assert other["frames_forearm_err_gt_30deg"] == 10

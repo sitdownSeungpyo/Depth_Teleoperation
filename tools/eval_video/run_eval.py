@@ -109,6 +109,24 @@ def iter_video(path: Path, target_fps: float, max_side: int = 0):
         cap.release()
 
 
+class FrameSource:
+    """What run_detection / write_visuals iterate: a video file (RGB only) or an
+    aligned RGB-D sequence (``rgbd_source.TumRgbdSource`` + its intrinsics).
+    ``frames()`` yields (src_index, t, rgb, depth or None)."""
+
+    def __init__(self, video: Path, target_fps: float, max_side: int = 0,
+                 rgbd: Any = None, intrinsics: Any = None) -> None:
+        self.video, self.target_fps, self.max_side = video, target_fps, max_side
+        self.rgbd, self.intrinsics = rgbd, intrinsics
+
+    def frames(self) -> Any:
+        if self.rgbd is not None:
+            yield from self.rgbd
+        else:
+            for i, t, rgb in iter_video(self.video, self.target_fps, self.max_side):
+                yield i, t, rgb, None
+
+
 # ===================================================================== tap
 class _Tap:
     """Instance-level wrappers on the engine's backends recording what one
@@ -170,15 +188,16 @@ class _ReplayHands:
 # ===================================================================== detection
 def run_detection(
     cfg: dict[str, Any],
-    video: Path,
+    source: FrameSource,
     backend: str,
     hands: str,
-    target_fps: float,
-    max_side: int,
     const_depth_m: float | None,
     max_frames: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Per output frame: sidecar RESULT + assembled SkeletonFrame (or None)."""
+    """Per output frame: sidecar RESULT + assembled SkeletonFrame (or None).
+    pixel2d with a real depth frame (RGB-D source): the backend's own lift with
+    the source's pinhole deprojector and depth scale -- the production
+    RTMPose + depth path (tracker/depth_lift chain), as RealSenseTracker feeds it."""
     from itu_sidecar import adapters
     from itu_sidecar import protocol as P
     from itu_sidecar.connection import InFrame
@@ -202,7 +221,12 @@ def run_detection(
     wire_mismatch = 0
     t0 = time.perf_counter()
     try:
-        for k, (src_idx, t, rgb) in enumerate(iter_video(video, target_fps, max_side)):
+        if engine.body_kind == "pixel2d" and source.intrinsics is not None:
+            engine.body.set_deprojector(source.intrinsics.deproject, source.intrinsics.depth_scale)
+            info["depth_source"] = "rgbd file"
+        for k, (src_idx, t, rgb, depth_frame) in enumerate(source.frames()):
+            if engine.body_kind == "pixel2d" and depth_frame is not None:
+                depth_img = depth_frame
             if max_frames and k >= max_frames:
                 break
             h, w = rgb.shape[:2]
@@ -514,7 +538,8 @@ LAG_SEARCH_S = 0.5       # L1 (INFO) cross-correlation window
 
 
 def _a11(frames: list[dict[str, Any]], res: list[Any], sent: list[tuple[float, dict[str, float]]],
-         fk: FkEvaluator, view_k: set[int], vmax: float) -> dict[str, Any]:
+         fk: FkEvaluator, view_k: set[int], vmax: float,
+         blocked: dict[str, Any] | None = None) -> dict[str, Any]:
     """A11 (decision 8, lag-tolerant): on EVERY cmd frame (limit-saturated ones
     included), per side: FK forearm direction of the SENT pose vs the operator's
     at t - d, min over d in [0, 250 ms] (no frame > 30 deg); wrist speed ratio =
@@ -582,11 +607,23 @@ def _a11(frames: list[dict[str, Any]], res: list[Any], sent: list[tuple[float, d
         lag = M.best_delay(rob_f, op_f, math.ceil(LAG_SEARCH_S * fps))
         lags[side] = None if lag is None else lag * 1000.0 / fps
     errs.sort(reverse=True)
+    # decision 9: evidence-backed per-clip exclusions (clips.json "blocked" -> "A11").
+    # Excluded side-frames leave the gated forearm-error statistics; they are
+    # listed with their errors (never silent) and every other frame still gates.
+    excl_set = set()
+    if blocked:
+        excl_set = {(int(k), blocked["side"]) for k in blocked["frames"]}
+    excluded = [e for e in errs if (e[1], e[2]) in excl_set]
+    errs = [e for e in errs if (e[1], e[2]) not in excl_set]
     out.update({
         "ratio": M.stats(ratios),
         "forearm_err_deg": M.stats([e[0] for e in errs]),
         "frames_forearm_err_gt_30deg": sum(1 for e in errs if e[0] > 30.0),
         "worst_forearm_frames": [{"deg": e[0], "frame": e[1], "side": e[2]} for e in errs[:10]],
+        "blocked": None if not blocked else {
+            "reason": blocked.get("reason"), "side": blocked["side"],
+            "frames": [{"frame": e[1], "side": e[2], "deg": e[0]} for e in sorted(excluded, key=lambda x: x[1])],
+        },
         "info_zero_lag": {"ratio": M.stats(ratios0), "forearm_err_deg": M.stats(raw),
                           "frames_forearm_err_gt_30deg": sum(1 for x in raw if x > 30.0)},
         "lag_ms": lags,
@@ -618,6 +655,7 @@ def compute_metrics(
     in_view: tuple[int, int],
     fk: dict[str, FkEvaluator] | None,
     body_kind: str,
+    blocked: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     min_vis = float(cfg.get("tracker", {}).get("pose", {}).get("min_visibility", 0.5))
     lo, hi = in_view
@@ -825,7 +863,8 @@ def compute_metrics(
             md["fk"] = fkr
         if fkm is not None:
             md["a11"] = _a11(frames, res, tr["sent"], fkm, view_k,
-                             float(cfg.get("safety", {}).get("max_output_velocity_rad_s", 3.0)))
+                             float(cfg.get("safety", {}).get("max_output_velocity_rad_s", 3.0)),
+                             (blocked or {}).get("A11"))
         if mode == "numik":
             rec = [(f["k"], s, v) for f, ik in zip(frames, tr["ik"]) if f["k"] in view_k for s, v in ik.items()]
             reach = [v for _, _, v in rec if not v["at_limit"]]
@@ -869,10 +908,13 @@ def compute_metrics(
         fps = 1.0 / float(np.median(np.diff(ts))) if len(ts) > 1 else None
         gi["a10"] = {"p95_rad_per_frame": max(p95s) if p95s else None, "fps": fps}
         gi["a11"] = {m: {"ratio_p95": v["a11"]["ratio"]["p95"],
-                         "forearm_err_max_deg": v["a11"]["forearm_err_deg"]["max"]}
+                         "forearm_err_max_deg": v["a11"]["forearm_err_deg"]["max"],
+                         **({"excluded_frames": len(v["a11"]["blocked"]["frames"])}
+                            if v["a11"].get("blocked") else {})}
                      for m, v in modes.items() if "a11" in v}
     bl = out["bone_length"]
-    if body_kind == "world3d_hip" and bl["shoulder_width"]["n"]:
+    if bl["shoulder_width"]["n"]:  # world3d_hip, or pixel2d lifted with (real or synthetic) depth
+        gi["a5_source"] = body_kind
         gi["a5_cv"] = {
             "upper_arm": max(bl["upper_arm_left"]["cv"] or 0, bl["upper_arm_right"]["cv"] or 0),
             "forearm": max(bl["forearm_left"]["cv"] or 0, bl["forearm_right"]["cv"] or 0),
@@ -916,14 +958,14 @@ def _draw(rgb: np.ndarray, f: dict[str, Any], label: str) -> np.ndarray:
     return img
 
 
-def write_visuals(video: Path, frames: list[dict[str, Any]], teleop: dict[str, Any], out: Path,
-                  target_fps: float, max_side: int, keyframes: list[int], mp4: bool) -> None:
+def write_visuals(source: FrameSource, frames: list[dict[str, Any]], teleop: dict[str, Any], out: Path,
+                  target_fps: float, keyframes: list[int], mp4: bool) -> None:
     import cv2
 
     stage = {m: [None if r is None else r.stage for r in tr["results"]] for m, tr in teleop.items()}
     writer = None
     want = set(keyframes)
-    for k, (src, t, rgb) in enumerate(iter_video(video, target_fps, max_side)):
+    for k, (src, t, rgb, _depth) in enumerate(source.frames()):
         if k >= len(frames):
             break
         if not mp4 and k not in want:
@@ -979,6 +1021,9 @@ def report_md(meta: dict[str, Any], m: dict[str, Any], gate: dict[str, Any]) -> 
         L.append(f"- source: {meta['source_url']} ({meta.get('license')}, {meta.get('author')})")
     L.append(f"- backend: {meta['info']['body_backend']} (kind {meta['info']['body_kind']}), hands: "
              f"{meta['info']['hand_backend']}, config: `{meta['config']}`")
+    if meta.get("rgbd"):
+        L.append(f"- **RGB-D source** (measured depth, aligned): preset {meta['rgbd']['preset']}, "
+                 f"intrinsics {_fmt(meta['rgbd']['intrinsics'])}, {meta['rgbd']['pairs']} RGB-D pairs")
     if meta["info"].get("synthetic_depth_m") is not None:
         L.append(f"- **SYNTHETIC DEPTH**: constant {meta['info']['synthetic_depth_m']} m plane (not a measurement)")
     g = meta.get("git") or {}
@@ -1039,6 +1084,9 @@ def report_md(meta: dict[str, Any], m: dict[str, Any], gate: dict[str, Any]) -> 
                      f"{_fmt(a['ratio']['p50'])}/{_fmt(a['ratio']['p95'])}; FK forearm err p95/max "
                      f"{_fmt(a['forearm_err_deg']['p95'])}/{_fmt(a['forearm_err_deg']['max'])} deg, frames > 30 deg "
                      f"{a['frames_forearm_err_gt_30deg']}, worst {a['worst_forearm_frames'][:3]}")
+            if a.get("blocked"):
+                L.append(f"- A11 EXCLUDED (decision 9, clips.json; {a['blocked']['reason']}): "
+                         + ", ".join(f"{x['frame']}/{x['side']}: {x['deg']:.1f} deg" for x in a["blocked"]["frames"]))
             L.append(f"- A11 INFO zero-lag: ratio p95 {_fmt(z['ratio']['p95'])}, forearm err max "
                      f"{_fmt(z['forearm_err_deg']['max'])} deg, frames > 30 deg {z['frames_forearm_err_gt_30deg']}; "
                      f"L1 command lag (ms) {_fmt(a['lag_ms'])}")
@@ -1098,6 +1146,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--in-view", help="source frame range a:b (inclusive) where the upper body is in view")
     ap.add_argument("--rtmpose-const-depth", type=float, help="SYNTHETIC constant depth (m) for rtmpose")
+    ap.add_argument("--rgbd-dir", type=Path, help="aligned RGB-D sequence directory (TUM layout)")
+    ap.add_argument("--rgbd-preset", choices=("tum-fr3", "tum-fr2"), help="intrinsics + depth scale preset")
+    ap.add_argument("--rgbd-fx", type=float)
+    ap.add_argument("--rgbd-fy", type=float)
+    ap.add_argument("--rgbd-cx", type=float)
+    ap.add_argument("--rgbd-cy", type=float)
+    ap.add_argument("--rgbd-depth-scale", type=float, help="metres per depth unit")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--gate", action="store_true", help="exit 1 if any criterion FAILs")
     ap.add_argument("--blocked", action="append", default=[], help="ID=reason: FAIL -> BLOCKED (evidence!)")
@@ -1113,17 +1168,31 @@ def main(argv: list[str] | None = None) -> int:
         clip = json.loads(CLIPS_FILE.read_text(encoding="utf-8"))[args.clip]
         meta.update({k: clip.get(k) for k in ("source_url", "license", "author", "in_view_note")})
     video = args.video or (args.videos_root / args.clip / clip["file"] if args.clip and args.videos_root else None)
+    if args.rgbd_dir is not None:
+        video = args.rgbd_dir
     if video is None:
-        ap.error("--video or --clip with --videos-root is required")
+        ap.error("--video, --rgbd-dir or --clip with --videos-root is required")
     meta["video"] = str(video)
     meta["config"] = str(args.config)
-    import cv2
+    preset = args.rgbd_preset or clip.get("rgbd_preset")
+    rgbd = intr = None
+    if preset or args.rgbd_dir is not None:
+        from tools.eval_video.rgbd_source import TumRgbdSource, intrinsics_from
 
-    cap = cv2.VideoCapture(str(video))
-    src_fps = float(cap.get(cv2.CAP_PROP_FPS)) or args.target_fps
-    cap.release()
-    # never upsample: a 25 fps source evaluated "at 30 fps" would play 1.2x fast
-    args.target_fps = min(args.target_fps, src_fps)
+        intr = intrinsics_from(preset, args.rgbd_fx, args.rgbd_fy, args.rgbd_cx, args.rgbd_cy,
+                               args.rgbd_depth_scale)
+        rgbd = TumRgbdSource(video, args.target_fps)
+        src_fps = rgbd.source_fps
+        args.target_fps = rgbd.target_fps
+        meta["rgbd"] = {"preset": preset, "intrinsics": vars(intr), "pairs": len(rgbd.pairs)}
+    else:
+        import cv2
+
+        cap = cv2.VideoCapture(str(video))
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS)) or args.target_fps
+        cap.release()
+        # never upsample: a 25 fps source evaluated "at 30 fps" would play 1.2x fast
+        args.target_fps = min(args.target_fps, src_fps)
     meta["source_fps"] = src_fps
     meta["git"] = git_state()
     meta["target_fps"] = args.target_fps
@@ -1146,11 +1215,12 @@ def main(argv: list[str] | None = None) -> int:
         lo, hi = int(a or 0), int(b) if b else (1 << 30)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    frames, info = run_detection(cfg, video, args.backend, args.hands, args.target_fps, args.max_side,
-                                 args.rtmpose_const_depth, args.max_frames)
+    source = FrameSource(video, args.target_fps, args.max_side, rgbd, intr)
+    frames, info = run_detection(cfg, source, args.backend, args.hands, args.rtmpose_const_depth,
+                                 args.max_frames)
     meta["info"] = info
     teleop: dict[str, Any] = {}
-    if info["body_kind"] != "pixel2d" or args.rtmpose_const_depth is not None:
+    if info["body_kind"] != "pixel2d" or args.rtmpose_const_depth is not None or rgbd is not None:
         fk: dict[str, FkEvaluator] | None = {}
         if args.mode in ("analytic", "both"):
             # Mode A on every kinematics table (ubp = production target,
@@ -1165,7 +1235,8 @@ def main(argv: list[str] | None = None) -> int:
             fk["numik"] = FkEvaluator(cfg["robot"])
     else:
         fk = None
-    m = compute_metrics(cfg, frames, teleop, (lo, hi), fk, info["body_kind"])
+    blocked = clip.get("blocked") or {}
+    m = compute_metrics(cfg, frames, teleop, (lo, hi), fk, info["body_kind"], blocked)
     gate = M.evaluate_gate(m["gate_inputs"], _parse_blocked(args.blocked))
 
     (args.out / "metrics.json").write_text(
@@ -1178,7 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
         for md in m["modes"].values():
             keys += [w["frame"] for w in md.get("fk", {}).get("worst_raw", [])[:2]]
         keys += [e["frame"] for e in m["lr_swaps"][:3]]
-        write_visuals(video, frames, teleop, args.out, args.target_fps, args.max_side, sorted(set(keys)),
+        write_visuals(source, frames, teleop, args.out, args.target_fps, sorted(set(keys)),
                       args.overlay_video)
 
     print(f"{args.out / 'metrics.json'}: {m['frames_total']} frames, in view {m['frames_in_view']}, "
@@ -1188,6 +1259,13 @@ def main(argv: list[str] | None = None) -> int:
     for cid, g in gate.items():
         verdict = f" [{g['verdict']}]" if "verdict" in g else ""
         print(f"  {cid:3s} {g['status']:8s}{verdict} {_fmt(g['value'])}  ({g['detail']})")
+    for cid, b in blocked.items():  # decision 9: never silent
+        print(f"  {cid} exclusions (clips.json, {b.get('decision', '')}): side {b['side']} frames {b['frames']} "
+              f"-- {b.get('reason', '')}")
+        for mode, md in m["modes"].items():
+            fr = (md.get(cid.lower()) or {}).get("blocked") or {}
+            if fr:
+                print(f"      {mode}: excluded " + ", ".join(f"{x['frame']}:{x['deg']:.1f}deg" for x in fr["frames"]))
     return 1 if (args.gate and M.gate_failed(gate)) else 0
 
 

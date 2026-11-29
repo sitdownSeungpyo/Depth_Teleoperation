@@ -145,6 +145,21 @@ Thresholds unchanged; these change what is gated and on which denominator.
    Sanity check: the ubp forearm-forward horizontal crossing (forearm error
    175°) still FAILs under the lag-tolerant definition.
 
+9. **A11 exclusions, nsl_anthem (2026-11-29).** Frames (k, 30 fps) 298–300,
+   348–349, 659 of the LEFT arm are BLOCKED (model) for A11 only. Evidence
+   (`scratchpad/scripts/{a11diag,cons2d3d,zoom}.py`): 2D detection is correct
+   (zoomed keyframes; scores 0.70–0.93; no swap / occlusion / elbow-wrist
+   confusion), but MediaPipe's world-landmark left forearm contradicts its own
+   2D: 3D length 0.065–0.146 m vs ≥ 0.087–0.185 m implied by the 2D projection
+   (a segment cannot be shorter than its image), in-plane direction 30–43° off
+   at 296–302, 64–81 % along depth at 344–351 while the 2D forearm is in-plane,
+   3D direction jumping 10–22°/frame while 2D moves 0.4–4.6°. Mode N fails on
+   the same frames (same input). Mechanism: `clips.json` → `"blocked": {"A11":
+   {side, frames, reason}}`; the excluded side-frames leave the gated forearm
+   statistics but are printed by the CLI and listed in `metrics.json` /
+   `report.md` with their errors; every other frame still gates (> 30° → FAIL).
+   No other criterion and no other clip is affected.
+
 **FK models (harness fix, 2026-11-29).** Mode A emits joints for the table named
 by `retarget.robot.kinematics` (core/retarget.py `KINEMATICS`; production
 default `ubp`). A6 / B1 / B3 therefore run Mode A once per table and check each
@@ -208,6 +223,18 @@ run used.
 | A10 | hand-orientation input (decision 6) | p95 ≤ 0.35 rad/frame at 30 fps (× fps/30) | operator hand frame (hand wrist / index MCP / pinky MCP on the aligned IK input) relative rotation between consecutive cmd frames; max over modes. Not PASS → the A8b wrist group is INVALID. Info: the same rate without sidecar-held hands. |
 | A11 | commanded motion vs operator (decisions 7, 8) | wrist speed ratio p95 ≤ 1.5; lag-tolerant FK forearm error ≤ 30° on every frame | per mode, every cmd frame incl. limit-saturated ones; commanded = the SENT pose at the frame time; forearm error = min over d ∈ [0, 250 ms] vs the operator at t − d; ratio = FK wrist speed (relative to the shoulder) / (best-matching delayed operator wrist speed relative to the shoulder × robot/operator arm length + 0.05 m/s), slew-limited catch-up capped at 1. INFO: zero-lag versions, L1 command lag. |
 | A9 | limit saturation | ≤ 10 % per joint | filtered command within 1e-3 rad of `filter.mechanical_limits × joint_limits_factor`. (Elbow at 0 = a straight arm also counts.) |
+
+## A on RGB-D (production path)
+
+`--rgbd-dir DIR --rgbd-preset tum-fr3|tum-fr2` (or a `clips.json` entry with
+`rgbd_preset`) feeds an aligned RGB + depth sequence (TUM RGB-D layout,
+`tools/eval_video/rgbd_source.py`) through the production path: RGB → RTMPose
+`detect_2d` (sidecar pixel2d, schema-validated) → `RTMPoseBodyBackend.lift`
+with the recorded depth frame, the sequence's pinhole intrinsics and depth
+scale (the `tracker/depth_lift` chain: robust depth, temporal median, segment
+gate, bone stabilizer) → assembly → TeleopStep. No synthetic depth. A5 gates on
+this path (decision 3 covers MediaPipe world landmarks only). The same
+sequence with `--backend mediapipe` gives the world-landmark A5 for comparison.
 
 ## B. Synthetic ground truth (offline, deterministic: `synth_gt.py`, `tests/test_eval_synthetic_gt.py`)
 

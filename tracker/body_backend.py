@@ -279,7 +279,8 @@ class MediaPipeBodyBackend(BodyBackend):
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
                 continue
-            xyz = self._deproject(float(px), float(py), depth_m)
+            # depth sampled at the rounded pixel, ray through the sub-pixel point
+            xyz = self._deproject(float(fx), float(fy), depth_m)
             keypoints[name] = np.asarray(xyz, dtype=np.float64)
             confidence[name] = visibility
 

@@ -137,8 +137,8 @@ std::string render_record(const E2ERecord& r) {
 
 std::vector<E2ERecord> run_lockstep_replay(const YAML::Node& cfg, const ReplayData& data,
                                            const ReplayRunOptions& opt) {
-  // Mode N: the IK model must be the robot the publisher drives (exit 2 in itu_replay).
-  if (opt.ik_solver != nullptr) check_numik_publisher(cfg, opt.publisher_kind);
+  // The command's model must be the robot the publisher drives (exit 2 in itu_replay).
+  check_publisher_model(cfg, opt.publisher_kind, opt.ik_solver != nullptr ? "numik" : "analytic");
   const double loop_dt = default_loop_dt(cfg);
   const double cycle_dt = cycle_dt_from_cfg(cfg, loop_dt);
   bool has_events = false;

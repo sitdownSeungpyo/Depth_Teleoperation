@@ -218,6 +218,42 @@ def gen_aligner() -> list:
     return cases
 
 
+def gen_retarget_sequences() -> list:
+    """Noisy sequences at the singular poses (ubp T-pose / straight reach,
+    upperbody_sim hanging) retargeted with prev = the previous output: pins
+    the branch choice, nearest-representative and cone blends in C++."""
+    from core.aligner import AlignedFrame
+    from core.retarget import retarget_arm
+
+    rng = np.random.default_rng(31337)
+    seqs = []
+    down, fwd, out_, up = (np.array([0, -1.0, 0]), np.array([0, 0, 1.0]),
+                           np.array([1.0, 0, 0]), np.array([0, 1.0, 0]))
+    cases = [("ubp", "right", out_, up), ("ubp", "right", out_, fwd), ("ubp", "left", -out_, fwd),
+             ("ubp", "right", fwd, fwd), ("upperbody_sim", "right", down, fwd),
+             ("upperbody_sim", "left", down, down), ("ubp", "right", out_, out_)]
+    for kin, side, u, f in cases:
+        robot = RobotGeometry(0.25, 0.25, (0.0, 0.0, 0.0), kinematics=kin)
+        cal = Calibration(operator_arm_length=0.5, rest_offsets={f"{side[0]}_shoulder_yaw": 0.05})
+        sh = np.array([0.18 if side == "right" else -0.18, 0.0, 0.0])
+        prev = None
+        steps = []
+        for i in range(40):
+            el = sh + 0.28 * u + rng.normal(0, 0.006, 3)
+            wr = sh + 0.28 * u + 0.26 * f + rng.normal(0, 0.006, 3)
+            kp = {f"{side}_shoulder": sh, f"{side}_elbow": el, f"{side}_wrist": wr}
+            o = retarget_arm(AlignedFrame(kp, np.eye(3), (0.0, 0.0, 0.0)), side, robot, cal,
+                             prev=prev)
+            steps.append({"keypoints": {k: _v(v) for k, v in kp.items()},
+                          "prev": None if prev is None else {k: float(v) for k, v in prev.items()},
+                          "expected": {k: float(v) for k, v in o.items()}})
+            prev = o
+        seqs.append({"kinematics": kin, "side": side,
+                     "rest_offsets": {k: float(v) for k, v in cal.rest_offsets.items()},
+                     "steps": steps})
+    return seqs
+
+
 def gen_retarget() -> list:
     cases = []
     for kin in ("ubp", "upperbody_sim"):
@@ -492,6 +528,13 @@ def gen_publisher() -> dict:
 
     angles = [0.0, 1.5707963267948966, -1.5707963267948966, 3.14159, -3.14159, 0.5, 10.0, -10.0]
     dxl = [{"angle": ang, "unit": int(angle_rad_to_dxl_unit(ang))} for ang in angles]
+    from publisher.dynamixel_publisher import JointDirection
+
+    dirs = [JointDirection(), JointDirection(-1.0, 0.25, -1.0, 1.0), JointDirection(1.0, -0.4, 0.0, 2.5)]
+    dxl_dir = [{"sign": d.sign, "zero_offset_rad": d.zero_offset_rad, "min_rad": d.min_rad,
+                "max_rad": d.max_rad, "angle": ang, "servo": d.to_servo(ang),
+                "model": d.to_model(ang), "unit": int(angle_rad_to_dxl_unit(d.to_servo(ang)))}
+               for d in dirs for ang in angles if abs(ang) < 5.0]
 
     # Interleaved set_target / _interpolate timing sequence (pure function of the
     # setpoint timestamps + now): none-yet, single-setpoint hold (even when old),
@@ -532,6 +575,7 @@ def gen_publisher() -> dict:
         "interp": interp,
         "single": {"cmd": _cmd_json(a), "now": 0.2, "expected": single},
         "dxl": dxl,
+        "dxl_dir": dxl_dir,
     }
 
 
@@ -832,6 +876,30 @@ def gen_filter() -> dict:
     sc3["expected_limits"] = {k: [v.soft_min, v.soft_max, v.max_velocity]
                               for k, v in cfg3.limits.items()}
     scenarios.append(sc3)
+
+    # Arm group (coordinated limiting): big steps across the r_ arm joints, a
+    # soft-limit hit, a velocity violation (whole arm holds) and a dropout
+    # (held joints stay in the command).
+    lim4 = {j: (-2.0, 2.0, 2.5) for j in ("r_shoulder_pitch", "r_shoulder_roll",
+                                          "r_shoulder_yaw", "r_elbow", "r_wrist_yaw")}
+    cfg4 = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim4.items()},
+                              velocity_violation_factor=8.0, max_dt_s=0.15)
+    frames4 = []
+    for i in range(30):
+        t4 = 0.033 * i
+        pos = {"r_shoulder_pitch": 2.4 * math.sin(i / 6.0), "r_shoulder_roll": 0.8 * math.cos(i / 4.0),
+               "r_shoulder_yaw": -1.5 * math.sin(i / 3.0), "r_elbow": 1.0 + 0.6 * math.sin(i / 5.0),
+               "r_wrist_yaw": 1.2 * math.sin(i / 2.0)}
+        if i == 12:
+            pos["r_shoulder_yaw"] += 3.0  # violation -> the whole arm holds this frame
+        if 18 <= i < 22:
+            del pos["r_wrist_yaw"]  # dropout -> held
+            del pos["r_elbow"]
+        frames4.append((t4, pos))
+    scenarios.append(run("arm_group", (2.0, 0.05, 1.0),
+                         {"limits": {k: list(v) for k, v in lim4.items()},
+                          "velocity_violation_factor": 8.0, "max_dt_s": 0.15},
+                         cfg4, frames4))
 
     return {
         "one_euro": one_euro,
@@ -1165,6 +1233,7 @@ def generate_all() -> dict:
         "gravity.json": gen_gravity(),
         "aligner.json": gen_aligner(),
         "retarget.json": gen_retarget(),
+        "retarget_seq.json": gen_retarget_sequences(),
         "calibration.json": gen_calibration(),
         "depth_lift.json": gen_depth_lift(),
         "assembler.json": gen_assembler(),

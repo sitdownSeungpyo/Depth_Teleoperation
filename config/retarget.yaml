@@ -11,6 +11,8 @@ retarget:
     upper_arm_length: 0.25
     lower_arm_length: 0.25
     shoulder_offset: [0.0, 0.18, 0.10]
+  # (정보용 키, 코드에서 읽지 않음) 캘리브레이션 자세: 팔을 자연스럽게 내린 상태로
+  # calibration_frames 동안 유지 — 팔 길이 + elbow/wrist rest offset 측정.
   operator_calibration: t_pose_hold
   fixed_arm_length: 0.55
   calibration_frames: 30

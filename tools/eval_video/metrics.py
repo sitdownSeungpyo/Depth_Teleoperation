@@ -484,7 +484,10 @@ def evaluate_gate(m: Mapping[str, Any], blocked: Mapping[str, str] | None = None
     """
     c = CRITERIA
     g: dict[str, dict[str, Any]] = {}
-    blocked = {**STANDING_BLOCKED, **(blocked or {})}
+    standing = dict(STANDING_BLOCKED)
+    if m.get("a5_source", "world3d_hip") != "world3d_hip":
+        standing.pop("A5")  # decision 3 covers MediaPipe world landmarks only; depth-lifted A5 gates
+    blocked = {**standing, **(blocked or {})}
 
     def put(cid: str, ok: bool | None, value: Any, detail: str = "") -> None:
         st = _status(ok)

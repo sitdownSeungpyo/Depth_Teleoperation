@@ -841,3 +841,30 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   the window unfocused; then confirm `--publisher udp --udp-host 127.0.0.1 --hotkey
   win32` is accepted in conhost and refused (exit 2) in Windows Terminal and over RDP. **Robot use requires hw-safety-reviewer + bench -> canary; the
   software E-stop is not a hardware E-stop (D10).**
+
+## 9. Pose math / IK conventions (aligner, retarget, numik)
+
+- **Torso frame T** (`core/aligner.py`, `src/aligner.cpp`): +x operator right, +y up,
+  +z operator FORWARD. Left-handed on purpose: the proper torso basis (right, up, back)
+  mirrored z -> -z, because both repo models' r_ arms are chirally left arms.
+  `AlignedFrame.rotation` stays proper; rpy is relative to a neutral operator facing a
+  level camera (yaw + = turned left, pitch + = forward lean).
+- **Mode A** (`retarget.cpp`): exact per-model decomposition from the `KINEMATICS`
+  joint-axis tables (`ubp` default = publisher target, `upperbody_sim`). Continuity with
+  the previous command (`prev` = last filtered, gain divided out): shoulder branch
+  (pitch, roll) / (pitch+π, …) nearest the previous with hysteresis, nearest
+  representative (bounded ±(π+π/4)), singularity cones (hold <= 0.05, exact >= 0.12)
+  where pitch / shoulder yaw are held at the previous value. Wrist yaw wraps at the
+  unreachable palm-lateral direction. Unmeasured joints (no hand, failed arm) are
+  omitted; FilterAndLimiter holds every joint ever output.
+- **Arm-coordinated limiting**: FilterAndLimiter and SafetyLayer scale each arm's
+  (shoulder pitch/roll/yaw, elbow) step as a unit (`arm_groups()`); no joint exceeds its
+  own cap. ubp's forward is -x_ubp (elbow-flex side): forward reach = pitch -π/2.
+- **Joint limits**: `load_config` sets `robot.joint_limits` = filter soft limits ∩ IK-only
+  tightening (one source of truth). Numik pos_tol 0.5 mm / 32 iters; `last_status`
+  converged / stationary (closest reachable) / max_iters.
+- **Guards**: a publisher whose robot is not the command's model is refused (Mode A
+  kinematics / Mode N robot.model_path; hardware kinds pinned to ubp) — itu_replay exit 2,
+  AppRunner throws. Dynamixel `joint_directions` table (placeholder, NOT bench-validated).
+- **Open / unvalidated on hardware**: real UBP joint directions and zero offsets; wrist-yaw
+  zero (palm forward) vs. the robot hand's real zero; HMR2 joint ordering.

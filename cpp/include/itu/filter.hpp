@@ -61,7 +61,8 @@ struct JointLimiterConfig {
   double max_dt_s = 0.15;
 };
 
-// Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard.
+// Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard. A joint
+// output before but missing from the input is held at its last output value.
 class FilterAndLimiter {
  public:
   FilterAndLimiter(OneEuroParams one_euro, JointLimiterConfig limiter)

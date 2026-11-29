@@ -31,3 +31,27 @@ publisher:
       # neck_yaw + head_pitch 는 2XL430 1개 액추에이터 (축 2개, ID 2개)
       neck_yaw:         {id: 13, model: 2XL430}
       head_pitch:       {id: 14, model: 2XL430}
+    # ★ 모델 관절각 -> 서보각 방향표 (safety 이후, 단위 변환 직전 적용):
+    #   servo_rad = sign * clamp(model_rad, min_rad, max_rad) + zero_offset_rad
+    #   (Present Position 피드백은 역변환). servos 의 모든 관절이 있어야 하며 없으면
+    #   시작 거부. 아래는 PLACEHOLDER(항등, 범위 = mechanical_limits): 실기 벤치에서
+    #   관절마다 +각도 회전방향과 모델 영점의 서보각을 측정해 채우고 validated: true.
+    #   validated: false 면 시작 시 큰 경고. 모델 규약: core/retarget.py KINEMATICS["ubp"]
+    #   (전방 = ubp -x, +shoulder_pitch 는 팔을 뒤(+x)로) — 실기와 일치 여부 미검증.
+    joint_directions:
+      validated: false
+      joints:
+        r_shoulder_pitch: {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        l_shoulder_pitch: {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        r_shoulder_roll:  {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        l_shoulder_roll:  {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        r_shoulder_yaw:   {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        l_shoulder_yaw:   {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        r_elbow:          {sign: 1, zero_offset_rad: 0.0, min_rad: 0.0, max_rad: 2.79}
+        l_elbow:          {sign: 1, zero_offset_rad: 0.0, min_rad: 0.0, max_rad: 2.79}
+        r_wrist_yaw:      {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        l_wrist_yaw:      {sign: 1, zero_offset_rad: 0.0, min_rad: -3.14, max_rad: 3.14}
+        r_wrist_pitch:    {sign: 1, zero_offset_rad: 0.0, min_rad: -1.57, max_rad: 1.57}
+        l_wrist_pitch:    {sign: 1, zero_offset_rad: 0.0, min_rad: -1.57, max_rad: 1.57}
+        neck_yaw:         {sign: 1, zero_offset_rad: 0.0, min_rad: -1.57, max_rad: 1.57}
+        head_pitch:       {sign: 1, zero_offset_rad: 0.0, min_rad: -1.0, max_rad: 1.0}

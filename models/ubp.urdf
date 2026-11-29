@@ -96,7 +96,7 @@
     <parent link="neck_link"/>
     <child link="head_link"/>
     <origin xyz="0 0 0.05" rpy="0 0 0"/>
-    <axis xyz="0 -1 0"/>  <!-- +pitch = chin tucks down (anatomical) -->
+    <axis xyz="0 -1 0"/>  <!-- code (core/retarget.py, forward = -x): +pitch = face down. UNVALIDATED on hardware -->
     <limit lower="-1.0" upper="1.0" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -131,7 +131,7 @@
     <parent link="base_link"/>
     <child link="r_shoulder_pr_link"/>
     <origin xyz="0 -0.18 0.60" rpy="0 0 0"/>
-    <axis xyz="0 -1 0"/>  <!-- +pitch = arm forward (Yi 2012 / DARwIn-OP convention) -->
+    <axis xyz="0 -1 0"/>  <!-- code assumes forward = -x (the side the elbow flexes to): +pitch swings the arm toward +x = BACKWARD; forward reach = -pi/2. UNVALIDATED on hardware -->
     <limit lower="-3.14" upper="3.14" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -155,7 +155,7 @@
     <parent link="r_shoulder_pr_link"/>
     <child link="r_shoulder_ry_link"/>
     <origin xyz="0 0 0" rpy="0 0 0"/>
-    <axis xyz="-1 0 0"/>  <!-- +roll = arm outward (right arm to -Y) -->
+    <axis xyz="-1 0 0"/>  <!-- +roll = arm outward (right arm to -Y). UNVALIDATED on hardware -->
     <limit lower="-3.14" upper="3.14" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -203,7 +203,7 @@
     <parent link="r_upper_arm_link"/>
     <child link="r_elbow_link"/>
     <origin xyz="0 0 -0.25" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>  <!-- +elbow flex direction reversed per user feedback -->
+    <axis xyz="0 1 0"/>  <!-- +elbow flexes the forearm toward -x, which the code takes as FORWARD (this axis once was flipped "per user feedback", probably compensating the old torso z=back bug). UNVALIDATED on hardware -->
     <limit lower="0.0" upper="2.79" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -258,7 +258,7 @@
     <parent link="r_forearm_link"/>
     <child link="r_hand_link"/>
     <origin xyz="0 0 -0.25" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>  <!-- elbow와 같이 부호 반전 -->
+    <axis xyz="0 1 0"/>  <!-- same as elbow: +pitch flexes the hand toward -x (forward / palm side at wrist yaw 0). UNVALIDATED on hardware -->
     <limit lower="-1.57" upper="1.57" effort="3.0" velocity="6.0"/>
     <dynamics damping="0.05" friction="0.02"/>
   </joint>
@@ -293,7 +293,7 @@
     <parent link="base_link"/>
     <child link="l_shoulder_pr_link"/>
     <origin xyz="0 0.18 0.60" rpy="0 0 0"/>
-    <axis xyz="0 -1 0"/>  <!-- +pitch = arm forward (양팔 같은 부호) -->
+    <axis xyz="0 -1 0"/>  <!-- same sign as right: +pitch swings the arm toward +x = BACKWARD under the code convention (forward = -x). UNVALIDATED on hardware -->
     <limit lower="-3.14" upper="3.14" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -316,7 +316,7 @@
     <parent link="l_shoulder_pr_link"/>
     <child link="l_shoulder_ry_link"/>
     <origin xyz="0 0 0" rpy="0 0 0"/>
-    <axis xyz="1 0 0"/>  <!-- +roll = arm outward (left arm to +Y; 우/좌 axis 반대) -->
+    <axis xyz="1 0 0"/>  <!-- +roll = arm outward (left arm to +Y; mirror of right). UNVALIDATED on hardware -->
     <limit lower="-3.14" upper="3.14" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>
@@ -362,7 +362,7 @@
     <parent link="l_upper_arm_link"/>
     <child link="l_elbow_link"/>
     <origin xyz="0 0 -0.25" rpy="0 0 0"/>
-    <axis xyz="0 1 0"/>  <!-- right와 같이 부호 반전 -->
+    <axis xyz="0 1 0"/>  <!-- same as right elbow: flexes toward -x (forward under the code convention). UNVALIDATED on hardware -->
     <limit lower="0.0" upper="2.79" effort="6.0" velocity="6.0"/>
     <dynamics damping="0.1" friction="0.05"/>
   </joint>

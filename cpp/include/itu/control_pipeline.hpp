@@ -82,16 +82,22 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
 // tracker.realsense.gravity_up when it is a non-empty sequence (Python truthiness).
 std::optional<Eigen::Vector3d> config_gravity_up(const YAML::Node& cfg);
 
+// Hardware publishers drive the UBP (pinned; core/teleop_step.py HARDWARE_ROBOT_MODEL).
+inline constexpr const char* kHardwareRobotModel = "ubp";
+
 // Robot a publisher drives (model file stem / kinematics table name); nullopt
 // for "mock". mujoco / pybullet: publisher.<kind>.model_path / urdf_path stem;
-// any other kind is hardware: retarget.robot.kinematics (default "ubp").
+// any other kind is hardware: kHardwareRobotModel.
 // Mirrors core/teleop_step.py publisher_model_name.
 std::optional<std::string> publisher_model_name(const YAML::Node& cfg,
                                                 const std::string& publisher_kind);
 
-// Mode N guard (check_numik_publisher): throws std::runtime_error when the IK
-// model (robot.model_path stem) is not the publisher's robot — its joint values
-// would drive the real arms in the wrong directions.
+// Guard (check_publisher_model): throws std::runtime_error when the model the
+// command is computed for (Mode A: retarget.robot.kinematics, mode "analytic";
+// Mode N: robot.model_path stem, mode "numik") is not the publisher's robot —
+// its joint values would drive the real arms in the wrong directions.
+void check_publisher_model(const YAML::Node& cfg, const std::string& publisher_kind,
+                           const std::string& mode);
 void check_numik_publisher(const YAML::Node& cfg, const std::string& publisher_kind);
 
 struct ControlPipelineConfig {

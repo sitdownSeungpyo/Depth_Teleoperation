@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from core.types import JointCommand
+from core.types import ARM_GROUPS, JointCommand
 
 if TYPE_CHECKING:
     import numpy as np
@@ -156,9 +156,15 @@ class JointLimiterConfig:
     max_dt_s: float = 0.15
 
 
+_GROUP_OF = {j: i for i, g in enumerate(ARM_GROUPS) for j in g}
+
+
 @dataclass
 class FilterAndLimiter:
     """Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard.
+
+    Every joint ever output stays in the command: one missing from the input is
+    held at its last output value (see ``__call__``).
 
     Capsule self-collision (FR-4.5) is left as :meth:`check_self_collision` — a no-op
     here so the interface is stable when a real check lands.
@@ -181,6 +187,15 @@ class FilterAndLimiter:
             self._filters[joint] = f
         return f
 
+    def _unwrap_in_range(self, joint: str, target: float, prev_value: float) -> float:
+        u = _unwrap(target, prev_value)
+        lim = self.limiter.limits.get(joint)
+        if lim is not None and not (lim.soft_min <= u <= lim.soft_max) and (
+            lim.soft_min <= target <= lim.soft_max
+        ):
+            return target
+        return u
+
     def check_self_collision(self, _positions: dict[str, float]) -> bool:
         # Capsule check — to be implemented when robot geometry is wired up.
         return False
@@ -197,13 +212,21 @@ class FilterAndLimiter:
 
         prev = self._prev
 
-        # Unwrap atan2-style discontinuities against the previous command.
+        # Unwrap atan2-style discontinuities against the previous command — but
+        # never into a value outside the joint's soft range when the original
+        # one is inside it: a joint limited to less than ±π cannot pass ±π, and
+        # an unwrapped target beyond the limit pinned the joint at the limit
+        # while the raw angle was well inside the range (r_wrist_yaw "stuck").
         raw_positions = {
-            joint: _unwrap(target, prev[joint][0]) if joint in prev else target
+            joint: self._unwrap_in_range(joint, target, prev[joint][0]) if joint in prev else target
             for joint, target in raw_positions.items()
         }
 
         out_positions: dict[str, float] = {}
+        # Arm joints are limited as a unit (see ARM_GROUPS); collect their
+        # candidate steps first. joint -> (ref value, smoothed target, step cap,
+        # limits, violated)
+        grouped: dict[str, tuple[float, float, float, JointLimits, bool]] = {}
         for joint, target in raw_positions.items():
             limits = self.limiter.limits.get(joint)
             ref = prev.get(joint)
@@ -214,20 +237,26 @@ class FilterAndLimiter:
                 if ref is not None
                 else 1e-6
             )
+            in_group = joint in _GROUP_OF and ref is not None and limits is not None
 
             # 5x velocity violation → drop *this joint's* update and hold its previous
-            # value; let the other joints flow. (Per-joint instead of whole-command;
-            # in practice, one noisy joint shouldn't freeze all of them.)
+            # value; let the other joints flow (an arm joint holds its whole arm).
             if ref is not None and limits is not None:
                 if abs(target - ref[0]) > limits.max_velocity * dt * (
                     self.limiter.velocity_violation_factor
                 ):
                     log.warning("velocity violation on %s, holding that joint", joint)
-                    out_positions[joint] = ref[0]
+                    if in_group:
+                        grouped[joint] = (ref[0], ref[0], 0.0, limits, True)
+                    else:
+                        out_positions[joint] = ref[0]
                     continue
 
             smoothed = self._filter_for(joint).update(target, timestamp)
 
+            if in_group and ref is not None and limits is not None:
+                grouped[joint] = (ref[0], smoothed, limits.max_velocity * dt, limits, False)
+                continue
             if limits is not None:
                 # Per-step velocity clamp.
                 if ref is not None:
@@ -238,14 +267,55 @@ class FilterAndLimiter:
 
             out_positions[joint] = smoothed
 
+        # Coordinated arm limiting: every joint of an arm moves the same fraction
+        # s of its step toward its target, s = the largest value for which no
+        # joint of the arm exceeds its step cap (max_velocity * dt) or soft
+        # limit; a velocity violation gives s = 0 (the arm holds). Clamping the
+        # joints independently instead changed the arm's configuration (e.g.
+        # pitch stuck at its limit while yaw kept turning -> forearm 176° off).
+        # Each joint's step stays <= its own cap.
+        for group in ARM_GROUPS:
+            members = [j for j in group if j in grouped]
+            if not members:
+                continue
+            s = 1.0
+            for j in members:
+                ref_v, tgt, cap, lim, violated = grouped[j]
+                d = tgt - ref_v
+                if violated:
+                    s = 0.0
+                    continue
+                if abs(d) > cap:
+                    s = min(s, cap / abs(d))
+                if lim.soft_min <= ref_v <= lim.soft_max:
+                    if ref_v + d > lim.soft_max:
+                        s = min(s, (lim.soft_max - ref_v) / d)
+                    elif ref_v + d < lim.soft_min:
+                        s = min(s, (lim.soft_min - ref_v) / d)
+            s = max(0.0, s)
+            for j in members:
+                ref_v, tgt, _cap, lim, _violated = grouped[j]
+                v = ref_v + s * (tgt - ref_v)
+                out_positions[j] = max(lim.soft_min, min(v, lim.soft_max))
+
+        for joint, value in out_positions.items():
+            self._prev[joint] = (value, timestamp)
+        # A joint that was output before but is absent from this input (hand not
+        # detected, one arm occluded) is HELD at its last output — never dropped
+        # from the command and never synthesised as 0 — so the safety layer's
+        # ramp / hold and every publisher see the full joint set. Its reference
+        # timestamp is not refreshed: on return it is clamped against the time
+        # it was last really output (dt capped at max_dt_s).
+        positions = dict(out_positions)
+        for joint, (value, _t) in prev.items():
+            if joint not in positions:
+                positions[joint] = value
         cmd = JointCommand(
             timestamp=timestamp,
-            positions=out_positions,
+            positions=positions,
             source_frame_ts=source_frame_ts,
         )
         self._last = cmd
-        for joint, value in out_positions.items():
-            self._prev[joint] = (value, timestamp)
         return cmd
 
 

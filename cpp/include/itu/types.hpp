@@ -11,6 +11,15 @@
 
 namespace itu {
 
+// Joints limited as one unit by FilterAndLimiter and SafetyLayer (coordinated
+// step scaling). Mirrors core/types.py ARM_GROUPS.
+inline const std::vector<std::vector<std::string>>& arm_groups() {
+  static const std::vector<std::vector<std::string>> g = {
+      {"r_shoulder_pitch", "r_shoulder_roll", "r_shoulder_yaw", "r_elbow"},
+      {"l_shoulder_pitch", "l_shoulder_roll", "l_shoulder_yaw", "l_elbow"}};
+  return g;
+}
+
 // Keypoints are stored name->vec3 / name->confidence. std::map (ordered) is used
 // deliberately so iteration order is deterministic — important for golden tests
 // that compare per-keypoint outputs against the Python reference.

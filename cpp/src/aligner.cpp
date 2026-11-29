@@ -79,6 +79,11 @@ AlignedFrame align_to_torso(const SkeletonFrame& frame, std::optional<Eigen::Vec
   std::optional<Eigen::Vector3d> body_up;
   if (!gravity_up.has_value() || usable(frame, "head")) {
     const Eigen::Vector3d head = frame.keypoints.at("head");
+    for (const char* n : {"left_hip", "right_hip"}) {
+      const auto it = frame.keypoints.find(n);
+      if (it != frame.keypoints.end() && conf_or(frame, n, 0.0) > 0.0 && !it->second.allFinite())
+        throw AlignmentError(std::string("non-finite keypoint with confidence > 0: ") + n);
+    }
     bool hips_present = true;
     for (const char* n : {"left_hip", "right_hip"}) {
       const auto it = frame.keypoints.find(n);

@@ -37,6 +37,41 @@ TEST(Retarget, FullUpperBodyGolden) {
   }
 }
 
+// Noisy near-singular sequences with prev = previous output (branch choice,
+// nearest representative, singularity cone blends).
+TEST(Retarget, ContinuitySequencesGolden) {
+  LOAD_GOLDEN_OR_SKIP("retarget_seq.json", data);
+  for (const auto& seq : data) {
+    RobotGeometry robot{0.25, 0.25, {0.0, 0.0, 0.0}};
+    robot.kinematics = seq["kinematics"].get<std::string>();
+    const Side side = seq["side"].get<std::string>() == "right" ? Side::Right : Side::Left;
+    Calibration cal;
+    cal.operator_arm_length = 0.5;
+    for (auto it = seq["rest_offsets"].begin(); it != seq["rest_offsets"].end(); ++it)
+      cal.rest_offsets[it.key()] = it.value().get<double>();
+    int i = 0;
+    for (const auto& st : seq["steps"]) {
+      AlignedFrame a;
+      for (auto it = st["keypoints"].begin(); it != st["keypoints"].end(); ++it)
+        a.keypoints[it.key()] = golden::vec3(it.value());
+      a.rotation = Eigen::Matrix3d::Identity();
+      a.rpy = Eigen::Vector3d::Zero();
+      JointMap prev;
+      const bool has_prev = !st["prev"].is_null();
+      if (has_prev)
+        for (auto it = st["prev"].begin(); it != st["prev"].end(); ++it)
+          prev[it.key()] = it.value().get<double>();
+      const JointMap out = retarget_arm(a, side, robot, cal, false, has_prev ? &prev : nullptr);
+      const auto& exp = st["expected"];
+      ASSERT_EQ(out.size(), exp.size());
+      for (auto it = exp.begin(); it != exp.end(); ++it)
+        EXPECT_NEAR(out.at(it.key()), it.value().get<double>(), 1e-9)
+            << robot.kinematics << " step " << i << " " << it.key();
+      ++i;
+    }
+  }
+}
+
 TEST(Retarget, MissingArmKeypointThrows) {
   AlignedFrame aligned;
   aligned.keypoints["right_shoulder"] = {-0.2, -0.3, 0.0};
@@ -46,6 +81,8 @@ TEST(Retarget, MissingArmKeypointThrows) {
   Calibration cal;
   cal.operator_arm_length = 0.5;
   EXPECT_THROW(retarget_arm(aligned, Side::Right, robot, cal), SingularConfigurationError);
+  AlignedFrame no_arm;  // key absent -> unusable arm, not std::out_of_range
+  EXPECT_THROW(retarget_arm(no_arm, Side::Left, robot, cal), SingularConfigurationError);
 }
 
 TEST(Retarget, UnknownKinematicsThrows) {

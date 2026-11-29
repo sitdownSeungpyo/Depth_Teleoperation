@@ -80,6 +80,21 @@ TEST(Publisher, InterpolateSingleSetpointGolden) {
   expect_cmd_eq(*c, data["single"]["expected"], "single");
 }
 
+TEST(Publisher, DynamixelJointDirectionGolden) {
+  LOAD_GOLDEN_OR_SKIP("publisher.json", data);
+  ASSERT_TRUE(data.contains("dxl_dir"));
+  for (const auto& d : data["dxl_dir"]) {
+    JointDirection j{d["sign"].get<double>(), d["zero_offset_rad"].get<double>(),
+                     d["min_rad"].get<double>(), d["max_rad"].get<double>()};
+    EXPECT_NO_THROW(j.validate());
+    const double a = d["angle"].get<double>();
+    EXPECT_EQ(j.to_servo(a), d["servo"].get<double>());
+    EXPECT_EQ(j.to_model(a), d["model"].get<double>());
+    EXPECT_EQ(angle_rad_to_dxl_unit(j.to_servo(a)), d["unit"].get<int>());
+  }
+  EXPECT_THROW((JointDirection{2.0, 0.0, -1.0, 1.0}.validate()), std::invalid_argument);
+}
+
 TEST(Publisher, DynamixelUnitGolden) {
   LOAD_GOLDEN_OR_SKIP("publisher.json", data);
   for (const auto& d : data["dxl"])

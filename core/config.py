@@ -66,12 +66,23 @@ def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     mech = filt.get("mechanical_limits") or {}
     if not mech:
         return cfg
-    factor = float(filt.get("joint_limits_factor", 1.0))
-    ik = {_canonical(str(k)): (float(v[0]), float(v[1]))
+    f = filt.get("joint_limits_factor")
+    factor = 1.0 if f is None else float(f)
+
+    def _pair(where: str, joint: Any, v: Any) -> tuple[float, float]:
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f"{where}.{joint} must be [lo, hi], got {v!r}")
+        lo, hi = float(v[0]), float(v[1])
+        if lo > hi:
+            raise ValueError(f"{where}.{joint}: lo > hi ({lo} > {hi})")
+        return lo, hi
+
+    ik = {_canonical(str(k)): _pair("robot.joint_limits", k, v)
           for k, v in (robot.get("joint_limits") or {}).items()}
     out: dict[str, list[float]] = {k: [lo, hi] for k, (lo, hi) in ik.items()}
-    for joint, (lo, hi) in mech.items():
-        soft = (float(lo) * factor, float(hi) * factor)
+    for joint, v in mech.items():
+        lo, hi = _pair("filter.mechanical_limits", joint, v)
+        soft = (lo * factor, hi * factor)
         if joint in ik:
             soft = (max(ik[joint][0], soft[0]), min(ik[joint][1], soft[1]))
         if soft[0] > soft[1]:

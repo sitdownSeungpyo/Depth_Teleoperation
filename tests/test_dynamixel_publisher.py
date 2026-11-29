@@ -20,6 +20,8 @@ from publisher.dynamixel_publisher import (
     DynamixelPublisher,
     ServoSpec,
     angle_rad_to_dxl_unit,
+    JointDirection,
+    build_directions_from_config,
     build_servos_from_config,
     dxl_unit_to_angle_rad,
 )
@@ -122,6 +124,7 @@ def _opened_pub() -> DynamixelPublisher:
         port="FAKE",
         baud=1_000_000,
         servos={"r_shoulder_pitch": ServoSpec(1, "MX-64"), "r_wrist_pitch": ServoSpec(7, "XL430")},
+        directions={"r_shoulder_pitch": JointDirection(), "r_wrist_pitch": JointDirection()},
     )
     # Simulate an opened port without touching hardware.
     pub._port_handler = object()  # noqa: SLF001
@@ -147,7 +150,8 @@ def test_current_joint_state_reads_all(fake_sdk: type[_FakeSyncRead]) -> None:
 
 
 def test_current_joint_state_closed_port_is_empty() -> None:
-    pub = DynamixelPublisher(port="FAKE", baud=1, servos={"j": ServoSpec(1, "MX-64")})
+    pub = DynamixelPublisher(port="FAKE", baud=1, servos={"j": ServoSpec(1, "MX-64")},
+                             directions={"j": JointDirection()})
     assert pub.current_joint_state() == {}
 
 
@@ -182,3 +186,37 @@ def test_current_joint_state_logs_failing_id_and_comm_string(
     with caplog.at_level(logging.ERROR):
         assert pub2.current_joint_state() == {}
     assert any("fake comm error -3001" in r.getMessage() for r in caplog.records)
+
+
+
+def test_direction_table_required_for_every_servo() -> None:
+    with pytest.raises(ValueError, match="missing servo joint"):
+        DynamixelPublisher(port="FAKE", baud=1, servos={"j": ServoSpec(1, "MX-64")},
+                           directions={})
+    with pytest.raises(ValueError):
+        JointDirection(sign=2.0)
+
+
+def test_direction_table_applied_to_goal_and_feedback(fake_sdk: type[_FakeSyncRead]) -> None:
+    d = JointDirection(sign=-1.0, zero_offset_rad=0.25, min_rad=-1.0, max_rad=1.0)
+    assert d.to_servo(0.5) == pytest.approx(-0.5 + 0.25)
+    assert d.to_servo(3.0) == pytest.approx(-1.0 + 0.25)  # clamped to max_rad first
+    assert d.to_model(d.to_servo(0.3)) == pytest.approx(0.3)
+    pub = DynamixelPublisher(
+        port="FAKE", baud=1,
+        servos={"r_shoulder_pitch": ServoSpec(1, "MX-64"), "r_wrist_pitch": ServoSpec(7, "XL430")},
+        directions={"r_shoulder_pitch": d, "r_wrist_pitch": JointDirection()},
+    )
+    pub._port_handler = object()  # noqa: SLF001
+    pub._packet_handler = _FakePacketHandler()  # noqa: SLF001
+    state = pub.current_joint_state()  # servo id 1 at +pi/2
+    assert state["r_shoulder_pitch"] == pytest.approx(-(math.pi / 2 - 0.25))
+
+
+def test_shipped_direction_table_covers_servos_and_is_flagged_unvalidated() -> None:
+    from core.config import load_config
+
+    dxl = load_config("config/ubp.yaml")["publisher"]["dynamixel"]
+    table = build_directions_from_config(dxl["joint_directions"]["joints"])
+    assert set(dxl["servos"]) <= set(table)
+    assert dxl["joint_directions"]["validated"] is False  # placeholder until bench-tested

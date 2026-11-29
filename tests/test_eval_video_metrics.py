@@ -263,3 +263,11 @@ def test_a10_and_invalid_wrist_group() -> None:
     # no hand data at all (A10 N/A): the wrist group cannot be trusted either
     g = M.evaluate_gate(dict(_good(), a10={"p95_rad_per_frame": None, "fps": 30.0}))
     assert g["A10"]["status"] == M.NA and g["A8b"]["status"] == M.FAIL
+
+
+def test_a5_standing_block_only_for_world_landmarks() -> None:
+    bad = {"upper_arm": 0.05, "forearm": 0.28, "shoulder_width": 0.03}
+    assert M.evaluate_gate(dict(_good(), a5_cv=bad))["A5"]["status"] == M.BLOCKED
+    assert M.evaluate_gate(dict(_good(), a5_cv=bad, a5_source="world3d_hip"))["A5"]["status"] == M.BLOCKED
+    # RTMPose 2D + measured depth (production path): the depth lift is ours -> gated
+    assert M.evaluate_gate(dict(_good(), a5_cv=bad, a5_source="pixel2d"))["A5"]["status"] == M.FAIL

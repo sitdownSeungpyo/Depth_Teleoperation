@@ -134,6 +134,9 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   if ((config_.manual_step || config_.clock) && !is_sim_publisher(config_.publisher_kind))
     throw std::invalid_argument("AppRunner: manual_step / clock are test hooks, sim publishers "
                                 "only (publisher '" + config_.publisher_kind + "')");
+  // Live runner is Mode A: its joint table must be the publisher's robot
+  // (hardware kinds are pinned to ubp). Throws std::runtime_error.
+  check_publisher_model(config_.cfg, config_.publisher_kind, "analytic");
   const double loop_dt = default_loop_dt(config_.cfg);
   const double cycle_dt = cycle_dt_from_cfg(config_.cfg, loop_dt);
   const bool sim = is_sim_publisher(config_.publisher_kind);

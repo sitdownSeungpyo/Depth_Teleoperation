@@ -49,6 +49,13 @@ JOINT_NAMES_BY_PAPER_ID: Final[dict[int, str]] = {
 
 JOINT_NAMES: Final[tuple[str, ...]] = tuple(JOINT_NAMES_BY_PAPER_ID.values())
 
+# Joints limited as one unit by FilterAndLimiter and SafetyLayer (coordinated
+# step scaling): the four joints that place each arm's upper arm + forearm.
+ARM_GROUPS: Final[tuple[tuple[str, ...], ...]] = (
+    ("r_shoulder_pitch", "r_shoulder_roll", "r_shoulder_yaw", "r_elbow"),
+    ("l_shoulder_pitch", "l_shoulder_roll", "l_shoulder_yaw", "l_elbow"),
+)
+
 
 @dataclass
 class SkeletonFrame:

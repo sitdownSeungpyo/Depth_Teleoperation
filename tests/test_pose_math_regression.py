@@ -390,7 +390,7 @@ def test_mode_n_skips_conf0_arm() -> None:
         config=replace(build_safety_config(cfg, 1 / 30, False), watchdog_thread=False),
         clock=lambda: 0.0,
     )
-    step = TeleopStep(cfg, safety, mode="numik")
+    step = TeleopStep(cfg, safety, mode="numik", publisher_kind="mock")
     f = _camera_operator(*CURL)
     f.confidence["left_elbow"] = 0.0  # rejected but with stale nonzero coordinates
     res = step.on_frame(f, now=0.0, gravity_up=UP_CAM)
@@ -468,3 +468,239 @@ def test_mode_n_refuses_publisher_driving_another_robot() -> None:
     sim = copy.deepcopy(cfg)
     sim["publisher"]["mujoco"]["model_path"] = "./models/upperbody_sim.xml"
     check_numik_publisher(sim, "mujoco")  # IK model == publisher model
+
+
+def test_hardware_publishers_pinned_to_ubp_in_both_modes() -> None:
+    import copy
+
+    from core.config import load_config
+    from core.teleop_step import check_publisher_model
+
+    cfg = load_config(Path("config/ubp.yaml"))
+    for kind in ("dynamixel", "udp", "pybullet", "mujoco"):
+        check_publisher_model(cfg, kind, "analytic")  # kinematics ubp == publisher robot
+    sim = copy.deepcopy(cfg)
+    sim["retarget"]["robot"]["kinematics"] = "upperbody_sim"
+    for kind in ("dynamixel", "udp", "pybullet", "mujoco"):
+        with pytest.raises(ValueError):
+            check_publisher_model(sim, kind, "analytic")
+    check_publisher_model(sim, "mock", "analytic")
+    # Mode N IK model must be ubp for hardware, whatever the kinematics key says
+    with pytest.raises(ValueError):
+        check_publisher_model(cfg, "dynamixel", "numik")
+
+
+# ------------------------------------------------- hw-safety review (F1/F2/F4)
+def _noisy_sequence_errors(kin: str, u: np.ndarray, f: np.ndarray, sigma: float,
+                           n: int = 300) -> np.ndarray:
+    """Keypoints with sigma (m) noise -> retarget (prev = last filtered command,
+    as TeleopStep) -> the REAL FilterAndLimiter (config/ubp.yaml) -> model FK;
+    returns per-frame (upper, forearm) direction errors (deg) after 30 frames."""
+    from core.config import load_config
+    from core.teleop_step import build_filter
+
+    cfg = load_config("config/ubp.yaml")
+    flt = build_filter(cfg)
+    fk = _Fk(kin)
+    geo = RobotGeometry(0.25, 0.25, (0, 0, 0), kinematics=kin)
+    rng = np.random.default_rng(11)
+    sh = np.array([0.18, 0.0, 0.0])
+    el, wr = sh + 0.28 * u, sh + 0.28 * u + 0.26 * f
+    cmd: dict[str, float] | None = None
+    errs = []
+    for i in range(n):
+        kp = {"right_shoulder": sh + rng.normal(0, sigma, 3),
+              "right_elbow": el + rng.normal(0, sigma, 3),
+              "right_wrist": wr + rng.normal(0, sigma, 3)}
+        out = retarget_arm(AlignedFrame(kp, np.eye(3), (0, 0, 0)), "right", geo,
+                           Calibration(0.55), prev=cmd)
+        cmd = flt(out, i / 30.0, i / 30.0).positions
+        fk.run(cmd)
+        uu, ff = fk.dirs("r")
+        errs.append((_ang(uu, u), _ang(ff, f)))
+    return np.array(errs[30:])
+
+
+_DOWN, _FWD, _OUT, _UP = (np.array([0, -1.0, 0]), np.array([0, 0, 1.0]),
+                          np.array([1.0, 0, 0]), np.array([0, 1.0, 0]))
+
+
+@pytest.mark.parametrize("kin,u,f,label", [
+    ("ubp", _OUT, _UP, "T-pose goal-post"),
+    ("ubp", _OUT, _FWD, "T-pose forearm forward"),
+    ("ubp", _OUT, _OUT, "T-pose straight"),
+    ("upperbody_sim", _DOWN, _FWD, "hanging, forearm forward"),
+    ("upperbody_sim", _DOWN, np.array([0, -0.5, 0.866]), "hanging, elbow bent 60"),
+    ("ubp", _DOWN, _DOWN, "hanging straight"),
+    ("ubp", _FWD, _FWD, "forward reach straight"),
+])
+@pytest.mark.parametrize("sigma", [0.003, 0.005])
+def test_noisy_near_singular_poses_track_through_real_filter(kin, u, f, label, sigma) -> None:
+    e = _noisy_sequence_errors(kin, u, f, sigma)
+    assert np.percentile(e[:, 1], 99) <= 10.0 and e[:, 1].max() <= 20.0, (label, e[:, 1].max())
+    assert np.percentile(e[:, 0], 99) <= 10.0 and e[:, 0].max() <= 20.0, (label, e[:, 0].max())
+
+
+def test_ubp_lateral_arm_crossing_horizontal_keeps_configuration() -> None:
+    """F1: raising a lateral arm through the T-pose (forearm forward) must not
+    flip pitch to ±180° / yaw to ±162° (the forearm went 176° off)."""
+    from core.config import load_config
+    from core.teleop_step import build_filter
+
+    flt = build_filter(load_config("config/ubp.yaml"))
+    fk = _Fk("ubp")
+    geo = RobotGeometry(0.25, 0.25, (0, 0, 0))
+    cmd = None
+    worst = 0.0
+    for i in range(120):
+        el = math.radians(-5 + 10 * min(1.0, i / 60))
+        u = np.array([math.cos(el), math.sin(el), 0.0])
+        out = retarget_arm(_arm_frame("right", u, _FWD), "right", geo, Calibration(0.55), prev=cmd)
+        cmd = flt(out, i / 30.0, i / 30.0).positions
+        fk.run(cmd)
+        worst = max(worst, _ang(fk.dirs("r")[1], _FWD))
+    assert worst < 5.0 and abs(cmd["r_shoulder_pitch"]) < 0.2
+
+
+def test_straight_arm_yaw_holds_previous_and_is_continuous() -> None:
+    """F2/M1: inside the straight-arm cone shoulder yaw stays at the previous
+    command (no ±π jump when noise bends the arm the other way)."""
+    geo = RobotGeometry(0.25, 0.25, (0, 0, 0))
+    prev = {"r_shoulder_pitch": -math.pi / 2, "r_shoulder_roll": 0.0, "r_shoulder_yaw": 0.3}
+    for deg in (0.3, 1.0, 2.0, 2.8):  # forearm bent slightly DOWN (opposite the yaw-0 plane)
+        t = math.radians(deg)
+        f = np.array([0, -math.sin(t), math.cos(t)])
+        out = retarget_arm(_arm_frame("right", _FWD, f), "right", geo, Calibration(0.55), prev=prev)
+        assert out["r_shoulder_yaw"] == pytest.approx(0.3, abs=1e-9), deg
+    ys = []
+    for deg in np.linspace(2.9, 8.0, 40):
+        t = math.radians(deg)
+        f = np.array([0, -math.sin(t), math.cos(t)])
+        ys.append(retarget_arm(_arm_frame("right", _FWD, f), "right", geo, Calibration(0.55),
+                               prev=prev)["r_shoulder_yaw"])
+    assert np.max(np.abs(np.diff(ys))) < 0.3
+
+
+@pytest.mark.parametrize("kin", list(MODELS))
+def test_wrist_yaw_sign_table_and_no_reachable_wrap(kin: str) -> None:
+    """F4 / A9 asymmetry: palm forward = 0; pronating through palm medial to
+    palm back moves both wrists monotonically, mirrored (l = -r), and palm back
+    on either side of exactly-back stays on ONE side of the cut (no ±π flip)."""
+    geo = RobotGeometry(0.25, 0.25, (0, 0, 0), kinematics=kin)
+
+    def yaws(palm_r, palm_l):
+        kp = {}
+        for side, sx, palm in (("right", 1, palm_r), ("left", -1, palm_l)):
+            sh = np.array([0.18 * sx, 0, 0])
+            el = sh + [0, -.28, 0]
+            wr = el + [0, -.26, 0]
+            kp.update({f"{side}_shoulder": sh, f"{side}_elbow": el, f"{side}_wrist": wr,
+                       f"{side}_hand_middle_mcp": wr + [0, -.08, 0],
+                       f"{side}_hand_index_mcp": wr + [0, -.08, 0] + 0.02 * np.array(palm),
+                       f"{side}_hand_pinky_mcp": wr + [0, -.08, 0] - 0.02 * np.array(palm)})
+        o = retarget_full_upper_body(AlignedFrame(kp, np.eye(3), (0, 0, 0)), geo, Calibration(0.55))
+        return o["r_wrist_yaw"], o["l_wrist_yaw"]
+
+    seq = [([1, 0, 0], [-1, 0, 0]), ([1, 0, 1], [-1, 0, 1]), ([0, 0, 1], [0, 0, 1]),
+           ([-1, 0, 1], [1, 0, 1]), ([-1, 0, 0.02], [1, 0, 0.02]), ([-1, 0, -0.02], [1, 0, -0.02])]
+    r, l = zip(*(yaws(pr, pl) for pr, pl in seq))
+    assert r[0] == pytest.approx(0.0, abs=1e-9) and l[0] == pytest.approx(0.0, abs=1e-9)
+    dr = np.diff(r)
+    assert np.all(dr * dr[0] > 0), r  # monotonic from forward to past back: no wrap
+    np.testing.assert_allclose(l, [-x for x in r], atol=1e-9)
+    assert abs(r[2]) == pytest.approx(math.pi / 2, abs=1e-6)
+
+
+def test_wrist_joints_held_not_zeroed_on_hand_dropout() -> None:
+    """Item 1 / F4: hand missing -> wrist joints omitted from the targets and
+    held by the filter at their last value (they were slewed to 0 and back)."""
+    from dataclasses import replace
+
+    from core.config import load_config
+    from core.safety import SafetyLayer
+    from core.teleop_step import TeleopStep, build_safety_config
+    from publisher.mock_publisher import MockPublisher
+
+    cfg = load_config(Path("config/default.yaml"))
+    safety = SafetyLayer(publisher=MockPublisher(),
+                         config=replace(build_safety_config(cfg, 1 / 30, False),
+                                        watchdog_thread=False),
+                         clock=lambda: 0.0)
+    step = TeleopStep(cfg, safety, publisher_kind="mock")
+    step.calibration = Calibration(0.55)
+    base = _camera_operator(*CURL)
+
+    def with_hand(f: SkeletonFrame) -> SkeletonFrame:
+        kp, conf = dict(f.keypoints), dict(f.confidence)
+        w = kp["right_wrist"]
+        kp.update({"right_hand_middle_mcp": w + [0.0, 0.0, -0.08],
+                   "right_hand_index_mcp": w + [0.02, 0.0, -0.07],
+                   "right_hand_pinky_mcp": w + [-0.02, 0.0, -0.07]})
+        conf.update({k: 1.0 for k in kp if "hand" in k})
+        return SkeletonFrame(f.timestamp, kp, conf)
+
+    held = None
+    for i in range(20):
+        has_hand = i < 10
+        fr = with_hand(base) if has_hand else base
+        res = step.on_frame(SkeletonFrame(i / 30, fr.keypoints, fr.confidence), now=i / 30,
+                            gravity_up=UP_CAM)
+        assert res.stage == "cmd"
+        if has_hand:
+            held = res.filtered.positions["r_wrist_yaw"]
+            assert "r_wrist_yaw" in res.raw_targets
+        else:
+            assert "r_wrist_yaw" not in res.raw_targets and "r_wrist_pitch" not in res.raw_targets
+            assert res.filtered.positions["r_wrist_yaw"] == held  # held, not 0
+    assert held is not None and abs(held) > 0.1
+
+
+def test_filter_and_safety_limit_an_arm_as_a_unit() -> None:
+    """F1: a large arm step is scaled as a whole (every joint the same fraction,
+    each within its own cap) instead of clamping joints independently."""
+    from core.filter import FilterAndLimiter, JointLimiterConfig, JointLimits, OneEuroParams
+    from core.safety import SafetyConfig, SafetyLayer
+    from core.types import JointCommand
+    from publisher.mock_publisher import MockPublisher
+
+    lim = {j: JointLimits(-2.8, 2.8, 3.0) for j in
+           ("r_shoulder_pitch", "r_shoulder_roll", "r_shoulder_yaw", "r_elbow", "r_wrist_yaw")}
+    flt = FilterAndLimiter(OneEuroParams(1e6, 0.0, 1.0),  # ~no smoothing
+                           JointLimiterConfig(limits=lim, velocity_violation_factor=1e9))
+    a = {"r_shoulder_pitch": 0.0, "r_shoulder_roll": 0.0, "r_shoulder_yaw": 0.0, "r_elbow": 0.5,
+         "r_wrist_yaw": 0.0}
+    flt(a, 0.0, 0.0)
+    b = {"r_shoulder_pitch": 1.0, "r_shoulder_roll": 0.2, "r_shoulder_yaw": -0.5, "r_elbow": 0.5,
+         "r_wrist_yaw": 1.0}
+    out = flt(b, 0.1, 0.1).positions  # cap 0.3 rad per joint
+    arm = ("r_shoulder_pitch", "r_shoulder_roll", "r_shoulder_yaw")
+    np.testing.assert_allclose([(out[j] - a[j]) / (b[j] - a[j]) for j in arm], [0.3] * 3, atol=1e-4)
+    assert out["r_wrist_yaw"] == pytest.approx(0.3, abs=1e-6)  # not in an arm group
+
+    now = [0.0]
+    sl = SafetyLayer(publisher=MockPublisher(), config=SafetyConfig(
+        deadman_key="space", estop_key="esc", confidence_threshold=0.0, loss_grace_period_s=1.0,
+        ramp_to_safe_s=1.0, watchdog_factor=4, cycle_dt_s=0.1, safe_pose={},
+        allow_without_deadman=True, max_output_velocity_rad_s=3.0, watchdog_thread=False),
+        clock=lambda: now[0])
+    sl.update(JointCommand(0.0, dict(a), 0.0))
+    now[0] = 0.1
+    sl.update(JointCommand(0.1, dict(b), 0.1))
+    sent = sl._last_sent.positions  # noqa: SLF001
+    np.testing.assert_allclose([(sent[j] - a[j]) / (b[j] - a[j]) for j in arm], [0.3] * 3, atol=1e-6)
+    for j in b:
+        assert abs(sent[j] - a[j]) <= 0.3 + 1e-9
+
+
+def test_filter_unwrap_never_leaves_the_soft_range() -> None:
+    """A9 r_wrist_yaw 'stuck at limit': a raw angle that wraps at ±π used to be
+    unwrapped past the soft limit and clamped there while the raw value sat
+    well inside the range."""
+    from core.filter import FilterAndLimiter, JointLimiterConfig, JointLimits, OneEuroParams
+
+    flt = FilterAndLimiter(OneEuroParams(1e6, 0.0, 1.0),
+                           JointLimiterConfig(limits={"j": JointLimits(-3.12, 3.12, 100.0)},
+                                              velocity_violation_factor=1e9))
+    flt({"j": -3.0}, 0.0, 0.0)
+    out = flt({"j": 3.1}, 0.1, 0.1).positions["j"]  # wraps; unwrapped -3.18 is out of range
+    assert out == pytest.approx(3.1, abs=1e-3)  # in-range representative, not pinned at -3.12

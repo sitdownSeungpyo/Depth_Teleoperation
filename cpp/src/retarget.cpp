@@ -4,6 +4,7 @@
 
 #include <Eigen/Geometry>  // Vector3d::cross
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -13,8 +14,13 @@ namespace itu {
 namespace {
 constexpr double kEps = 1e-6;
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kSingularEps = 1e-9;     // SINGULAR_EPS
-constexpr double kElbowPlaneCone = 0.1;   // ELBOW_PLANE_CONE
+constexpr double kSingularEps = 1e-9;  // SINGULAR_EPS
+// (hold, exact) singularity cones — SHOULDER_CONE / ELBOW_CONE.
+constexpr double kShoulderHold = 0.05, kShoulderExact = 0.12;
+constexpr double kElbowHold = 0.05, kElbowExact = 0.12;
+constexpr double kBranchHysteresis = 0.2;   // BRANCH_HYSTERESIS
+constexpr double kBranchSwitchCone = 0.35;  // BRANCH_SWITCH_CONE
+constexpr double kRepMargin = kPi / 4.0;    // REP_MARGIN
 constexpr double kRestOffsetMaxStd = 0.15;  // REST_OFFSET_MAX_STD (rad)
 const Eigen::Vector3d kRestDir(0.0, -1.0, 0.0);
 
@@ -22,6 +28,7 @@ const Eigen::Vector3d kRestDir(0.0, -1.0, 0.0);
 struct ArmChain {
   Eigen::Vector3d pitch, roll, yaw, elbow, wrist_yaw, wrist_pitch, palm_across;
   double pitch_lo;
+  double wrist_yaw_lo;
 };
 
 struct ModelKinematics {
@@ -34,15 +41,15 @@ const ModelKinematics& kinematics_for(const std::string& name) {
   // Mirrors core/retarget.py KINEMATICS (axes read from the MJCF files).
   static const ModelKinematics kUpperbodySim{
       {V(0, -1, 0), V(0, 0, 1), V(0, -1, 0), V(-1, 0, 0), V(0, -1, 0), V(-1, 0, 0), V(1, 0, 0),
-       -0.75 * kPi},
+       -0.75 * kPi, -0.5 * kPi},
       {V(0, 1, 0), V(0, 0, -1), V(0, -1, 0), V(-1, 0, 0), V(0, -1, 0), V(-1, 0, 0), V(-1, 0, 0),
-       -0.75 * kPi},
+       -0.75 * kPi, -1.5 * kPi},
       -1.0};
   static const ModelKinematics kUbp{
       {V(1, 0, 0), V(0, 0, 1), V(0, 1, 0), V(-1, 0, 0), V(0, 1, 0), V(-1, 0, 0), V(1, 0, 0),
-       -1.25 * kPi},
+       -1.25 * kPi, -1.5 * kPi},
       {V(1, 0, 0), V(0, 0, -1), V(0, 1, 0), V(-1, 0, 0), V(0, 1, 0), V(-1, 0, 0), V(-1, 0, 0),
-       -1.25 * kPi},
+       -1.25 * kPi, -0.5 * kPi},
       1.0};
   if (name == "ubp") return kUbp;
   if (name == "upperbody_sim") return kUpperbodySim;
@@ -62,24 +69,56 @@ double signed_angle(const Eigen::Vector3d& a, const Eigen::Vector3d& b, const Ei
   return std::atan2(a.cross(b).dot(axis), a.dot(b));
 }
 
-// (pitch, roll) with Rot(a1, pitch) Rot(a2, roll) d0 == u (u unit).
-std::pair<double, double> shoulder_angles(const Eigen::Vector3d& u, const ArmChain& c) {
+double smoothstep(double x) {
+  x = std::min(std::max(x, 0.0), 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+double cone_weight(double n, double hold, double exact) {
+  return smoothstep((n - hold) / (exact - hold));
+}
+
+// The representative angle + 2πk nearest ref, unless it leaves
+// [-π - REP_MARGIN, π + REP_MARGIN]: then the canonical (lo, lo + 2π] one.
+double near_rep(double angle, double ref, double lo = -kPi) {
+  const double r = ref + mathutil::wrap_pi(angle - ref);
+  return std::abs(r) <= kPi + kRepMargin ? r : mathutil::wrap_from(angle, lo);
+}
+
+// prev + w * (exact - prev) the short way round; no exact -> prev.
+double blend(std::optional<double> exact, double prev, double w) {
+  if (!exact) return prev;
+  return prev + w * mathutil::wrap_pi(*exact - prev);
+}
+
+// Both (pitch, roll) branches and n = |u ⊥ pitch axis| (Python _shoulder_branches).
+std::array<std::pair<double, double>, 2> shoulder_branches(const Eigen::Vector3d& u,
+                                                           const ArmChain& c, double prev_pitch,
+                                                           double* n_out) {
   const Eigen::Vector3d& a1 = c.pitch;
   const Eigen::Vector3d b = c.roll.cross(kRestDir);
   const double k = u.dot(a1);
   const double s_d = kRestDir.dot(a1);
-  double roll;
+  double roll, roll2;
   Eigen::Vector3d ref;
   if (std::abs(s_d) > 0.5) {  // pitch axis parallel to the rest arm (upperbody_sim)
     roll = mathutil::safe_arccos(k / s_d);
     ref = b;
+    roll2 = -roll;
   } else {  // pitch axis parallel to b (ubp)
     roll = std::asin(std::clamp(k / b.dot(a1), -1.0, 1.0));
     ref = kRestDir;
+    roll2 = kPi - roll;
   }
   const Eigen::Vector3d perp = u - k * a1;
-  const double pitch = perp.norm() < kSingularEps ? 0.0 : signed_angle(ref, perp, a1);
-  return {mathutil::wrap_from(pitch, c.pitch_lo), roll};
+  const double n = perp.norm();
+  *n_out = n;
+  std::optional<double> exact;
+  if (n >= kSingularEps) exact = signed_angle(ref, perp, a1);
+  const double w = cone_weight(n, kShoulderHold, kShoulderExact);
+  const double p1 = blend(exact, prev_pitch, w);
+  const double p2 = blend(exact ? std::optional<double>(*exact + kPi) : std::nullopt, prev_pitch, w);
+  return {std::make_pair(p1, roll), std::make_pair(p2, roll2)};
 }
 
 struct ArmAngles {
@@ -87,21 +126,57 @@ struct ArmAngles {
   Eigen::Matrix3d r_fore;
 };
 
-ArmAngles arm_angles(const Eigen::Vector3d& u, const Eigen::Vector3d& f, const ArmChain& c) {
+// Python _arm_angles.
+ArmAngles arm_angles(const Eigen::Vector3d& u, const Eigen::Vector3d& f, const ArmChain& c,
+                     const std::optional<std::array<double, 3>>& prev) {
+  const double pp = prev ? (*prev)[0] : 0.0;
+  const double pr = prev ? (*prev)[1] : 0.0;
+  const double py = prev ? (*prev)[2] : 0.0;
+  const double flex = mathutil::safe_arccos(u.dot(f));
+  const Eigen::Vector3d e = u.cross(f);
+  const double n_e = e.norm();
+  const double w_e = cone_weight(n_e, kElbowHold, kElbowExact);
+  std::array<std::array<double, 3>, 2> cands;
+  double n_s = 0.0;
+  const auto branches = shoulder_branches(u, c, pp, &n_s);
+  for (std::size_t i = 0; i < 2; ++i) {
+    const double pitch = branches[i].first, roll = branches[i].second;
+    const Eigen::Matrix3d r12 = rot(c.pitch, pitch) * rot(c.roll, roll);
+    const Eigen::Vector3d yaw_axis = r12 * c.yaw;
+    const Eigen::Vector3d e0 = r12 * c.elbow;
+    std::optional<double> exact;
+    if (n_e >= kSingularEps) exact = signed_angle(e0, e, yaw_axis);
+    const double yaw = blend(exact, py, w_e);
+    if (!prev)
+      cands[i] = {mathutil::wrap_from(pitch, c.pitch_lo), mathutil::wrap_pi(roll), mathutil::wrap_pi(yaw)};
+    else
+      cands[i] = {near_rep(pitch, pp, c.pitch_lo), near_rep(roll, pr), near_rep(yaw, py)};
+  }
+  std::array<double, 3> best = cands[0];
+  if (prev) {
+    double dist[2];
+    for (std::size_t i = 0; i < 2; ++i)
+      dist[i] = std::abs(cands[i][0] - pp) + std::abs(cands[i][1] - pr) + std::abs(cands[i][2] - py);
+    // Branch the previous command is on (roll in B1's range: upperbody_sim
+    // [0, π], ubp [-π/2, π/2]); switch only near the pole (Python _arm_angles).
+    const double r = mathutil::wrap_pi(pr);
+    const bool on_b1 = std::abs(kRestDir.dot(c.pitch)) > 0.5 ? r >= 0.0 : std::abs(r) <= kPi / 2.0;
+    const int on = on_b1 ? 0 : 1;
+    const int other = 1 - on;
+    const bool sw = n_s < kBranchSwitchCone && dist[other] < dist[on] - kBranchHysteresis;
+    best = sw ? cands[other] : cands[on];
+  }
   ArmAngles out;
-  std::tie(out.pitch, out.roll) = shoulder_angles(u, c);
-  const Eigen::Matrix3d r12 = rot(c.pitch, out.pitch) * rot(c.roll, out.roll);
-  const Eigen::Vector3d yaw_axis = r12 * c.yaw;
-  const Eigen::Vector3d e0 = r12 * c.elbow;
-  out.elbow = mathutil::safe_arccos(u.dot(f));
-  Eigen::Vector3d e = u.cross(f);
-  const double n = e.norm();
-  if (n < kElbowPlaneCone) e = e + (kElbowPlaneCone - n) * e0;  // straight arm -> yaw-0 plane
-  out.sh_yaw = e.norm() < kSingularEps ? 0.0 : signed_angle(e0, e, yaw_axis);
-  out.r_fore = r12 * rot(c.yaw, out.sh_yaw) * rot(c.elbow, out.elbow);
+  out.pitch = best[0];
+  out.roll = best[1];
+  out.sh_yaw = best[2];
+  out.elbow = flex;
+  out.r_fore = rot(c.pitch, out.pitch) * rot(c.roll, out.roll) * rot(c.yaw, out.sh_yaw) *
+               rot(c.elbow, flex);
   return out;
 }
 
+// Raw (wrist_yaw, wrist_pitch); retarget_arm wraps yaw at c.wrist_yaw_lo.
 std::pair<double, double> wrist_angles(const Eigen::Vector3d& f, const Eigen::Matrix3d& r_fore,
                                        const Eigen::Vector3d& hand_dir,
                                        const Eigen::Vector3d& palm_across, const ArmChain& c) {
@@ -137,7 +212,8 @@ double circular_std(const std::vector<double>& values) {
 }
 
 bool is_rest_offset_joint(const std::string& j) {
-  return j == "r_elbow" || j == "l_elbow" || j == "r_wrist_pitch" || j == "l_wrist_pitch";
+  return j == "r_elbow" || j == "l_elbow" || j == "r_wrist_pitch" || j == "l_wrist_pitch" ||
+         j == "r_wrist_yaw" || j == "l_wrist_yaw";
 }
 }  // namespace
 
@@ -160,13 +236,17 @@ Calibration Calibration::from_tpose_frames(const std::vector<AlignedFrame>& fram
 }
 
 JointMap retarget_arm(const AlignedFrame& aligned, Side side, const RobotGeometry& robot,
-                      const Calibration& calibration, bool /*decouple_pitch_elbow*/) {
+                      const Calibration& calibration, bool /*decouple_pitch_elbow*/,
+                      const JointMap* prev) {
   const ModelKinematics& kin = kinematics_for(robot.kinematics);
   const ArmChain& chain = side == Side::Right ? kin.right : kin.left;
   const std::string s = side_name(side);
-  const Eigen::Vector3d shoulder = aligned.keypoints.at(s + "_shoulder");
-  const Eigen::Vector3d elbow = aligned.keypoints.at(s + "_elbow");
-  const Eigen::Vector3d wrist = aligned.keypoints.at(s + "_wrist");
+  const auto shoulder_o = get_kp(aligned.keypoints, s + "_shoulder");
+  const auto elbow_o = get_kp(aligned.keypoints, s + "_elbow");
+  const auto wrist_o = get_kp(aligned.keypoints, s + "_wrist");
+  if (!shoulder_o || !elbow_o || !wrist_o)  // missing arm keypoint -> unusable arm, not a crash
+    throw SingularConfigurationError(s + " arm keypoint missing");
+  const Eigen::Vector3d shoulder = *shoulder_o, elbow = *elbow_o, wrist = *wrist_o;
 
   if (elbow.norm() < kEps || wrist.norm() < kEps)
     throw SingularConfigurationError(s + " elbow/wrist keypoint missing (zero vector)");
@@ -176,21 +256,40 @@ JointMap retarget_arm(const AlignedFrame& aligned, Side side, const RobotGeometr
   if (!u || !f || (wrist - shoulder).norm() < kEps)
     throw SingularConfigurationError("degenerate " + s + " arm geometry");
 
-  const ArmAngles a = arm_angles(*u, *f, chain);
-
   const std::string prefix = side_prefix(side);
   const auto& offsets = calibration.rest_offsets;
+  auto off = [&](const std::string& name) {
+    const auto it = offsets.find(name);
+    return it == offsets.end() ? 0.0 : it->second;
+  };
+  const std::array<std::string, 3> names = {prefix + "_shoulder_pitch", prefix + "_shoulder_roll",
+                                            prefix + "_shoulder_yaw"};
+  std::optional<std::array<double, 3>> prev_raw;
+  if (prev != nullptr) {
+    std::array<double, 3> v{};
+    bool ok = true;
+    for (std::size_t i = 0; i < 3 && ok; ++i) {
+      const auto it = prev->find(names[i]);
+      ok = it != prev->end() && std::isfinite(it->second);
+      if (ok) v[i] = it->second + off(names[i]);
+    }
+    if (ok) prev_raw = v;
+  }
+
+  const ArmAngles a = arm_angles(*u, *f, chain, prev_raw);
+
   auto out_val = [&](const std::string& name, double raw, double lo = -kPi) {
-    double off = 0.0;
-    if (auto it = offsets.find(name); it != offsets.end()) off = it->second;
-    return mathutil::wrap_from(raw - off, lo);
+    return mathutil::wrap_from(raw - off(name), lo);
+  };
+  auto shoulder_val = [&](const std::string& name, double raw, double lo) {
+    return prev_raw ? raw - off(name) : out_val(name, raw, lo);
   };
 
   JointMap out;
-  out[prefix + "_shoulder_pitch"] = out_val(prefix + "_shoulder_pitch", a.pitch, chain.pitch_lo);
-  out[prefix + "_shoulder_roll"] = out_val(prefix + "_shoulder_roll", a.roll);
+  out[names[0]] = shoulder_val(names[0], a.pitch, chain.pitch_lo);
+  out[names[1]] = shoulder_val(names[1], a.roll, -kPi);
   out[prefix + "_elbow"] = out_val(prefix + "_elbow", a.elbow);
-  out[prefix + "_shoulder_yaw"] = out_val(prefix + "_shoulder_yaw", a.sh_yaw);
+  out[names[2]] = shoulder_val(names[2], a.sh_yaw, -kPi);
 
   auto hm = get_kp(aligned.keypoints, s + "_hand_middle_mcp");
   auto hi = get_kp(aligned.keypoints, s + "_hand_index_mcp");
@@ -200,18 +299,19 @@ JointMap retarget_arm(const AlignedFrame& aligned, Side side, const RobotGeometr
     const auto palm = mathutil::safe_normalize(*hi - *hp, 1e-4);
     double w_yaw = 0.0, w_pitch = 0.0;
     if (hand_dir && palm) std::tie(w_yaw, w_pitch) = wrist_angles(*f, a.r_fore, *hand_dir, *palm, chain);
-    out[prefix + "_wrist_yaw"] = out_val(prefix + "_wrist_yaw", w_yaw);
+    out[prefix + "_wrist_yaw"] = out_val(prefix + "_wrist_yaw", w_yaw, chain.wrist_yaw_lo);
     out[prefix + "_wrist_pitch"] = out_val(prefix + "_wrist_pitch", w_pitch);
   }
   return out;
 }
 
 JointMap retarget_full_upper_body(const AlignedFrame& aligned, const RobotGeometry& robot,
-                                  const Calibration& calibration, bool decouple_pitch_elbow) {
+                                  const Calibration& calibration, bool decouple_pitch_elbow,
+                                  const JointMap* prev) {
   JointMap out;
   for (Side side : {Side::Right, Side::Left}) {
     try {
-      JointMap arm = retarget_arm(aligned, side, robot, calibration, decouple_pitch_elbow);
+      JointMap arm = retarget_arm(aligned, side, robot, calibration, decouple_pitch_elbow, prev);
       for (auto& [k, v] : arm) out[k] = v;
     } catch (const SingularConfigurationError&) {
       // skip the failing arm; downstream filter holds its previous value.
@@ -220,11 +320,9 @@ JointMap retarget_full_upper_body(const AlignedFrame& aligned, const RobotGeomet
   out["torso_yaw"] = aligned.rpy[2];
   // + 0.0: no -0.0 from a negative sign times a zero lean.
   out["head_pitch"] = kinematics_for(robot.kinematics).head_pitch_sign * aligned.rpy[1] + 0.0;
-  // Passthrough defaults for joints the decomposition can't compute this frame.
-  for (const char* j : {"r_shoulder_yaw", "l_shoulder_yaw", "r_wrist_yaw", "l_wrist_yaw",
-                        "r_wrist_pitch", "l_wrist_pitch", "neck_yaw"}) {
-    out.emplace(j, 0.0);  // setdefault: only inserts if absent
-  }
+  // Unmeasured joints (failed arm, no hand) are omitted, never 0: the filter
+  // holds their last value. neck_yaw has no measurement.
+  out.emplace("neck_yaw", 0.0);
   return out;
 }
 
@@ -253,8 +351,8 @@ Calibration CalibrationCollector::finalise(const std::optional<RobotGeometry>& r
   Calibration cal = Calibration::from_tpose_frames(frames);
   if (!robot) return cal;
 
-  // Auto rest offsets: elbow / wrist pitch only, each when well-conditioned
-  // (>= half the frames, circular std <= kRestOffsetMaxStd). Mirrors Python.
+  // Auto rest offsets: elbow / wrist pitch / wrist yaw only, each when
+  // well-conditioned (>= half the frames, circular std <= kRestOffsetMaxStd).
   Calibration temp;
   temp.operator_arm_length = cal.operator_arm_length;
   std::map<std::string, std::vector<double>> accum;

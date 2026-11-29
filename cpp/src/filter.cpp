@@ -3,7 +3,9 @@
 #include <Eigen/Core>
 #include <algorithm>  // std::max, std::min
 #include <cmath>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "itu/log.hpp"
 
@@ -104,12 +106,32 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
   }
 
   // Unwrap atan2-style discontinuities against the previous output of each joint.
+  // ... but never into a value outside the soft range when the original one is
+  // inside it (Python _unwrap_in_range).
   for (auto& [joint, target] : raw_positions) {
     auto it = prev_.find(joint);
-    if (it != prev_.end()) target = unwrap(target, it->second.first);
+    if (it == prev_.end()) continue;
+    const double u = unwrap(target, it->second.first);
+    const auto lit = limiter_.limits.find(joint);
+    if (lit != limiter_.limits.end() && !(lit->second.soft_min <= u && u <= lit->second.soft_max) &&
+        lit->second.soft_min <= target && target <= lit->second.soft_max)
+      continue;  // keep the in-range original
+    target = u;
   }
 
   JointMap out_positions;
+  // Arm joints are limited as a unit (arm_groups()). joint -> candidate step.
+  struct Grouped {
+    double ref, target, cap;
+    const JointLimits* limits;
+    bool violated;
+  };
+  std::map<std::string, Grouped> grouped;
+  auto in_any_group = [](const std::string& j) {
+    for (const auto& g : arm_groups())
+      if (std::find(g.begin(), g.end(), j) != g.end()) return true;
+    return false;
+  };
   for (const auto& [joint, target_in] : raw_positions) {
     double target = target_in;
     const JointLimits* limits = nullptr;
@@ -117,6 +139,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
       limits = &it->second;
     auto pit = prev_.find(joint);
     const bool has_ref = pit != prev_.end();
+    const bool in_group = has_ref && limits != nullptr && in_any_group(joint);
     // dt is per joint (time since this joint was last output, capped at
     // max_dt_s); for a joint present every sample it equals the global step.
     const double dt =
@@ -131,7 +154,10 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
         // blocking stderr sink, so warn once per joint per violation episode.
         if (velocity_warned_.insert(joint).second)
           log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
-        out_positions[joint] = pit->second.first;
+        if (in_group)
+          grouped[joint] = {pit->second.first, pit->second.first, 0.0, limits, true};
+        else
+          out_positions[joint] = pit->second.first;
         continue;
       }
     }
@@ -139,6 +165,10 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
 
     double smoothed = filter_for(joint).update(target, timestamp);
 
+    if (in_group) {
+      grouped[joint] = {pit->second.first, smoothed, limits->max_velocity * dt, limits, false};
+      continue;
+    }
     if (limits != nullptr) {
       if (has_ref) {
         const double delta_max = limits->max_velocity * dt;
@@ -150,12 +180,47 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     out_positions[joint] = smoothed;
   }
 
+  // Coordinated arm limiting (Python FilterAndLimiter.__call__): every joint of
+  // an arm moves the same fraction s of its step, the largest s for which no
+  // joint exceeds its step cap or soft limit; a velocity violation -> s = 0.
+  for (const auto& group : arm_groups()) {
+    std::vector<const std::string*> members;
+    for (const auto& j : group)
+      if (grouped.count(j)) members.push_back(&j);
+    if (members.empty()) continue;
+    double s = 1.0;
+    for (const std::string* j : members) {
+      const Grouped& g = grouped.at(*j);
+      const double d = g.target - g.ref;
+      if (g.violated) {
+        s = 0.0;
+        continue;
+      }
+      if (std::abs(d) > g.cap) s = std::min(s, g.cap / std::abs(d));
+      if (g.limits->soft_min <= g.ref && g.ref <= g.limits->soft_max) {
+        if (g.ref + d > g.limits->soft_max)
+          s = std::min(s, (g.limits->soft_max - g.ref) / d);
+        else if (g.ref + d < g.limits->soft_min)
+          s = std::min(s, (g.limits->soft_min - g.ref) / d);
+      }
+    }
+    s = std::max(0.0, s);
+    for (const std::string* j : members) {
+      const Grouped& g = grouped.at(*j);
+      const double v = g.ref + s * (g.target - g.ref);
+      out_positions[*j] = std::max(g.limits->soft_min, std::min(v, g.limits->soft_max));
+    }
+  }
+
+  for (const auto& [joint, value] : out_positions) prev_[joint] = {value, timestamp};
+  // Joints output before but absent from this input are HELD at their last
+  // output (reference timestamp not refreshed) — never dropped, never 0.
+  for (const auto& [joint, ref] : prev_) out_positions.emplace(joint, ref.first);
   JointCommand cmd;
   cmd.timestamp = timestamp;
   cmd.positions = std::move(out_positions);
   cmd.source_frame_ts = source_frame_ts;
   last_ = cmd;
-  for (const auto& [joint, value] : cmd.positions) prev_[joint] = {value, timestamp};
   return cmd;
 }
 

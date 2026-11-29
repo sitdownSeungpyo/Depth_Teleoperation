@@ -123,8 +123,7 @@ def main() -> int:
         rc = cfg["retarget"]["robot"]
         ageo = RobotGeometry(float(rc["upper_arm_length"]), float(rc["lower_arm_length"]),
                              tuple(rc["shoulder_offset"]),
-                             kinematics=kinematics_name_for_model(
-                                 model_path, str(rc.get("kinematics", "ubp"))))
+                             kinematics=kinematics_name_for_model(model_path))
         decouple = bool(cfg["retarget"].get("decouple_pitch_elbow", False))
         gain = dict(cfg["retarget"].get("output_gain", {}))
         collector = CalibrationCollector(target_frames=int(cfg["retarget"].get("calibration_frames", 30)))

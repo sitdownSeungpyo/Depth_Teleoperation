@@ -6,7 +6,23 @@
     "license": "CC BY-SA 4.0",
     "author": "Sayvhior (Wikimedia Commons)",
     "in_view": "0:1858",
-    "in_view_note": "manual contact-sheet check: one signer, waist-up, both arms inside the 1080x1920 frame for the whole clip (60 fps source)"
+    "in_view_note": "manual contact-sheet check: one signer, waist-up, both arms inside the 1080x1920 frame for the whole clip (60 fps source)",
+    "blocked": {
+      "A11": {
+        "decision": "decision 9 (2026-11-29)",
+        "side": "left",
+        "frames": [
+          298,
+          299,
+          300,
+          348,
+          349,
+          659
+        ],
+        "frame_index": "k = output frame index at 30 fps (frames.jsonl 'k')",
+        "reason": "BLOCKED(model): MediaPipe world-landmark left forearm inconsistent with its own 2D (3D length 0.065-0.146 m < 2D-implied 0.087-0.185 m; in-plane direction 30-43 deg off at 296-302; 64-81% depth at 344-351 while 2D shows it in-plane; 3D jumps 10-22 deg/frame vs 2D 0.4-4.6); 2D detection correct (keyframes), no occlusion (scores 0.70-0.93); see CRITERIA.md decision 9"
+      }
+    }
   },
   "gsl_bicycle": {
     "file": "video.webm",
@@ -25,5 +41,27 @@
     "author": "Wikitongues, Guillem Belmar (Wikimedia Commons)",
     "in_view": "5:1496",
     "in_view_note": "teleop-like framing: one seated signer facing the camera at ~1.5-2 m, waist-up, both arms and hands inside the 1920x1080 frame; frames 0-4 and 1497-1500 are black (mean < 30) and excluded; 25 fps source"
+  },
+  "tum_sitting_static": {
+    "file": "rgbd_dataset_freiburg3_sitting_static",
+    "rgbd_preset": "tum-fr3",
+    "source_url": "https://cvg.cit.tum.de/data/datasets/rgbd-dataset/download",
+    "download_url": "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_sitting_static.tgz",
+    "license": "CC BY 4.0 (TUM RGB-D benchmark; cite Sturm et al., IROS 2012)",
+    "author": "TUM Computer Vision Group",
+    "size": "0.44 GB",
+    "in_view": "0:",
+    "in_view_note": "TUM RGB-D fr3/sitting_static: two persons seated at a desk talking and gesturing slightly, seen roughly side-on (facing each other, ~90 deg to the camera), static Kinect; aligned 640x480 RGB + depth (/5000 m); used to exercise the production RTMPose + depth path; not teleop framing (side view, two people)"
+  },
+  "tum_sitting_xyz": {
+    "file": "rgbd_dataset_freiburg3_sitting_xyz",
+    "rgbd_preset": "tum-fr3",
+    "source_url": "https://cvg.cit.tum.de/data/datasets/rgbd-dataset/download",
+    "download_url": "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_sitting_xyz.tgz",
+    "license": "CC BY 4.0 (TUM RGB-D benchmark; cite Sturm et al., IROS 2012)",
+    "author": "TUM Computer Vision Group",
+    "size": "0.78 GB",
+    "in_view": "0:",
+    "in_view_note": "TUM RGB-D fr3/sitting_xyz: same scene, Kinect translated along x/y/z"
   }
 }

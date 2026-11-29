@@ -74,15 +74,19 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str) -> Any:
     if publisher_kind == "dynamixel":
         from publisher.dynamixel_publisher import (
             DynamixelPublisher,
+            build_directions_from_config,
             build_servos_from_config,
         )
 
         dxl_cfg = pub_cfg.get("dynamixel", {})
+        jd_cfg = dxl_cfg.get("joint_directions") or {}
         return DynamixelPublisher(
             port=str(dxl_cfg["port"]),
             baud=int(dxl_cfg.get("baud", 1_000_000)),
             servos=build_servos_from_config(dxl_cfg["servos"]),
             rate_hz=rate_hz,
+            directions=build_directions_from_config(jd_cfg.get("joints")),
+            directions_validated=bool(jd_cfg.get("validated", False)),
         )
     raise ValueError(f"unknown publisher: {publisher_kind}")
 
@@ -282,7 +286,9 @@ def run(
         np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
     )
 
-    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt))
+    step = TeleopStep(
+        cfg, safety, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt), publisher_kind=publisher_kind
+    )
     log.info(
         "[CALIBRATION] 양팔 자연스럽게 내리고 어깨 편안히 (~%.1fs hold). "
         "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",

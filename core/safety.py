@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-from core.types import JointCommand
+from core.types import ARM_GROUPS, JointCommand
 from publisher.base import Publisher
 
 log = logging.getLogger(__name__)
@@ -393,6 +393,7 @@ class SafetyLayer:
             dt_sent = self._cfg.cycle_dt_s
         feedback: dict[str, float] | None = None
         out: dict[str, float] = {}
+        stepped: dict[str, tuple[float, float, float]] = {}  # joint -> (ref, value, step)
         for joint, value in cmd.positions.items():
             ref = self._sent_pose.get(joint)
             dt = dt_sent
@@ -422,6 +423,25 @@ class SafetyLayer:
                 continue
             step = vmax * dt
             out[joint] = min(max(value, ref - step), ref + step)
+            stepped[joint] = (ref, value, step)
+        # Arm joints are slewed as a unit (ARM_GROUPS): all joints of an arm move
+        # the same fraction of their step, the largest one that keeps every joint
+        # within its own cap — independent per-joint slewing distorted the arm's
+        # configuration during large moves. Never exceeds the per-joint cap.
+        for group in ARM_GROUPS:
+            members = [j for j in group if j in stepped]
+            if len(members) < 2:
+                continue
+            frac = 1.0
+            for j in members:
+                ref, value, step = stepped[j]
+                d = abs(value - ref)
+                if d > step:
+                    frac = min(frac, step / d)
+            if frac < 1.0:
+                for j in members:
+                    ref, value, _step = stepped[j]
+                    out[j] = ref + frac * (value - ref)
         return out
 
     def _hold(self, now: float) -> None:

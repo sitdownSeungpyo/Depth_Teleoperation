@@ -49,7 +49,7 @@ def _run_teleop_step(
     )
     gravity_up_cfg = cfg.get("tracker", {}).get("realsense", {}).get("gravity_up")
     gravity_up = np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
-    step = TeleopStep(cfg, safety)
+    step = TeleopStep(cfg, safety, publisher_kind=publisher_kind)
 
     safety.start()
     records = []
@@ -109,7 +109,7 @@ def test_on_frame_none_is_no_body_and_keeps_alive() -> None:
         config=replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False),
         clock=lambda: clock.t,
     )
-    step = TeleopStep(cfg, safety)
+    step = TeleopStep(cfg, safety, publisher_kind="mock")
     assert safety.debug_state()["armed"] is False
     res = step.on_frame(None, now=0.0, gravity_up=None)
     assert res.stage == "no_body" and res.filtered is None

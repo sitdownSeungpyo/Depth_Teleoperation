@@ -73,10 +73,6 @@
       "l_shoulder_yaw": 0.0,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -155,10 +151,6 @@
       "l_shoulder_yaw": 0.0,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -237,10 +229,6 @@
       "l_shoulder_yaw": 0.6920941968363503,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -319,10 +307,6 @@
       "l_shoulder_yaw": 0.6920941968363503,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -401,10 +385,6 @@
       "l_shoulder_yaw": 1.5994405392017437,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -483,10 +463,6 @@
       "l_shoulder_yaw": 1.5994405392017437,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -1043,10 +1019,6 @@
       "l_shoulder_yaw": 0.6920941968363503,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -1155,10 +1127,6 @@
       "l_shoulder_yaw": 0.6920941968363503,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -1491,7 +1459,7 @@
       "l_shoulder_roll": 0.07414198223376284,
       "l_elbow": 0.38731660088865305,
       "l_shoulder_yaw": 0.18311081726248402,
-      "l_wrist_yaw": -2.875340604438868,
+      "l_wrist_yaw": 3.407844702740718,
       "l_wrist_pitch": 0.11134101434096377,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
@@ -1603,7 +1571,7 @@
       "l_shoulder_roll": 0.07414198223376284,
       "l_elbow": 0.38731660088865305,
       "l_shoulder_yaw": 0.18311081726248402,
-      "l_wrist_yaw": -2.875340604438868,
+      "l_wrist_yaw": 3.407844702740718,
       "l_wrist_pitch": 0.11134101434096377,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
@@ -1713,9 +1681,6 @@
       "r_wrist_pitch": -0.2875091196989306,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "l_shoulder_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -1822,9 +1787,6 @@
       "r_wrist_pitch": -0.2875091196989306,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "l_shoulder_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "ubp"
@@ -2379,10 +2341,6 @@
       "l_shoulder_yaw": 0.0,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -2461,10 +2419,6 @@
       "l_shoulder_yaw": 0.0,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -2543,10 +2497,6 @@
       "l_shoulder_yaw": -2.262890523631247,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -2625,10 +2575,6 @@
       "l_shoulder_yaw": -2.262890523631247,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -2707,10 +2653,6 @@
       "l_shoulder_yaw": -3.13929196432274,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -2789,10 +2731,6 @@
       "l_shoulder_yaw": -3.13929196432274,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -3349,10 +3287,6 @@
       "l_shoulder_yaw": -2.262890523631247,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -3461,10 +3395,6 @@
       "l_shoulder_yaw": -2.262890523631247,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "r_wrist_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "r_wrist_pitch": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -3790,15 +3720,15 @@
       "r_shoulder_pitch": -1.3734007669450161,
       "r_shoulder_roll": 0.38731660088865305,
       "r_elbow": 0.38731660088865305,
-      "r_shoulder_yaw": 1.5707963267948968,
-      "r_wrist_yaw": 2.7790484163252858,
+      "r_shoulder_yaw": 1.5707963267948966,
+      "r_wrist_yaw": 2.779048416325286,
       "r_wrist_pitch": 0.35428995345605535,
       "l_shoulder_pitch": -1.3734007669450161,
       "l_shoulder_roll": 0.38731660088865305,
       "l_elbow": 0.38731660088865305,
-      "l_shoulder_yaw": -1.5707963267948968,
-      "l_wrist_yaw": 2.875340604438868,
-      "l_wrist_pitch": 0.11134101434096383,
+      "l_shoulder_yaw": -1.5707963267948966,
+      "l_wrist_yaw": -3.407844702740719,
+      "l_wrist_pitch": 0.11134101434096387,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
       "neck_yaw": 0.0
@@ -3902,15 +3832,15 @@
       "r_shoulder_pitch": -1.3734007669450161,
       "r_shoulder_roll": 0.38731660088865305,
       "r_elbow": 0.38731660088865305,
-      "r_shoulder_yaw": 1.5707963267948968,
-      "r_wrist_yaw": 2.7790484163252858,
+      "r_shoulder_yaw": 1.5707963267948966,
+      "r_wrist_yaw": 2.779048416325286,
       "r_wrist_pitch": 0.35428995345605535,
       "l_shoulder_pitch": -1.3734007669450161,
       "l_shoulder_roll": 0.38731660088865305,
       "l_elbow": 0.38731660088865305,
-      "l_shoulder_yaw": -1.5707963267948968,
-      "l_wrist_yaw": 2.875340604438868,
-      "l_wrist_pitch": 0.11134101434096383,
+      "l_shoulder_yaw": -1.5707963267948966,
+      "l_wrist_yaw": -3.407844702740719,
+      "l_wrist_pitch": 0.11134101434096387,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
       "neck_yaw": 0.0
@@ -4019,9 +3949,6 @@
       "r_wrist_pitch": -0.2875091196989305,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "l_shoulder_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"
@@ -4128,9 +4055,6 @@
       "r_wrist_pitch": -0.2875091196989305,
       "torso_yaw": 0.0,
       "head_pitch": 0.0,
-      "l_shoulder_yaw": 0.0,
-      "l_wrist_yaw": 0.0,
-      "l_wrist_pitch": 0.0,
       "neck_yaw": 0.0
     },
     "kinematics": "upperbody_sim"

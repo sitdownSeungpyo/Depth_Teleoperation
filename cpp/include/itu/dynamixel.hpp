@@ -32,4 +32,28 @@ struct ServoSpec {
   std::string model;  // "MX-64", "MX-28", "XL430"
 };
 
+// Model joint angle -> servo angle (publisher/dynamixel_publisher.py
+// JointDirection): servo = sign * clamp(model, min_rad, max_rad) + zero_offset_rad,
+// applied after the safety layer and before angle_rad_to_dxl_unit; to_model is
+// the inverse for Present Position feedback. Placeholder (identity) values are
+// NOT bench-validated.
+struct JointDirection {
+  double sign = 1.0;
+  double zero_offset_rad = 0.0;
+  double min_rad = -3.14159265358979323846;
+  double max_rad = 3.14159265358979323846;
+
+  void validate() const {
+    if (!(sign == 1.0 || sign == -1.0))
+      throw std::invalid_argument("JointDirection.sign must be +1 or -1");
+    if (!(std::isfinite(zero_offset_rad) && std::isfinite(min_rad) && std::isfinite(max_rad) &&
+          min_rad <= max_rad))
+      throw std::invalid_argument("invalid JointDirection");
+  }
+  double to_servo(double model_rad) const {
+    return sign * std::fmin(std::fmax(model_rad, min_rad), max_rad) + zero_offset_rad;
+  }
+  double to_model(double servo_rad) const { return sign * (servo_rad - zero_offset_rad); }
+};
+
 }  // namespace itu

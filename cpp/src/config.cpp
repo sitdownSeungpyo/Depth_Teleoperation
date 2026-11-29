@@ -120,6 +120,8 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
       if (!kv.second.IsSequence() || kv.second.size() != 2)
         throw std::runtime_error("config: robot.joint_limits." + name + " must be [lo, hi]");
       const std::pair<double, double> v{kv.second[0].as<double>(), kv.second[1].as<double>()};
+      if (v.first > v.second)
+        throw std::runtime_error("config: robot.joint_limits." + name + ": lo > hi");
       if (!lim.count(name)) order.push_back(name);
       lim[name] = v;
       ik_lim[name] = v;
@@ -129,8 +131,9 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
     const std::string name = kv.first.as<std::string>();
     if (!kv.second.IsSequence() || kv.second.size() != 2)
       throw std::runtime_error("config: filter.mechanical_limits." + name + " must be [lo, hi]");
-    std::pair<double, double> soft{kv.second[0].as<double>() * factor,
-                                   kv.second[1].as<double>() * factor};
+    const double lo = kv.second[0].as<double>(), hi = kv.second[1].as<double>();
+    if (lo > hi) throw std::runtime_error("config: filter.mechanical_limits." + name + ": lo > hi");
+    std::pair<double, double> soft{lo * factor, hi * factor};
     if (const auto it = ik_lim.find(name); it != ik_lim.end())
       soft = {std::max(it->second.first, soft.first), std::min(it->second.second, soft.second)};
     if (soft.first > soft.second)

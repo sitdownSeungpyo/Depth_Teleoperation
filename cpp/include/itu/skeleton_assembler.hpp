@@ -13,8 +13,7 @@
 //               TemporalMedianFilter -> SegmentConsistencyGate ->
 //               BoneLengthStabilizer (each when enabled). With everything
 //               disabled this is MediaPipeBodyBackend's non-world path
-//               (tracker/body_backend.py: 3x3 median, no temporal filters)
-//               except that body_backend.py still deprojects the rounded pixel.
+//               (tracker/body_backend.py: 3x3 median, no temporal filters).
 //   World3DHip  MediaPipe world landmarks: copied (the sidecar's lift already
 //               applied the visibility gating).
 //   Camera3DModel  HMR2: copied; its neck is a model joint and is kept.

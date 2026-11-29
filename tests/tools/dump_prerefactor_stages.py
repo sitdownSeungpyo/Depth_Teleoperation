@@ -264,6 +264,7 @@ def run_scenario(
 
     safety.start()
     records: list[dict[str, Any]] = []
+    last_filtered: JointCommand | None = None
     for i, frame in enumerate(frames):
         clock.t = frame.timestamp
         n_sent_before = len(publisher.sent)
@@ -312,6 +313,14 @@ def run_scenario(
                 joint_targets = retarget_full_upper_body(
                     aligned, robot, calibration,
                     decouple_pitch_elbow=decouple_pitch_elbow,
+                    # POST-FREEZE behaviour update (hw-safety F1/F2): the
+                    # decomposition is continuous with the last filtered command
+                    # (output_gain divided out), as TeleopStep._retarget_prev.
+                    prev=None if last_filtered is None else {
+                        j: v / output_gain.get(j, 1.0)
+                        for j, v in last_filtered.positions.items()
+                        if output_gain.get(j, 1.0) != 0.0
+                    },
                 )
             except SingularConfigurationError as exc:
                 log.warning("retarget skipped frame: %s", exc)
@@ -326,6 +335,7 @@ def run_scenario(
                 }
 
             cmd = filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
+            last_filtered = cmd
             safety.update(cmd, mean_confidence=frame.mean_confidence())
             safety.watchdog_tick()
             stage = "cmd"

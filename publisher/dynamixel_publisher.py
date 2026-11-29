@@ -59,10 +59,44 @@ class ServoSpec:
     model: str  # "MX-64", "MX-28", "XL430"
 
 
+@dataclass(frozen=True)
+class JointDirection:
+    """Model joint angle -> servo angle for one joint (applied after the safety
+    layer, before the unit conversion):
+
+        servo_rad = sign * clamp(model_rad, min_rad, max_rad) + zero_offset_rad
+
+    and the inverse for Present Position feedback. ``sign`` is +1 or -1. The
+    values must come from a bench test of the real robot (direction of each
+    servo for a positive model angle, servo angle at the model zero pose)."""
+
+    sign: float = 1.0
+    zero_offset_rad: float = 0.0
+    min_rad: float = -math.pi
+    max_rad: float = math.pi
+
+    def __post_init__(self) -> None:
+        if self.sign not in (1.0, -1.0):
+            raise ValueError(f"JointDirection.sign must be +1 or -1, got {self.sign!r}")
+        if not (math.isfinite(self.zero_offset_rad) and math.isfinite(self.min_rad)
+                and math.isfinite(self.max_rad) and self.min_rad <= self.max_rad):
+            raise ValueError(f"invalid JointDirection {self!r}")
+
+    def to_servo(self, model_rad: float) -> float:
+        return self.sign * min(max(model_rad, self.min_rad), self.max_rad) + self.zero_offset_rad
+
+    def to_model(self, servo_rad: float) -> float:
+        return self.sign * (servo_rad - self.zero_offset_rad)
+
+
 class DynamixelPublisher(InterpolatingPublisherBase):
     """Position-control publisher over Dynamixel SDK.
 
     `servos` 는 joint name (예: 'r_shoulder_pitch') → ServoSpec 매핑.
+    ``directions`` (required): joint -> :class:`JointDirection` for EVERY servo
+    joint (ValueError otherwise). ``directions_validated`` False (the shipped
+    placeholder) logs a loud warning at start: the identity table has not been
+    checked against the real robot.
     """
 
     def __init__(
@@ -73,11 +107,21 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         rate_hz: int = 100,
         protocol: float = 2.0,
         torque_on_start: bool = True,
+        *,
+        directions: dict[str, JointDirection],
+        directions_validated: bool = False,
     ) -> None:
         super().__init__(rate_hz=rate_hz)
+        missing = sorted(j for j in servos if j not in directions)
+        if missing:
+            raise ValueError(
+                "dynamixel joint direction table missing servo joint(s): " + ", ".join(missing)
+            )
         self._port = port
         self._baud = baud
         self._servos = servos
+        self._directions = dict(directions)
+        self._directions_validated = bool(directions_validated)
         self._protocol = protocol
         self._torque_on_start = torque_on_start
         self._port_handler: Any = None
@@ -128,6 +172,13 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                     log.info("torque enabled: %s id=%d model=%s", joint, spec.id, spec.model)
 
     def start(self) -> None:
+        if not self._directions_validated:
+            log.warning(
+                "!!! DYNAMIXEL joint direction table not bench-validated "
+                "(publisher.dynamixel.joint_directions, validated: false): servo "
+                "signs / zero offsets are PLACEHOLDERS — joints may move the wrong "
+                "way. Bench-test every joint before running teleop. !!!"
+            )
         self._open()
         super().start()
 
@@ -200,7 +251,7 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                     if not reader.isAvailable(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION):
                         return self._feedback_error("no data from %s (id=%d)", joint, spec.id)
                     raw = reader.getData(spec.id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION)
-                    out[joint] = dxl_unit_to_angle_rad(raw)
+                    out[joint] = self._directions[joint].to_model(dxl_unit_to_angle_rad(raw))
                 return out
             except Exception as exc:  # noqa: BLE001 - any bus error == no feedback
                 return self._feedback_error("%s: %s", type(exc).__name__, exc)
@@ -219,7 +270,7 @@ class DynamixelPublisher(InterpolatingPublisherBase):
             spec = self._servos.get(joint)
             if spec is None:
                 continue
-            unit = angle_rad_to_dxl_unit(target_rad)
+            unit = angle_rad_to_dxl_unit(self._directions[joint].to_servo(target_rad))
             param = [
                 unit & 0xFF,
                 (unit >> 8) & 0xFF,
@@ -240,3 +291,20 @@ def build_servos_from_config(servos_cfg: dict[str, Any]) -> dict[str, ServoSpec]
         joint: ServoSpec(id=int(spec["id"]), model=str(spec["model"]))
         for joint, spec in servos_cfg.items()
     }
+
+
+def build_directions_from_config(
+    directions_cfg: dict[str, Any] | None,
+) -> dict[str, JointDirection]:
+    """YAML ``joint_directions`` ({joint: {sign, zero_offset_rad, min_rad,
+    max_rad}}) -> JointDirection map (missing table -> {} -> the publisher
+    refuses to start)."""
+    out: dict[str, JointDirection] = {}
+    for joint, spec in (directions_cfg or {}).items():
+        out[str(joint)] = JointDirection(
+            sign=float(spec["sign"]),
+            zero_offset_rad=float(spec.get("zero_offset_rad", 0.0)),
+            min_rad=float(spec["min_rad"]),
+            max_rad=float(spec["max_rad"]),
+        )
+    return out

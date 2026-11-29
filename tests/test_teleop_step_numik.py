@@ -119,13 +119,13 @@ def _with_kp(f: SkeletonFrame, name: str, value: Any) -> SkeletonFrame:
 
 
 def test_mode_validation_and_default_is_analytic(cfg: dict[str, Any]) -> None:
-    assert TeleopStep(cfg, SpySafety()).mode == "analytic"  # type: ignore[arg-type]
+    assert TeleopStep(cfg, SpySafety(), publisher_kind="mock").mode == "analytic"  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        TeleopStep(cfg, SpySafety(), mode="nope")  # type: ignore[arg-type]
+        TeleopStep(cfg, SpySafety(), mode="nope", publisher_kind="mock")  # type: ignore[arg-type]
     c = copy.deepcopy(cfg)
     del c["robot"]
     with pytest.raises(KeyError):
-        TeleopStep(c, SpySafety(), mode="numik")  # type: ignore[arg-type]
+        TeleopStep(c, SpySafety(), mode="numik", publisher_kind="mock")  # type: ignore[arg-type]
 
 
 def test_warm_start_seed_is_last_filtered_command(
@@ -138,7 +138,7 @@ def test_warm_start_seed_is_last_filtered_command(
         for n, a in zip(arm.ik.joint_names, arm.ik.qadr)
     }
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=rec)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=rec, publisher_kind="mock")  # type: ignore[arg-type]
     g = _gravity(cfg)
     last: dict[str, float] | None = None
     raw_ne_filtered = False
@@ -169,7 +169,7 @@ def test_nan_keypoint_is_nan_hold_before_the_solver_and_recovers(
 ) -> None:
     rec = RecordingModel(RobotModel(dict(cfg["robot"])))
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=rec)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=rec, publisher_kind="mock")  # type: ignore[arg-type]
     g = _gravity(cfg)
     for k in range(5):
         assert step.on_frame(frames[k], now=k * DT, gravity_up=g).stage == "cmd"
@@ -195,7 +195,7 @@ def test_nan_keypoint_is_nan_hold_before_the_solver_and_recovers(
 def test_nonfinite_ik_output_is_nan_hold(cfg: dict[str, Any], frames: list[SkeletonFrame]) -> None:
     fake = FakeModel(lambda side: {f"{side[0]}_elbow_joint": math.nan})
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=fake)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=fake, publisher_kind="mock")  # type: ignore[arg-type]
     res = step.on_frame(frames[0], now=0.0, gravity_up=_gravity(cfg))
     assert res.stage == "nan_hold" and fake.calls == 2
     assert spy.calls == [("note_alive",)] and step._last_filtered is None
@@ -207,13 +207,13 @@ def test_degenerate_arms_are_skipped_then_no_arms(
     # One arm degenerate (None): the other still commands.
     fake = FakeModel(lambda side: None if side == "left" else {"r_elbow_joint": 0.5})
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=fake)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=DT, mode="numik", robot_model=fake, publisher_kind="mock")  # type: ignore[arg-type]
     res = step.on_frame(frames[0], now=0.0, gravity_up=_gravity(cfg))
     assert res.stage == "cmd" and set(res.raw_targets) == {"r_elbow"}
     # Both degenerate: no_arms, NOT usable (the D8 timer keeps counting).
     fake2 = FakeModel(None)
     spy2 = SpySafety()
-    step2 = TeleopStep(cfg, spy2, cycle_dt=DT, mode="numik", robot_model=fake2)  # type: ignore[arg-type]
+    step2 = TeleopStep(cfg, spy2, cycle_dt=DT, mode="numik", robot_model=fake2, publisher_kind="mock")  # type: ignore[arg-type]
     step2.start(0.25)
     res = step2.on_frame(frames[0], now=0.5, gravity_up=_gravity(cfg))
     assert res.stage == "no_arms" and res.filtered is None
@@ -248,7 +248,7 @@ def test_sustained_arm_occlusion_ramps_and_estops_via_d8(
 ) -> None:
     """F1: torso tracked but no arm for 3.5 s -> conf-0 from 66.7 ms, ramp, E-stop at 3 s."""
     safety, pub, vclock = _real_safety(cfg)
-    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik")
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", publisher_kind="mock")
     g = _gravity(cfg)
     safety.start()
     step.start(0.0)
@@ -296,7 +296,7 @@ def test_one_arm_then_loss_ramps_both_arms(cfg: dict[str, Any], frames: list[Ske
 
     fake = FakeModel(answer)
     safety, pub, vclock = _real_safety(cfg)
-    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", robot_model=fake)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", robot_model=fake, publisher_kind="mock")  # type: ignore[arg-type]
     g = _gravity(cfg)
     safety.start()
     try:
@@ -305,7 +305,11 @@ def test_one_arm_then_loss_ramps_both_arms(cfg: dict[str, Any], frames: list[Ske
             vclock.t = k * DT
             res = step.on_frame(frames[k], now=vclock.t, gravity_up=g)
             assert res.stage == "cmd"
-        assert set(res.filtered.positions) == {"r_shoulder_pitch", "r_elbow"}  # last cmd: right only
+        # last IK result: right only; the filter HOLDS the missing left arm at its
+        # last value (it no longer drops it from the command)
+        assert set(res.raw_targets) == {"r_shoulder_pitch", "r_elbow"}
+        assert set(res.filtered.positions) == {"r_shoulder_pitch", "r_elbow",
+                                               "l_shoulder_pitch", "l_elbow"}
         held = step._last_filtered.positions
         assert set(held) == {"r_shoulder_pitch", "r_elbow", "l_shoulder_pitch", "l_elbow"}
         t = 14 * DT
@@ -324,7 +328,7 @@ def test_one_arm_then_loss_ramps_both_arms(cfg: dict[str, Any], frames: list[Ske
 def test_mode_a_hold_pose_is_union_of_filtered(cfg: dict[str, Any]) -> None:
     """F2, Mode A: same bookkeeping (analytic retarget can drop a failed arm)."""
     spy = SpySafety()
-    step = TeleopStep(cfg, spy, cycle_dt=DT)  # type: ignore[arg-type]
+    step = TeleopStep(cfg, spy, cycle_dt=DT, publisher_kind="mock")  # type: ignore[arg-type]
     step._remember_filtered(JointCommand(1.0, {"r_elbow": 0.1, "l_elbow": 0.2}, source_frame_ts=1.0))
     step._remember_filtered(JointCommand(1.1, {"r_elbow": 0.3}, source_frame_ts=1.1))
     step._last_usable_t = 1.1
@@ -337,7 +341,7 @@ def test_ik_nonconvergence_is_best_effort_and_finite(
 ) -> None:
     c = copy.deepcopy(cfg)
     c["robot"]["ik"] = {**c["robot"]["ik"], "max_iters": 1, "pos_tol": 1e-12}
-    step = TeleopStep(c, SpySafety(), cycle_dt=DT, mode="numik")  # type: ignore[arg-type]
+    step = TeleopStep(c, SpySafety(), cycle_dt=DT, mode="numik", publisher_kind="mock")  # type: ignore[arg-type]
     lim = step._rm.joint_limits
     for k, f in enumerate(frames[:10]):
         res = step.on_frame(f, now=k * DT, gravity_up=_gravity(c))
@@ -374,7 +378,7 @@ def test_safety_layer_receives_only_finite_commands(cfg: dict[str, Any]) -> None
         config=replace(build_safety_config(cfg, DT, False), watchdog_thread=False),
         clock=vclock.now,
     )
-    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik")
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", publisher_kind="mock")
     data = replay_io.load_replay(E2E / "fixtures" / "nan_frame.jsonl")
     g = _gravity(cfg)
     for it in data.items:

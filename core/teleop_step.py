@@ -140,11 +140,39 @@ def build_safety_config(
     )
 
 
+# Hardware publishers drive the UBP: its joint names / directions are the ubp
+# table (models/ubp.xml / ubp.urdf). Pinned, not configurable.
+HARDWARE_ROBOT_MODEL = "ubp"
+
+
+_ARM_POINTS = tuple(
+    f"{side}_{n}" for side in ("left", "right")
+    for n in ("shoulder", "elbow", "wrist", "hand_middle_mcp", "hand_index_mcp", "hand_pinky_mcp")
+)
+
+
+def _without_rejected_arm_points(aligned: AlignedFrame, frame: SkeletonFrame) -> AlignedFrame:
+    """Mode A: an arm / hand keypoint the tracker rejected (confidence 0) is
+    removed before retargeting even when it carries stale non-zero coordinates
+    (replay / IPC) — its arm or hand is then omitted (held by the filter)."""
+    # Only FINITE stale points: a non-finite one still makes the frame nan_hold
+    # (same order as Mode N: finiteness first, D8 unchanged).
+    drop = [
+        n for n in _ARM_POINTS
+        if n in aligned.keypoints
+        and frame.confidence.get(n, 1.0) <= 0.0
+        and bool(np.all(np.isfinite(aligned.keypoints[n])))
+    ]
+    if not drop:
+        return aligned
+    kp = {k: v for k, v in aligned.keypoints.items() if k not in drop}
+    return AlignedFrame(keypoints=kp, rotation=aligned.rotation, rpy=aligned.rpy)
+
+
 def publisher_model_name(cfg: dict[str, Any], publisher_kind: str) -> str | None:
     """Robot model (file stem / kinematics table name) a publisher drives, or
     None for ``mock`` (drives nothing). mujoco / pybullet: their model file;
-    any other kind is hardware (dynamixel, udp, ...): the declared joint
-    convention ``retarget.robot.kinematics`` (default ``ubp``)."""
+    every other kind is hardware (dynamixel, udp, ...): HARDWARE_ROBOT_MODEL."""
     if publisher_kind == "mock":
         return None
     p_cfg = cfg.get("publisher", {}) or {}
@@ -152,25 +180,36 @@ def publisher_model_name(cfg: dict[str, Any], publisher_kind: str) -> str | None
         return Path(str((p_cfg.get("mujoco") or {}).get("model_path", "./models/ubp.xml"))).stem
     if publisher_kind == "pybullet":
         return Path(str((p_cfg.get("pybullet") or {}).get("urdf_path", "./models/ubp.urdf"))).stem
-    return str(((cfg.get("retarget") or {}).get("robot") or {}).get("kinematics", "ubp"))
+    return HARDWARE_ROBOT_MODEL
 
 
-def check_numik_publisher(cfg: dict[str, Any], publisher_kind: str) -> None:
-    """Mode N emits joint values in the convention of ``robot.model_path``. Refuse
-    (ValueError) a publisher that drives a different model — e.g. config/ubp.yaml
-    pairs the upperbody_sim IK model with a ubp publisher: sending upperbody_sim
-    pitch/roll/yaw values to UBP joints of the same name would move the real
-    arms in different directions."""
+def check_publisher_model(cfg: dict[str, Any], publisher_kind: str, mode: str) -> None:
+    """Refuse (ValueError) to drive a publisher whose robot is not the model the
+    command is computed for: Mode A = ``retarget.robot.kinematics``, Mode N =
+    ``robot.model_path``. E.g. config/ubp.yaml pairs the upperbody_sim IK model
+    with ubp publishers: upperbody_sim pitch/roll/yaw values sent to UBP joints
+    of the same name would move the real arms in other directions. Hardware
+    kinds are pinned to HARDWARE_ROBOT_MODEL in both modes."""
     target = publisher_model_name(cfg, publisher_kind)
     if target is None:
         return
-    ik_model = Path(str(cfg["robot"]["model_path"])).stem
-    if ik_model != target:
+    if mode == "numik":
+        model, what = Path(str(cfg["robot"]["model_path"])).stem, "Mode N IK model (robot.model_path)"
+    else:
+        model = str(((cfg.get("retarget") or {}).get("robot") or {}).get("kinematics", "ubp"))
+        what = "Mode A kinematics (retarget.robot.kinematics)"
+    if model != target:
         raise ValueError(
-            f"Mode N IK model {ik_model!r} (robot.model_path) does not match the "
-            f"{publisher_kind!r} publisher's robot {target!r}; refusing to send its joint "
-            "values (point robot.model_path at the publisher's model)"
+            f"{what} {model!r} does not match the {publisher_kind!r} publisher's robot "
+            f"{target!r}; refusing to send its joint values (Mode N: set robot.model_path, "
+            "the arms' body/joint names and robot.operator_to_robot_R for that robot; "
+            "Mode A: retarget.robot.kinematics)"
         )
+
+
+def check_numik_publisher(cfg: dict[str, Any], publisher_kind: str) -> None:
+    """Mode N form of :func:`check_publisher_model`."""
+    check_publisher_model(cfg, publisher_kind, "numik")
 
 
 Stage = Literal[
@@ -224,8 +263,9 @@ class TeleopStep:
     finite input: on non-convergence it returns its last iterate clamped to the
     joint limits (core/numik.py), which is forwarded like any other result.
     ``robot_model`` (tests) replaces the one built from ``cfg["robot"]``.
-    ``publisher_kind``: Mode N refuses (ValueError) a publisher whose robot is
-    not the IK model (:func:`check_numik_publisher`); ``mock`` drives nothing.
+    ``publisher_kind`` (required): a publisher whose robot is not the model the
+    command is computed for is refused (ValueError, :func:`check_publisher_model`);
+    ``mock`` drives nothing.
     """
 
     def __init__(
@@ -235,12 +275,12 @@ class TeleopStep:
         cycle_dt: float | None = None,
         mode: Literal["analytic", "numik"] = "analytic",
         robot_model: Any = None,
-        publisher_kind: str = "mock",
+        *,
+        publisher_kind: str,
     ) -> None:
         if mode not in ("analytic", "numik"):
             raise ValueError(f"mode must be 'analytic' or 'numik', got {mode!r}")
-        if mode == "numik":
-            check_numik_publisher(cfg, publisher_kind)
+        check_publisher_model(cfg, publisher_kind, mode)
         self.mode = mode
         self._cfg = cfg
         self._safety = safety
@@ -319,6 +359,20 @@ class TeleopStep:
             if deadline > now:
                 return deadline
         return None
+
+    def _retarget_prev(self) -> dict[str, float] | None:
+        """Last filtered command in retarget units (output_gain divided out) — the
+        continuity reference of the decomposition (branch / wrap / singularity
+        blends). None before the first command."""
+        last = self._last_filtered
+        if last is None:
+            return None
+        out: dict[str, float] = {}
+        for j, v in last.positions.items():
+            g = self._output_gain.get(j, 1.0)
+            if g != 0.0:
+                out[j] = v / g
+        return out
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
         """D8 hold pose = per-joint UNION of every filtered command so far (latest
@@ -415,8 +469,9 @@ class TeleopStep:
 
         try:
             joint_targets = retarget_full_upper_body(
-                aligned, self._robot, self.calibration,
+                _without_rejected_arm_points(aligned, frame), self._robot, self.calibration,
                 decouple_pitch_elbow=self._decouple_pitch_elbow,
+                prev=self._retarget_prev(),
             )
         except SingularConfigurationError as exc:
             log.warning("retarget skipped frame: %s", exc)

@@ -196,6 +196,13 @@ def align_to_torso(
     body_up: NDArray[np.float64] | None = None
     if gravity_up is None or _usable(frame, "head"):
         head = frame.keypoints["head"].astype(np.float64)
+        for name in ("left_hip", "right_hip"):
+            if (
+                name in frame.keypoints
+                and frame.confidence.get(name, 0.0) > 0.0
+                and not np.all(np.isfinite(np.asarray(frame.keypoints[name], dtype=np.float64)))
+            ):
+                raise AlignmentError(f"non-finite keypoint with confidence > 0: {name}")
         hips_present = all(
             name in frame.keypoints
             and frame.confidence.get(name, 0.0) > 0.0

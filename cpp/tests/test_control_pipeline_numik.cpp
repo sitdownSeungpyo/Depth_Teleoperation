@@ -289,7 +289,9 @@ TEST(ControlPipelineNumik, OneArmThenLossHoldsBothArms) {
     ASSERT_EQ(r.stage, Stage::Cmd);
     if (k == 9) left_last = r.filtered->positions;
   }
-  ASSERT_EQ(r.filtered->positions.count("l_elbow"), 0u);  // last cmd: right arm only
+  // last IK result: right arm only; the filter HOLDS the left arm at its last value
+  ASSERT_EQ(r.raw->count("l_elbow"), 0u);
+  ASSERT_EQ(r.filtered->positions.at("l_elbow"), left_last.at("l_elbow"));
   ASSERT_TRUE(pipe.on_source_timeout(14 * dt + 0.07));
   const JointMap& held = spy.updates.back().positions;
   EXPECT_EQ(spy.confs.back(), 0.0);
@@ -466,4 +468,17 @@ TEST(NumikPublisherGuard, RefusesPublisherWhoseRobotIsNotTheIkModel) {
   opt.ik_solver = &rm;
   opt.publisher_kind = "dynamixel";
   EXPECT_THROW(run_lockstep_replay(cfg, data, opt), std::runtime_error);
+}
+
+
+// hw-safety F5: the Mode A table is pinned to the publisher's robot as well.
+TEST(NumikPublisherGuard, ModeAKinematicsMustMatchThePublisherRobot) {
+  const YAML::Node cfg = load_config(kRepo + "/config/ubp.yaml");
+  for (const char* kind : {"pybullet", "mujoco", "dynamixel", "udp", "mock"})
+    EXPECT_NO_THROW(check_publisher_model(cfg, kind, "analytic")) << kind;
+  YAML::Node sim = YAML::Clone(cfg);
+  sim["retarget"]["robot"]["kinematics"] = "upperbody_sim";
+  for (const char* kind : {"pybullet", "mujoco", "dynamixel", "udp"})
+    EXPECT_THROW(check_publisher_model(sim, kind, "analytic"), std::runtime_error) << kind;
+  EXPECT_NO_THROW(check_publisher_model(sim, "mock", "analytic"));
 }

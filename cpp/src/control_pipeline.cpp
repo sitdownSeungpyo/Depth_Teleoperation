@@ -438,9 +438,36 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     }
   }
 
+  // Continuity reference: last filtered command, output_gain divided out
+  // (TeleopStep._retarget_prev).
+  std::optional<JointMap> prev;
+  if (last_filtered_) {
+    prev.emplace();
+    for (const auto& [j, v] : last_filtered_->positions) {
+      double g = 1.0;
+      if (auto it = cfg_.output_gain.find(j); it != cfg_.output_gain.end()) g = it->second;
+      if (g != 0.0) (*prev)[j] = v / g;
+    }
+  }
+  // Rejected (confidence 0) but FINITE arm / hand keypoints with stale
+  // coordinates are dropped before retargeting (_without_rejected_arm_points).
+  AlignedFrame for_retarget = aligned;
+  for (const char* side : {"left", "right"}) {
+    for (const char* n : {"_shoulder", "_elbow", "_wrist", "_hand_middle_mcp", "_hand_index_mcp",
+                          "_hand_pinky_mcp"}) {
+      const std::string name = std::string(side) + n;
+      const auto c = frame.confidence.find(name);
+      const auto k = for_retarget.keypoints.find(name);
+      if (c != frame.confidence.end() && c->second <= 0.0 && k != for_retarget.keypoints.end() &&
+          k->second.allFinite())
+        for_retarget.keypoints.erase(k);
+    }
+  }
+
   JointMap targets;
   try {
-    targets = retarget_full_upper_body(aligned, cfg_.robot, *calibration_, cfg_.decouple_pitch_elbow);
+    targets = retarget_full_upper_body(for_retarget, cfg_.robot, *calibration_,
+                                       cfg_.decouple_pitch_elbow, prev ? &*prev : nullptr);
   } catch (const SingularConfigurationError& e) {
     log_message(LogLevel::Warn, std::string("retarget skipped frame: ") + e.what());
     safety_->note_alive();
@@ -497,23 +524,35 @@ std::optional<std::string> publisher_model_name(const YAML::Node& cfg_in,
     return path_stem(scalar_or(cfg["publisher"], "mujoco", "model_path", "./models/ubp.xml"));
   if (publisher_kind == "pybullet")
     return path_stem(scalar_or(cfg["publisher"], "pybullet", "urdf_path", "./models/ubp.urdf"));
-  return scalar_or(cfg["retarget"], "robot", "kinematics", "ubp");
+  return std::string(kHardwareRobotModel);  // hardware kinds: pinned
 }
 
-void check_numik_publisher(const YAML::Node& cfg_in, const std::string& publisher_kind) {
+void check_publisher_model(const YAML::Node& cfg_in, const std::string& publisher_kind,
+                           const std::string& mode) {
   const auto target = publisher_model_name(cfg_in, publisher_kind);
   if (!target) return;
   const YAML::Node& cfg = cfg_in;
-  const YAML::Node robot = cfg["robot"];
-  if (!robot.IsDefined() || !robot.IsMap() || !robot["model_path"].IsDefined())
-    throw std::runtime_error("config: missing key robot.model_path");
-  const std::string ik_model = path_stem(robot["model_path"].as<std::string>());
-  if (ik_model != *target)
-    throw std::runtime_error("config: Mode N IK model '" + ik_model +
-                             "' (robot.model_path) does not match the '" + publisher_kind +
-                             "' publisher's robot '" + *target +
-                             "'; refusing to send its joint values (point robot.model_path at "
-                             "the publisher's model)");
+  std::string model, what;
+  if (mode == "numik") {
+    const YAML::Node robot = cfg["robot"];
+    if (!robot.IsDefined() || !robot.IsMap() || !robot["model_path"].IsDefined())
+      throw std::runtime_error("config: missing key robot.model_path");
+    model = path_stem(robot["model_path"].as<std::string>());
+    what = "Mode N IK model (robot.model_path)";
+  } else {
+    model = scalar_or(cfg["retarget"], "robot", "kinematics", "ubp");
+    what = "Mode A kinematics (retarget.robot.kinematics)";
+  }
+  if (model != *target)
+    throw std::runtime_error("config: " + what + " '" + model + "' does not match the '" +
+                             publisher_kind + "' publisher's robot '" + *target +
+                             "'; refusing to send its joint values (Mode N: set robot.model_path, "
+                             "the arms' body/joint names and robot.operator_to_robot_R for that "
+                             "robot; Mode A: retarget.robot.kinematics)");
+}
+
+void check_numik_publisher(const YAML::Node& cfg, const std::string& publisher_kind) {
+  check_publisher_model(cfg, publisher_kind, "numik");
 }
 
 // Mode N (mirror of TeleopStep._numik_frame).
