@@ -104,10 +104,15 @@ CROP_DEFAULT_FRAC = 0.35
 CROP_SIZE_HYST = 0.15
 
 # Orientation outlier gate (per side, wall clock from timestamp_ms): a hand whose
-# palm frame (landmarks 0 / 5 / 17, wrist-relative, camera axes) turned faster
-# than ORI_MAX_RATE_RAD_S since the last ACCEPTED hand is replaced by that last
-# accepted hand ("held") -- at most ORI_CONFIRM frames in a row, then the new
-# orientation is accepted as real. Reference dropped after ORI_RESET_MS.
+# palm frame (landmarks 0 / 5 / 17, wrist-relative, camera axes) differs from the
+# last ACCEPTED hand by more than ORI_MAX_RATE_RAD_S x the frame step (time since
+# the previous detect() call) is replaced by that last accepted hand ("held") --
+# at most ORI_CONFIRM frames in a row, then the new orientation is accepted as
+# real. Reference dropped after ORI_RESET_MS. The allowance is per frame step,
+# not per time since the last accepted hand: a held hand is re-emitted as the
+# current orientation, so widening the gate with every held frame opened it
+# (>= pi after 4 frames at 25 fps) exactly during MediaPipe's palm-flip
+# sequences (wt_sofie: alternating ~2.5 rad flips accepted on the 2nd-3rd frame).
 ORI_MAX_RATE_RAD_S = 24.0  # ~0.8 rad/frame at 30 fps; real wrist rotation stays < 10 rad/s
 ORI_CONFIRM = 3
 ORI_RESET_MS = 200
@@ -348,6 +353,7 @@ class MediaPipeHandBackend(HandBackend):
         # side -> (last accepted HandDetection, its rotation or None, timestamp_ms)
         self._last: dict[str, tuple[HandDetection, NDArray[np.float64] | None, int]] = {}
         self._pending: dict[str, int] = {}
+        self._prev_call_ts: int | None = None  # timestamp_ms of the previous _temporal call
         # palm-orientation smoothing per side: (filter, last output, its timestamp)
         self._ori_filters: dict[str, tuple[_OrientationFilter, HandDetection, int]] = {}
         self.smooth = True
@@ -359,6 +365,7 @@ class MediaPipeHandBackend(HandBackend):
         orientation filters, crop sizes): a new operator was acquired."""
         self._last.clear()
         self._pending.clear()
+        self._prev_call_ts = None
         self._ori_filters.clear()
         self._crop_size.clear()
 
@@ -543,6 +550,7 @@ class MediaPipeHandBackend(HandBackend):
     ) -> list[HandDetection]:
         """Orientation outlier gate + dropout bridge (class docstring)."""
         out: list[HandDetection] = []
+        prev_ts, self._prev_call_ts = self._prev_call_ts, ts
         for side in sorted(sides | set(dets)):
             last = self._last.get(side)
             if last is not None and ts - last[2] > ORI_RESET_MS:
@@ -557,7 +565,8 @@ class MediaPipeHandBackend(HandBackend):
                 continue
             rot = hand_rotation(det.landmarks)
             if last is not None and rot is not None and last[1] is not None:
-                dt = max(ts - last[2], 1) / 1000.0
+                # frame step, not time since the last accepted hand (ORI_* comment)
+                dt = max(ts - (last[2] if prev_ts is None else prev_ts), 1) / 1000.0
                 if (rotation_angle(last[1], rot) > ORI_MAX_RATE_RAD_S * dt
                         and self._pending.get(side, 0) < ORI_CONFIRM):
                     self._pending[side] = self._pending.get(side, 0) + 1

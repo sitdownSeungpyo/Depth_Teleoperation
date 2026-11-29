@@ -207,6 +207,23 @@ def test_orientation_flip_is_held_then_confirmed() -> None:
     assert be.stats["ori_held"] == 4
 
 
+def test_orientation_gate_allowance_is_per_frame_step_not_since_last_accepted() -> None:
+    # 25 fps: a 2.5 rad flip exceeds 24 rad/s x 40 ms. With the allowance measured
+    # since the last ACCEPTED hand it grew with every held frame (2.88 rad after
+    # 120 ms) and let the flip through on its 3rd frame (wt_sofie palm flips).
+    be = MediaPipeHandBackend("unused.task")
+    srcs = [be._temporal({"left": _det("left", _rz(a))}, {"left"}, 40 * k)[0].source
+            for k, a in enumerate([0.0, 2.5, 2.5, 2.5, 2.5])]
+    assert srcs == ["", "held", "held", "held", ""]  # held ORI_CONFIRM frames, then accepted
+    # same after a dropout bridged for 2 frames: the flip is still a one-frame jump
+    be2 = MediaPipeHandBackend("unused.task")
+    be2._temporal({"left": _det("left", np.eye(3))}, {"left"}, 0)
+    assert [d.source for d in be2._temporal({}, {"left"}, 40)] == ["held"]
+    assert [d.source for d in be2._temporal({}, {"left"}, 80)] == ["held"]
+    (d,) = be2._temporal({"left": _det("left", _rz(2.5))}, {"left"}, 120)
+    assert d.source == "held"
+
+
 def test_real_rotation_is_never_held() -> None:
     be = MediaPipeHandBackend("unused.task")
     for k in range(30):  # 0.25 rad/frame at 30 fps = 7.5 rad/s, below the 24 rad/s gate
