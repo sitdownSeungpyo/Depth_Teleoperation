@@ -67,6 +67,14 @@ mock tracker), and the Dynamixel SDK / PyBullet / MuJoCo-viewer publishers (§3)
 
 ## 3. Remaining work (next steps)
 
+**Operator decisions (approved 2026-11-29, `docs/APP_LOOP_AND_IPC.md` D10):**
+- D8 source loss: the robot ramps on its own toward `safe_pose` (0 rad) for up to
+  3 s, then E-stop("source lost"); usable frames within 3 s resume teleop without a
+  reset. Clear the 0 rad path before bench/canary runs.
+- Software E-stop = hold last pose, torque on. It is not a safety function: a
+  hardware E-stop / STO is required in every cell, separately from this software.
+
+
 1. Remaining publishers: Dynamixel SDK driver (gated `ITU_BUILD_DYNAMIXEL`),
    PyBullet, MuJoCo GLFW viewer.
 2. **Device layer**: librealsense2 capture (color/depth/IMU + deproject) + OpenCV
@@ -656,10 +664,17 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   start. `solve_arm` still overrides the elbow with its flex-angle seed (unchanged).
 - Stages: `cmd`; `nan_hold` = a non-finite shoulder/elbow/wrist keypoint of either
   arm (checked **before** the solver: MuJoCo never sees NaN; the target-step limiter
-  state is not touched) or a non-finite IK result; `retarget_err` = no arm solvable
-  (keypoint absent, all-zero = sim_teleop `_valid`, or a degenerate direction →
-  `solve_arm` None); `align_err` / `no_body` as Mode A. D8 unchanged (`retarget_err`
-  usable, `nan_hold` not). **IK failure:** core/numik.py has no failure signal — on
+  state is not touched) or a non-finite IK result; `no_arms` = torso aligned but no arm
+  solvable (keypoint absent, all-zero = sim_teleop `_valid`, or a degenerate direction →
+  `solve_arm` None); `align_err` / `no_body` as Mode A. `no_arms` is **NOT usable**
+  (hw-safety F1: as `retarget_err` it refreshed `last_usable_t`, so a long arm occlusion
+  held the pose forever and auto-resumed); `nan_hold` is not usable either.
+  **D8 hold pose (F2, both modes):** `last_filtered` is the per-joint union of every
+  filtered command (`TeleopStep._remember_filtered` / `ControlPipeline::remember_filtered`),
+  so an arm missing from the last cmd still gets conf-0 updates and ramps to safe_pose.
+  F3 (doc only): `velocity_violation_factor: 50` in `config/filter.yaml` (ubp) and
+  `loose_visibility.yaml` effectively disables the filter's velocity-violation drop
+  (400 rad/s); see `docs/APP_LOOP_AND_IPC.md` §5.5. **IK failure:** core/numik.py has no failure signal — on
   non-convergence it returns the last DLS iterate clamped to the joint limits (finite
   for finite input); Mode N forwards it like any result (pinned by
   `test_ik_nonconvergence_is_best_effort_and_finite`, max_iters=1).
@@ -677,8 +692,10 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   as the SDK — 3.9.0 here). Max differences seen: ≤ 1.44e-15 (arm_circle, tpose,
   hands_wave), ≤ 1.13e-12 (others), mean_conf exact; never byte-identical (DLS linear
   solve: LAPACK vs Eigen).
-- Tests: `tests/test_teleop_step_numik.py`; `ControlPipelineNumik.*` (fake solver, no
-  MuJoCo) and `RobotModelSeed.*` (real model, ITU_HAVE_NUMIK) in
+- Tests: `tests/test_teleop_step_numik.py` (incl. sustained occlusion → conf-0 / ramp /
+  E-stop at 3 s, one-arm-then-loss → both arms at safe_pose, Mode A union);
+  `ControlPipelineNumik.*` (fake solver, no MuJoCo; same F1/F2 cases, one on the real
+  SafetyLayer) and `RobotModelSeed.*` (real model, ITU_HAVE_NUMIK) in
   `tests/test_control_pipeline_numik.cpp`.
 - Not done: Mode N in `AppRunner` / `itu_teleop` (live), hand/wrist/neck joints (the
   IK drives 4 joints per arm only; the other safe_pose joints are never commanded in

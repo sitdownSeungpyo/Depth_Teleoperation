@@ -166,6 +166,23 @@ class IpcFaults : public ::testing::Test {
     return out;
   }
 
+  // Load-tolerant collection: frames until `done(frames)` holds or `timeout_s` passes
+  // (a fixed window under-counts when the box is busy, e.g. a parallel build).
+  std::vector<itu::FrameItem> collect_until(
+      const std::function<bool(const std::vector<itu::FrameItem>&)>& done,
+      double timeout_s = kCollectTimeoutS) {
+    std::vector<itu::FrameItem> out;
+    const double end = now_s() + timeout_s;
+    while (!done(out) && now_s() < end) {
+      if (auto f = src_->next_frame(0.02)) out.push_back(std::move(*f));
+    }
+    return out;
+  }
+  std::vector<itu::FrameItem> collect_n(std::size_t n, double timeout_s = kCollectTimeoutS) {
+    return collect_until([n](const auto& v) { return v.size() >= n; }, timeout_s);
+  }
+  static constexpr double kCollectTimeoutS = 15.0;
+
   // Lost + handler once + the process (both pids) gone.
   void expect_session_loss(IpcFrameSource& s, const std::string& reason_part, double timeout_s) {
     ASSERT_TRUE(s.wait_state(SourceState::Lost, timeout_s))
@@ -190,7 +207,8 @@ TEST_F(IpcFaults, HappyPathDeliversSkeletonsAndShutsDownInOrder) {
   EXPECT_EQ(s.session_id(), 1u);
   EXPECT_NE(s.hello_pid(), 0u);
   const double t0 = now_s();
-  const auto frames = collect(1.0);
+  const auto frames = collect_until(
+      [&](const auto& v) { return v.size() >= 20 && s.stats().heartbeats_rx > 3; });
   ASSERT_GE(frames.size(), 20u);
   std::uint64_t prev = 0;
   for (const auto& f : frames) {
@@ -269,7 +287,7 @@ TEST_F(IpcFaults, NoHeartbeatTimeoutBeforeReady) {
                  [](IpcSourceConfig& c) { c.heartbeat_timeout_s = 0.5; });
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
   EXPECT_EQ(losses_.size(), 0u);
-  EXPECT_GE(collect(0.5).size(), 5u);
+  EXPECT_GE(collect_n(5).size(), 5u);
 }
 
 TEST_F(IpcFaults, ExitDuringLoadIsSessionLoss) {
@@ -280,25 +298,25 @@ TEST_F(IpcFaults, ExitDuringLoadIsSessionLoss) {
 TEST_F(IpcFaults, FatalErrorIsSessionLoss) {
   auto& s = make({"error_after=10"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  expect_session_loss(s, "fatal ERROR injected", 5.0);
+  expect_session_loss(s, "fatal ERROR injected", 15.0);
 }
 
 TEST_F(IpcFaults, BadMagicIsSessionLoss) {
   auto& s = make({"bad_magic_after=10"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  expect_session_loss(s, "bad_magic", 5.0);
+  expect_session_loss(s, "bad_magic", 15.0);
 }
 
 TEST_F(IpcFaults, SeqGapIsSessionLoss) {
   auto& s = make({"seq_gap_after=10"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  expect_session_loss(s, "seq_gap", 5.0);
+  expect_session_loss(s, "seq_gap", 15.0);
 }
 
 TEST_F(IpcFaults, NoBodyResultsAreUnusableFramesNotSessionLoss) {
   auto& s = make({"no_body_after=5"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  const auto frames = collect(1.0);
+  const auto frames = collect_n(15);
   ASSERT_GE(frames.size(), 15u);
   EXPECT_TRUE(frames.back().no_body);
   EXPECT_EQ(s.state(), SourceState::Ready);
@@ -309,7 +327,7 @@ TEST_F(IpcFaults, NoBodyResultsAreUnusableFramesNotSessionLoss) {
 TEST_F(IpcFaults, NonFatalErrorResultsAreUnusableFramesNotSessionLoss) {
   auto& s = make({"result_error_after=5"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  const auto frames = collect(1.0);
+  const auto frames = collect_n(15);
   ASSERT_GE(frames.size(), 15u);
   EXPECT_TRUE(frames.back().no_body);
   EXPECT_EQ(s.state(), SourceState::Ready);
@@ -321,7 +339,9 @@ TEST_F(IpcFaults, NonFatalErrorResultsAreUnusableFramesNotSessionLoss) {
 TEST_F(IpcFaults, NanKeypointsGetConfidenceZero) {
   auto& s = make({"nan_after=5"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  const auto frames = collect(1.0);
+  const double t_ready = now_s();
+  const auto frames = collect_n(15);
+  const double elapsed = now_s() - t_ready;
   ASSERT_GE(frames.size(), 15u);
   const auto& f = frames.back();
   ASSERT_FALSE(f.no_body);
@@ -331,7 +351,9 @@ TEST_F(IpcFaults, NanKeypointsGetConfidenceZero) {
   EXPECT_GT(s.stats().nonfinite_keypoints, 0u);
   EXPECT_EQ(losses_.size(), 0u);
   EXPECT_GE(log_.count(LogLevel::Warn, "non-finite keypoint 'left_wrist'"), 1);
-  EXPECT_LE(log_.count(LogLevel::Warn, "non-finite keypoint"), 2) << "rate-limited to 1/s";
+  // Rate-limited to 1/s: at most 1 + ceil(elapsed) warnings (2 for the usual ~0.5 s).
+  EXPECT_LE(log_.count(LogLevel::Warn, "non-finite keypoint"), 1 + static_cast<int>(std::ceil(elapsed)))
+      << "rate-limited to 1/s over " << elapsed << " s";
 }
 
 TEST_F(IpcFaults, BadTokenIsRejectedAsConfigErrorWithoutEstop) {
@@ -409,7 +431,7 @@ TEST_F(IpcFaults, StrayClientsDoNotBlockTheRealSidecar) {
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
   EXPECT_GE(s.stats().rejected_hellos, 2u);
   EXPECT_EQ(losses_.size(), 0u);
-  EXPECT_GE(collect(0.5).size(), 5u);
+  EXPECT_GE(collect_n(5).size(), 5u);
   closesocket(silent);
   closesocket(junk);
 }
@@ -418,7 +440,9 @@ TEST_F(IpcFaults, StrayClientsDoNotBlockTheRealSidecar) {
 TEST_F(IpcFaults, SlowSidecarResultsAreStaleAndDiscarded) {
   auto& s = make({"slow_ms=150"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  const auto frames = collect(2.5);
+  const auto frames = collect_until([&](const auto& v) {
+    return !v.empty() || (s.stats().stale >= 8 && log_.count(LogLevel::Warn, "sidecar too slow") >= 1);
+  });
   EXPECT_EQ(frames.size(), 0u) << "every result is older than max_result_age_s = 0.1 s";
   const auto st = s.stats();
   EXPECT_GE(st.stale, 8u);
@@ -431,7 +455,8 @@ TEST_F(IpcFaults, SlowSidecarResultsAreStaleAndDiscarded) {
 TEST_F(IpcFaults, StaleAfterNStopsDelivery) {
   auto& s = make({"stale_after=10"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
-  const auto frames = collect(2.0);
+  auto frames = collect_until([&](const auto&) { return s.stats().stale >= 3; });
+  for (auto& f : collect(0.2)) frames.push_back(std::move(f));
   EXPECT_GE(frames.size(), 8u);
   EXPECT_LE(frames.size(), 10u);
   EXPECT_GE(s.stats().stale, 3u);
@@ -460,11 +485,11 @@ TEST_F(IpcFaults, CreditsNeverLeakUnderAFloodWithDroppedResults) {
     while (now_s() < next) std::this_thread::yield();
   }
   // Flood over: every sent FRAME gets exactly one RESULT and in_flight returns to 0.
-  EXPECT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 2.0)) << s.stats().in_flight;
+  EXPECT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 10.0)) << s.stats().in_flight;
   EXPECT_TRUE(wait_for([&] {
     const auto st = s.stats();
     return st.results == st.frames_sent;
-  }, 2.0));
+  }, 10.0));
   drain.store(false);
   consumer.join();
   const auto st = s.stats();
@@ -490,7 +515,7 @@ TEST_F(IpcFaults, CaptureToTxIsDropOldestWhenOutOfCredit) {
     ASSERT_TRUE(s.submit_frame(8, 6, std::vector<std::uint8_t>(8 * 6 * 3, 1)));
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  ASSERT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 2.0));
+  ASSERT_TRUE(wait_for([&] { return s.stats().in_flight == 0; }, 10.0));
   const auto st = s.stats();
   EXPECT_GT(st.drop_tx, 30u) << "frames replaced while waiting for the one credit";
   EXPECT_EQ(st.frames_sent + st.drop_tx, 50u);
@@ -502,7 +527,7 @@ TEST_F(IpcFaults, RespawnOnlyWhenRequestedAfterLoss) {
   auto& s = make({"crash_after=10"});
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0));
   s.request_respawn();  // Ready: no-op
-  expect_session_loss(s, "sidecar", 5.0);
+  expect_session_loss(s, "sidecar", 15.0);
   const auto old_spawn = s.sidecar_pid(), old_hello = s.hello_pid();
   EXPECT_EQ(s.session_id(), 1u);
   s.request_respawn();
@@ -511,7 +536,7 @@ TEST_F(IpcFaults, RespawnOnlyWhenRequestedAfterLoss) {
   EXPECT_NE(s.sidecar_pid(), old_spawn);
   EXPECT_TRUE(process_gone(old_spawn));
   EXPECT_TRUE(process_gone(old_hello));
-  EXPECT_GE(collect(0.2).size(), 2u);
+  EXPECT_GE(collect_n(2).size(), 2u);
   EXPECT_EQ(s.stats().sessions, 2u);
 }
 
@@ -535,7 +560,7 @@ TEST_F(IpcFaults, LostIsPublishedAtTheLossAndAResetDuringCleanupIsQueued) {
   EXPECT_TRUE(process_gone(old_spawn));
   EXPECT_TRUE(process_gone(old_hello));
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
-  EXPECT_GE(collect(0.3).size(), 3u);
+  EXPECT_GE(collect_n(3).size(), 3u);
 }
 
 // N1 (trust boundary): a RESULT template with an absurd confidence and an
@@ -563,7 +588,7 @@ TEST_F(IpcFaults, AbsurdConfidenceAndCoordinatesAreSanitised) {
   }
   auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, path.string()); });
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
-  const auto frames = collect(1.0);
+  const auto frames = collect_n(15);
   ASSERT_GE(frames.size(), 15u);
   for (const auto& fi : frames) {
     ASSERT_FALSE(fi.no_body);
@@ -793,7 +818,7 @@ TEST_F(IpcFaults, Pixel2DWithoutDepthIsNoBody) {
   const std::string tpl = write_templates("nodepth", {pixel2d_result()});
   auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, tpl); });
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
-  const auto frames = collect(1.0);
+  const auto frames = collect_n(10);
   ASSERT_GE(frames.size(), 10u);
   for (const auto& f : frames) EXPECT_TRUE(f.no_body);
   EXPECT_GE(s.stats().no_depth, frames.size());
@@ -813,7 +838,7 @@ TEST_F(IpcFaults, Pixel2DWithDepthIsLiftedAndAssembled) {
   });
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
   std::vector<itu::FrameItem> frames;
-  const double end = now_s() + 1.5;
+  const double end = now_s() + kCollectTimeoutS;
   while (now_s() < end && frames.size() < 15) {
     auto d = std::make_shared<itu::DepthImage>();
     d->width = 8;
@@ -850,7 +875,7 @@ TEST_F(IpcFaults, World3DHipIsAssembled) {
   const std::string tpl = write_templates("world", {r});
   auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, tpl); });
   ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
-  const auto frames = collect(0.6);
+  const auto frames = collect_n(5);
   ASSERT_GE(frames.size(), 5u);
   for (const auto& f : frames) {
     ASSERT_FALSE(f.no_body);
@@ -901,7 +926,7 @@ TEST_F(IpcApp, HappyPathReachesTheCmdStage) {
   auto runner = make_runner({}, /*with_hotkey=*/false);
   runner->start();
   ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
-  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 30; }, 5.0)) << cmds_.load();
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 30; }, 15.0)) << cmds_.load();
   EXPECT_FALSE(runner->safety().estopped());
   const auto spawn = ipc_->sidecar_pid(), hello = ipc_->hello_pid();
   runner->stop();
@@ -916,9 +941,9 @@ TEST_F(IpcApp, SessionLossLatchesEstopAndOnlyAnOperatorResetRespawns) {
   runner->start();
   ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
   push("deadman", true);
-  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 10; }, 5.0));
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= 10; }, 15.0));
   // Session 1 crashes -> E-stop latched at once, Lost, no respawn on its own.
-  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 5.0));
+  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 15.0));
   EXPECT_EQ(estops(""), 1);
   ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 3.0));
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -947,7 +972,7 @@ TEST_F(IpcApp, SessionLossLatchesEstopAndOnlyAnOperatorResetRespawns) {
   ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
   const int before = cmds_.load();
   push("deadman", true);
-  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= before + 10; }, 5.0));
+  ASSERT_TRUE(wait_for([&] { return cmds_.load() >= before + 10; }, 15.0));
   EXPECT_FALSE(runner->safety().estopped());
   runner->stop();
   EXPECT_TRUE(process_gone(ipc_->hello_pid()));
@@ -957,7 +982,7 @@ TEST_F(IpcApp, HangLatchesEstopViaTheHeartbeatWatchdog) {
   auto runner = make_runner({"hang_after=20"}, /*with_hotkey=*/false, 60.0);
   runner->start();
   ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
-  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 5.0));
+  ASSERT_TRUE(wait_for([&] { return runner->safety().estopped(); }, 15.0));
   EXPECT_EQ(estops("heartbeat timeout"), 1);
   ASSERT_TRUE(ipc_->wait_state(SourceState::Lost, 3.0));
   EXPECT_TRUE(wait_for([&] { return process_gone(ipc_->hello_pid()); }, 3.0));

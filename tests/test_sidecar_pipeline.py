@@ -299,14 +299,14 @@ def test_real_engine_load_failure_sends_fatal_error_and_exits_5(tmp_path: Path) 
     ls = socket.socket()
     ls.bind(("127.0.0.1", 0))
     ls.listen(1)
-    ls.settimeout(20)
+    ls.settimeout(60)  # = the C++ READY deadline (§4.6); a load under CPU load is slow
     cmd = [sys.executable, "-m", "itu_sidecar", "--port", str(ls.getsockname()[1]),
            "--config", str(cfg), "--engine", "mediapipe"]
     proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=dict(os.environ, ITU_SIDECAR_TOKEN=TOKEN),
                             stderr=subprocess.PIPE)
     try:
         conn, _ = ls.accept()
-        conn.settimeout(20)
+        conn.settimeout(60)
 
         def exact(n: int) -> bytes:
             buf = b""
@@ -339,7 +339,7 @@ def test_real_engine_load_failure_sends_fatal_error_and_exits_5(tmp_path: Path) 
             if m.msg_type == T.BYE:
                 break
         assert T.ERROR in seen and T.READY not in seen
-        assert proc.wait(timeout=20) == 5
+        assert proc.wait(timeout=60) == 5
         conn.close()
     finally:
         ls.close()

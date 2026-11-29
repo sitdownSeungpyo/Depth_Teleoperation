@@ -25,8 +25,9 @@ Labels used throughout:
 | D5 | **Python reference = new `cpp/tools/e2e/run_reference.py`**, which calls a `core/teleop_step.py` extracted from `app/main.py::run` (main.py then calls the same code). It does not call `app/main.py` directly. Two tests prove the extraction preserves behaviour: (a) `TeleopStep` matches a **per-stage golden dumped from the pre-refactor code**, and (b) `tests/test_e2e_mock.py` stays green for `main.run`. | `MockTracker` re-stamps frames with `perf_counter`, and `main.run` builds SafetyLayer with the real clock and a watchdog thread. Neither can be made deterministic. |
 | D6 | **One composition mode per app.** `itu_replay` and `itu_teleop` implement **Mode A = analytic** (mirrors `app/main.py`: smoother → align → calib → analytic retarget → gain → filter → safety → publisher). **Mode N = numik** (mirrors `sim_teleop.py --ik numeric` **plus safety**) is a later, separate phase. | `sim_teleop.py` has no SafetyLayer, so it cannot be the reference for a safety-gated C++ output. |
 | D7 | **IPC v1 transport = localhost TCP (127.0.0.1), one connection, length-prefixed frames, images inline (raw RGB8).** C++ is the server and spawns and supervises the sidecar. Shared-memory image ring is v1.1, used only if measured copy cost > 2 ms p95. | Copying a 0.92 MB frame takes ≤ ~1 ms [E], against a 33 ms frame period. TCP detects a crashed peer for free (EOF/RST), needs only the Python stdlib, and has the least Win32 code. |
-| D8 | **Source loss is handled by the control loop, not only by the watchdog. One rule (§5.5):** if no *usable* frame (frame missing, `no_body`, `align_err`, or `nan_hold`) arrives for ≥ `source_timeout_s`, call `safety.update(last_filtered, conf=0)`, which runs the existing grace+ramp. If that lasts ≥ `source_estop_s`, call `trigger_estop("source lost")`. **A sidecar session loss (crash, hang, protocol error) latches E-stop immediately.** There is no auto-respawn in v1: the sidecar respawns on operator reset. The independent watchdog thread still catches a control-thread stall. **Back-ported to Python `app/main.py`** (P4.2) so that reference == production. | Today, if frames stop, `app/main.py` blocks inside `tracker.stream()` and the watchdog E-stops after about 133 ms. That works, but the slow, staged shutdown (ramp to safe pose) never runs, and a source dropout cannot be told apart from a control-loop stall. Latching on session loss means a new sidecar session cannot resume motion without the deadman being released and pressed again (reset is refused while held). |
+| D8 | **Source loss is handled by the control loop, not only by the watchdog. One rule (§5.5):** if no *usable* frame (frame missing, `no_body`, `align_err`, `nan_hold`, or Mode N `no_arms`) arrives for ≥ `source_timeout_s`, call `safety.update(last_filtered, conf=0)`, which runs the existing grace+ramp. If that lasts ≥ `source_estop_s`, call `trigger_estop("source lost")`. **A sidecar session loss (crash, hang, protocol error) latches E-stop immediately.** There is no auto-respawn in v1: the sidecar respawns on operator reset. The independent watchdog thread still catches a control-thread stall. **Back-ported to Python `app/main.py`** (P4.2) so that reference == production. | Today, if frames stop, `app/main.py` blocks inside `tracker.stream()` and the watchdog E-stops after about 133 ms. That works, but the slow, staged shutdown (ramp to safe pose) never runs, and a source dropout cannot be told apart from a control-loop stall. Latching on session loss means a new sidecar session cannot resume motion without the deadman being released and pressed again (reset is refused while held). |
 | D9 | **RTMPose ONNX in-process (`ITU_BUILD_RTMPOSE`) is deferred.** It is an optimisation that comes after IPC v1 is measured. Its exit criteria are in §4.12. | A GPU or driver fault inside the control process takes down the watchdog thread along with it. The sidecar is still needed for hands and HMR2 either way. |
+| D10 | **Operator-approved 2026-11-29:** (a) the D8 behaviour stands as designed — on source loss the robot moves autonomously toward `safe_pose` (0 rad) for up to `source_estop_s` = 3 s, then latches E-stop("source lost"); if usable frames return within 3 s, teleop resumes automatically with no reset. (b) The software E-stop holds the last sent pose with torque on (`on_estop` = torque-hold); it is **not** a safety function and does **not** replace a hardware E-stop / STO, which the cell must provide separately. | Accepted by the project owner after review; deployment checklists (P6 bench / canary) must keep a hardware E-stop in the loop and clear the 0 rad ramp path of obstacles. |
 
 Path: **P4.1 → P4.5** (all hardware-free, GPU-free), with **P4.6** (record.py fix,
 needs a camera) off the critical path → **P5.1 → P5.7** (all hardware-free except P5.6
@@ -507,7 +508,7 @@ shutdown: C BYE → S drains (≤ 500 ms) → S BYE → close → C waits proces
 | READY deadline | 60 s from spawn | spawn → READY **only**; it covers interpreter start, accept, HELLO and model load | model load is "~10s" for MediaPipe [V app/record.py:87]. Torch import and HMR2/HaMeR load are 모름, measure in P5.7. Before READY no heartbeat timeout applies, because a GPU model load can block the GIL for seconds |
 | heartbeat interval | 200 ms | both directions, from HELLO_ACK | 5 heartbeats per second, cheap (~150 B) |
 | heartbeat timeout | 1000 ms (5 missed) | **after READY only** | detects a hung interpreter or GIL lock; sits above GC/compile hiccups [E] |
-| C→S heartbeat loss (sidecar side) | 2 s → sidecar exits | after HELLO_ACK | orphan protection |
+| C→S heartbeat loss (sidecar side) | 2 s → sidecar exits | after HELLO_ACK, **except during model load** (the window restarts when load returns) | orphan protection. Not during load for the same reason C++ applies no heartbeat timeout before READY: a GIL-holding load leaves C++ heartbeats unread, so silence cannot be judged (a load under CPU load took > 2 s and the sidecar exited 4 before sending ERROR `load_failed`). C++ dying during load still shows up as EOF, and the Job object / READY deadline bound it |
 | result staleness | config `ipc.max_result_age_s`, **provisional default 0.100 s** (3 × frame_dt). Older results are discarded and counted (`ipc.stale`) | after READY | keeps old observations out of control. **Finalised after P5.7** from the measured capture→RESULT p95 |
 
 ### 4.7 Backpressure (drop-oldest everywhere)
@@ -638,7 +639,7 @@ Pinned down while implementing P5.2 (code: `cpp/src/ipc_frame_source.cpp`,
   `reset_estop()` refuses (deadman held); the new session comes up with the E-stop still
   latched.
 - **Sidecar threads**: sends from rx / heartbeat / inference are serialised by one lock
-  (no separate TxThread); the C→S heartbeat-loss exit (2 s) counts any message from C++.
+  (no separate TxThread); the C→S heartbeat-loss exit (2 s) counts any message from C++ and is suspended while `engine.load()` runs (incl. the ERROR `load_failed` + BYE that follow a failed load).
 - **C++ sends** have `SO_SNDTIMEO` = 0.5 s: a peer that stops reading turns into a session
   loss instead of blocking the tx thread (and the heartbeat sends behind it).
 
@@ -799,8 +800,14 @@ source_estop_s   = 3.0 s                          # config safety.source_estop_s
                    # validation: both finite and > 0, source_estop_s >= source_timeout_s, else config error
 usable frame     = a frame whose on_frame stage ∈ {Calib, Cmd, RetargetErr}
                    (RetargetErr = one singular frame; same as Python today, not a tracking loss)
-unusable         = no frame at all, NoBody, AlignErr, NanHold
-state: last_usable_t (init = time of start), last_filtered (latest Cmd output; None until first Cmd)
+unusable         = no frame at all, NoBody, AlignErr, NanHold, NoArms (Mode N only: torso
+                   aligned but zero solvable arms — keypoints absent/all-zero or degenerate;
+                   NOT usable, so a sustained arm occlusion ramps and E-stops instead of
+                   holding the pose forever and auto-resuming)
+state: last_usable_t (init = time of start),
+       last_filtered = per-joint UNION of every Cmd output so far (latest value per joint;
+                       a joint is never dropped, so an arm missing from the last Cmd still
+                       ramps to safe_pose); None until the first Cmd. Both modes.
 
 on_frame(f, now):
     if f is None (no_body):  safety.note_alive(); return NoBody            # main.py:413-416 parity
@@ -815,7 +822,9 @@ on_frame(f, now):
                (forwarding the filter's held command with this frame's confidence would refresh
                liveness and reset the tracking-loss state, so a persistent NaN source would
                never ramp or E-stop)
-    Cmd:       safety.update(cmd, mean_conf); last_filtered = cmd; last_usable_t = now
+    NoArms:    (Mode N) safety.note_alive(); return NoArms                 # last_usable_t NOT updated
+    Cmd:       safety.update(cmd, mean_conf); last_filtered = union(last_filtered, cmd);
+               last_usable_t = now
 
 on_source_timeout(now):                 # called on every tick (lockstep) / every control wake-up (live)
     if now − last_usable_t < source_timeout_s: return None                # not timed out
@@ -824,6 +833,14 @@ on_source_timeout(now):                 # called on every tick (lockstep) / ever
     if now − last_usable_t ≥ source_estop_s: safety.trigger_estop("source lost")
     return SourceLost
 ```
+
+Filter note (F3, documentation only): the joint filter drops a joint's update when
+`|target − prev| > max_velocity_rad_s · dt · velocity_violation_factor`. `config/filter.yaml`
+(hence `ubp.yaml`) and `loose_visibility.yaml` set `velocity_violation_factor: 50`, which
+with `max_velocity_rad_s: 8` allows 400 rad/s (13 rad per 33 ms frame) — larger than any
+joint range, so that check is effectively **disabled** there; only `default.yaml` (5.0)
+keeps it. The per-step velocity clamp and the safety slew limiter still bound the output.
+Defaults are unchanged.
 
 Consequences that the fixtures assert, identically in `run_reference.py` and C++:
 

@@ -15,7 +15,8 @@ Threads:
     the TCP buffer never backs up while inference holds the GIL.
   * heartbeat (`_hb_main`): HEARTBEAT every heartbeat_ms (from HELLO_ACK); exits
     the session when no message came from C++ for PEER_TIMEOUT_S = 2 s (orphan
-    protection, §4.6).
+    protection, §4.6). Not applied during engine.load(): the window starts when
+    load returns (mirrors C++, which applies no heartbeat timeout before READY).
   * caller (`run`): load, READY, then the inference loop (inbox -> engine -> RESULT).
 
 Sends from all three threads are serialised by one lock (each message is
@@ -164,6 +165,10 @@ class Session:
         self.last_infer_ms: float | None = None
         self._last_peer = time.monotonic()
         self._suppress_hb = False
+        # True during engine.load() (and its ERROR + BYE on failure): no peer-silence exit
+        # then. A load may hold the GIL for seconds, so C++ heartbeats sit unread in the
+        # socket and "silence" cannot be judged; C++ dying still shows up as EOF (§4.6).
+        self._loading = False
         self._threads: list[threading.Thread] = []
         self._infer_idle = threading.Event()  # set while no inference is in progress
         self._infer_idle.set()
@@ -260,7 +265,7 @@ class Session:
         while not self.stop.wait(self.heartbeat_s):
             if self.hung.is_set():
                 return
-            if time.monotonic() - self._last_peer > PEER_TIMEOUT_S:
+            if not self._loading and time.monotonic() - self._last_peer > PEER_TIMEOUT_S:
                 self._fail(EXIT_PEER_TIMEOUT, f"no message from C++ for {PEER_TIMEOUT_S} s")
                 return
             if self._suppress_hb:
@@ -387,6 +392,7 @@ class Session:
             self._close()
             return EXIT_LOST
         self._suppress_hb = not self.hooks.heartbeats_during_load
+        self._loading = True
         self._start_thread(self._hb_main, "itu-sidecar-hb")
         self._start_thread(self._rx_main, "itu-sidecar-rx")
         try:
@@ -405,6 +411,8 @@ class Session:
             self._close()
             return self.exit_code
         self._suppress_hb = False
+        self._last_peer = time.monotonic()  # the 2 s window restarts after load
+        self._loading = False
         if self.hooks.before_ready(self):
             self.state = "ready"
             self.send(T.READY, ready)

@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -318,6 +319,58 @@ def test_nan_no_body_and_error_results(server: Server) -> None:
 def test_exit_during_load(server: Server) -> None:
     _handshake(server, "exit_during_load")
     assert server.wait_exit() == 1
+
+
+def test_slow_load_with_silent_peer_still_sends_ready_then_peer_timeout_applies(
+    server: Server,
+) -> None:
+    # A model load longer than PEER_TIMEOUT_S (2 s) while C++ sends nothing (a GIL-holding
+    # load leaves C++ heartbeats unread, so the sidecar cannot judge C++ silence then):
+    # the sidecar must not exit 4 during load. Orphan protection resumes after load.
+    _handshake(server, "load_ms=2600")
+    server.recv_until(T.READY, timeout=10.0)
+    t0 = time.monotonic()
+    assert server.wait_exit(timeout=10.0) == 4
+    assert 1.5 <= time.monotonic() - t0 <= 3.5
+
+
+def test_slow_load_failure_sends_fatal_error_and_bye_and_exits_5() -> None:
+    # Regression: under CPU load a failing real-engine load took > 2 s; the peer-silence
+    # rule fired mid-load, shut the socket and ERROR load_failed was never sent (exit 4).
+    from itu_sidecar.connection import EXIT_LOAD_FAILED, Session
+
+    class SlowFailingEngine:
+        body_backend, hand_backend, body_kind = "mediapipe", "none", "world3d_hip"
+
+        def load(self) -> dict:
+            time.sleep(2.6)
+            raise FileNotFoundError("missing.task")
+
+        def infer(self, frame: object) -> dict:
+            raise AssertionError("no inference after a failed load")
+
+    s = Server()
+    try:
+        session = Session("127.0.0.1", s.port, TOKEN, SlowFailingEngine())
+        out: list[int] = []
+        th = threading.Thread(target=lambda: out.append(session.run()), daemon=True)
+        th.start()
+        s.accept()
+        assert s.recv().msg_type == T.HELLO
+        s.ack()  # then silent: no C->S heartbeats during the load
+        seen = []
+        while True:
+            m = s.recv()
+            seen.append(m.msg_type)
+            if m.msg_type == T.ERROR:
+                assert m.body["code"] == "load_failed" and m.body["fatal"] is True
+            if m.msg_type == T.BYE:
+                break
+        assert T.ERROR in seen and T.READY not in seen
+        th.join(timeout=10.0)
+        assert out == [EXIT_LOAD_FAILED]
+    finally:
+        s.close()
 
 
 def test_usage_errors_exit_2(tmp_path: Path) -> None:
