@@ -113,7 +113,10 @@ void SafetyLayer::trigger_estop(const std::string& reason) {
   {
     std::lock_guard<std::mutex> lk(mtx_);
     was_estopped = estopped_.exchange(true);
-    if (!was_estopped) estop_reason_ = reason;
+    if (!was_estopped) {
+      estop_reason_ = reason;
+      estop_time_ = clock_();
+    }
     // Every reason is kept while latched (a later fault must block a
     // reason-gated reset); each distinct one once.
     if (std::find(estop_reasons_.begin(), estop_reasons_.end(), reason) == estop_reasons_.end()) {
@@ -144,10 +147,14 @@ SafetyLayer::DebugState SafetyLayer::debug_state() const {
   return d;
 }
 
-bool SafetyLayer::reset_estop() { return reset_estop_impl(nullptr); }
+bool SafetyLayer::reset_estop() { return reset_estop_impl(nullptr, nullptr); }
+
+bool SafetyLayer::reset_estop_pressed_at(double press_t) {
+  return reset_estop_impl(nullptr, &press_t);
+}
 
 bool SafetyLayer::reset_estop_if_reason(const std::string& reason) {
-  return reset_estop_impl(&reason);
+  return reset_estop_impl(&reason, nullptr);
 }
 
 std::string SafetyLayer::estop_reason() const {
@@ -160,33 +167,44 @@ std::vector<std::string> SafetyLayer::estop_reasons() const {
   return estop_reasons_;
 }
 
-bool SafetyLayer::reset_estop_impl(const std::string* only_reason) {
+std::optional<double> SafetyLayer::estop_latched_at() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return estop_time_;
+}
+
+bool SafetyLayer::reset_estop_impl(const std::string* only_reason, const double* press_t) {
+  std::string refused;  // logged after mtx_ is released
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!estopped_.load()) return true;
-    if (only_reason != nullptr) {
+    if (press_t != nullptr && estop_time_.has_value() && *press_t < *estop_time_) {
+      refused = "E-stop reset refused: the reset was pressed before this E-stop latched "
+                "(press it again)";
+    } else if (only_reason != nullptr) {
       bool only = true;
       std::string all;
       for (const auto& r : estop_reasons_) {
         if (r != *only_reason) only = false;
         all += (all.empty() ? "'" : ", '") + r + "'";
       }
-      if (!only || estop_reasons_.empty()) {
-        log_message(LogLevel::Warn, "E-stop reset refused: latched by " + all + ", only '" +
-                                        *only_reason +
-                                        "' may be cleared here (a real operator must reset it)");
-        return false;
-      }
+      if (!only || estop_reasons_.empty())
+        refused = "E-stop reset refused: latched by " + all + ", only '" + *only_reason +
+                  "' may be cleared here (a real operator must reset it)";
     }
-    if (deadman_held_locked()) {
-      log_message(LogLevel::Warn, "E-stop reset refused: release the deadman first");
-      return false;
+    if (refused.empty() && deadman_held_locked())
+      refused = "E-stop reset refused: release the deadman first";
+    if (refused.empty()) {
+      estopped_ = false;
+      estop_reason_.clear();
+      estop_reasons_.clear();
+      estop_time_.reset();
+      loss_ = LossState{};
+      last_update_ = clock_();
     }
-    estopped_ = false;
-    estop_reason_.clear();
-    estop_reasons_.clear();
-    loss_ = LossState{};
-    last_update_ = clock_();
+  }
+  if (!refused.empty()) {
+    log_message(LogLevel::Warn, refused);
+    return false;
   }
   log_message(LogLevel::Warn, "E-stop reset");
   return true;

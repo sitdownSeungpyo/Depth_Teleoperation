@@ -114,6 +114,20 @@ if(ITU_BUILD_APPS)
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_exit_code.cmake")
     set_tests_properties(app.hotkey_${bad}_exit2 PROPERTIES TIMEOUT 30)
   endforeach()
+  # Non-sim (udp to 127.0.0.1) hardware-safety gate: stale_s above the cap, and
+  # --hotkey-any-window -> exit 2, both refused before the console check.
+  add_test(NAME app.hotkey_nonsim_stale_exit2
+           COMMAND "${CMAKE_COMMAND}" -DEXE=$<TARGET_FILE:itu_replay> -DEXPECT=2 -DPUBLISHER=udp
+                   -DCONFIG=${CMAKE_CURRENT_SOURCE_DIR}/configs/hotkey_nonsim_stale.yaml
+                   -DREPLAY=${_itu_repo}/tests/fixtures/arm_circle.jsonl
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_exit_code.cmake")
+  add_test(NAME app.hotkey_nonsim_any_window_exit2
+           COMMAND "${CMAKE_COMMAND}" -DEXE=$<TARGET_FILE:itu_replay> -DEXPECT=2 -DPUBLISHER=udp
+                   -DANY_WINDOW=ON -DCONFIG=${_itu_repo}/config/default.yaml
+                   -DREPLAY=${_itu_repo}/tests/fixtures/arm_circle.jsonl
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_exit_code.cmake")
+  set_tests_properties(app.hotkey_nonsim_stale_exit2 app.hotkey_nonsim_any_window_exit2
+                       PROPERTIES TIMEOUT 30)
   if(ITU_BUILD_NUMIK)
     add_test(NAME app.realtime_mujoco
              COMMAND itu_replay --realtime --publisher mujoco --loop --duration 2

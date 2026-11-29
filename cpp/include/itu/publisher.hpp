@@ -23,6 +23,11 @@ class Publisher {
   // position servos, holding torque at the last commanded pose is safer than
   // going limp (a raised arm would drop under gravity). Must not throw for
   // control flow; exceptions are logged and swallowed by SafetyLayer.
+  // Threading: may be called from any thread (control, safety watchdog, IPC
+  // supervisor, the Win32 hotkey poll thread) and, during shutdown, concurrently
+  // with or AFTER stop() (SafetyLayer::stop stops the publisher before the
+  // hotkey; an estop key edge in between still latches). Implementations must
+  // tolerate that (no use of torn-down resources, no throw).
   virtual void on_estop() {}
 
   // True when the publisher can no longer send commands (e.g. its worker thread

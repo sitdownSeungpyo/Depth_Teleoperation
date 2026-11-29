@@ -1,0 +1,5 @@
+# ctest app.hotkey_nonsim_stale_exit2: default.yaml with hotkey_stale_s above the
+# non-sim cap (min(0.25 s, cycle_dt * watchdog_factor)).
+include: ../../../config/default.yaml
+safety:
+  hotkey_stale_s: 0.5

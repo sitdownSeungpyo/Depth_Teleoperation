@@ -199,6 +199,10 @@ void Win32HotkeyBackend::fail(const std::string& reason) {
 bool Win32HotkeyBackend::poll_once() {
   if (faulted_.load()) return false;
   try {
+    if (cfg_.remote_session && cfg_.remote_session()) {
+      fail("hotkey error: remote session");
+      return false;
+    }
     // E-stop first and regardless of focus (fail-safe direction).
     const bool estop = key_state_(estop_vk_);
     if (estop && !prev_estop_) {
@@ -222,18 +226,33 @@ bool Win32HotkeyBackend::poll_once() {
     } else {
       focus_lost_logged_ = false;
     }
-    const bool dm = focused && dm_raw;
-    const bool rs = focused && rs_raw;
-    if (!dm) deadman_armed_ = true;
-    if (dm && !deadman_armed_ && !unarmed_logged_) {
-      unarmed_logged_ = true;
-      log_message(LogLevel::Warn, "hotkey: deadman key already held at start: release it and "
-                                  "press it again");
+    const double now = clock_();
+    // Deadman arming: only a physical release SEEN WHILE FOCUSED arms it, and
+    // any loss of focus disarms it (a key held across a focus change, or held
+    // while unfocused at start, must be released and pressed again in focus).
+    if (!focused) {
+      deadman_armed_ = false;
+      unarmed_logged_ = false;
+    } else if (!dm_raw) {
+      deadman_armed_ = true;
     }
-    deadman_.store(dm && deadman_armed_);
-    if (rs && !prev_reset_) reset_edge_.store(true);
-    prev_reset_ = rs;
-    last_poll_.store(clock_());  // freshness only after a complete poll
+    if (focused && dm_raw && !deadman_armed_ && !unarmed_logged_) {
+      unarmed_logged_ = true;
+      log_message(LogLevel::Warn, "hotkey: deadman key held without a release seen in focus "
+                                  "(at start or across a focus change): release it and press "
+                                  "it again");
+    }
+    deadman_.store(focused && dm_raw && deadman_armed_);
+    // Reset edge: a raw key transition (released -> pressed) observed while
+    // focused; prev tracks the raw key, so regaining focus with it held is not
+    // an edge. Stamped with this poll's time (AppRunner discards stale edges).
+    if (focused && rs_raw && !prev_reset_) {
+      reset_released_t_.store(last_poll_.load());  // the previous poll saw it released
+      reset_pressed_t_.store(now);
+      reset_edge_.store(true);
+    }
+    prev_reset_ = rs_raw;
+    last_poll_.store(now);  // freshness only after a complete poll
     return true;
   } catch (const std::exception& e) {
     fail(std::string("hotkey error: ") + e.what());
@@ -299,18 +318,32 @@ Win32HotkeyBackend::KeyStateFn win32_key_state() {
   return [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
 }
 
-Win32HotkeyBackend::FocusFn win32_console_focus(bool require_foreground) {
+Win32HotkeyBackend::FocusFn win32_console_focus(bool require_foreground, bool exact) {
   if (!require_foreground) return [] { return true; };
-  return [] {
+  return [exact] {
     const HWND fg = GetForegroundWindow();
     const HWND con = GetConsoleWindow();
     if (fg == nullptr || con == nullptr) return false;
     if (fg == con) return true;
+    if (exact) return false;
     if (GetAncestor(con, GA_ROOTOWNER) == fg) return true;
     const HWND owner = GetWindow(con, GW_OWNER);
     return owner != nullptr && owner == fg;
   };
 }
+
+bool win32_console_is_conhost() {
+  const HWND con = GetConsoleWindow();
+  if (con == nullptr) return false;  // no console (detached / GUI parent)
+  if (!IsWindowVisible(con)) return false;  // ConPTY pseudo window is hidden
+  if (GetWindow(con, GW_OWNER) != nullptr) return false;  // owned by a terminal app
+  if (GetAncestor(con, GA_PARENT) != GetDesktopWindow()) return false;  // not top-level
+  char cls[64] = {};
+  if (GetClassNameA(con, cls, static_cast<int>(sizeof(cls))) == 0) return false;
+  return std::string(cls) == "ConsoleWindowClass";  // the classic conhost window class
+}
+
+bool win32_remote_session() { return GetSystemMetrics(SM_REMOTESESSION) != 0; }
 #endif
 
 }  // namespace itu

@@ -124,6 +124,21 @@ struct AppConfig {
   // calls human_hotkey()->poll_once().
   std::function<bool(int vk)> hotkey_key_state;
   std::function<bool()> hotkey_focus;
+  // Win32, NON-sim publishers only (hardware-safety gate), checked in the
+  // constructor (std::invalid_argument -> itu_replay exit 2):
+  //   * hotkey_any_window is refused;
+  //   * safety.hotkey_stale_s must be <= min(0.25 s, cycle_dt * watchdog_factor);
+  //   * a Remote Desktop session is refused (hotkey_remote_session, empty =
+  //     win32_remote_session());
+  //   * the console must be a classic conhost window, not a ConPTY pseudo
+  //     console such as Windows Terminal (hotkey_console_is_conhost, empty =
+  //     win32_console_is_conhost()).
+  // On Windows the REAL checks always run; these hooks can only ADD a refusal
+  // (refused if the real check OR the hook refuses), so tests may set them for
+  // non-sim publishers. The remote-session check (real || hook) is repeated on
+  // every hotkey poll: true later -> E-stop("hotkey error: remote session").
+  std::function<bool()> hotkey_console_is_conhost;
+  std::function<bool()> hotkey_remote_session;
   // Source session change (FrameSource::session_id(), IPC respawn): the
   // pipeline's smoother and filter are always reset; true also drops the
   // calibration so a new one is collected (default: carried over, logged).
@@ -154,6 +169,13 @@ struct AppHooks {
 // Sim publishers (mock, mujoco, pybullet): the implicit no-deadman default is
 // allowed for them only. Same set as build_safety_config's require_reference.
 bool is_sim_publisher(const std::string& kind);
+
+// Non-sim Win32 hotkey environment gate: the refusal reason, or nullopt when
+// accepted. Refused when the real check or the (optional) hook refuses:
+// remote = real_remote || hook_remote(); conhost = real_conhost && hook_conhost().
+std::optional<std::string> nonsim_hotkey_env_refusal(bool real_remote, bool real_conhost,
+                                                     const std::function<bool()>& hook_remote,
+                                                     const std::function<bool()>& hook_conhost);
 
 enum class StopReason { NotStopped, Requested, Duration, EndOfSource, ControlError };
 const char* to_string(StopReason r);

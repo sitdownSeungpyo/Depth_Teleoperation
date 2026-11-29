@@ -49,9 +49,15 @@
 //   reset, refused while the deadman is held; a human reset clears ANY latch and
 //   respawns a lost sidecar) with GetAsyncKeyState at safety.hotkey_poll_hz
 //   (200). Deadman and reset count only while this console is the foreground
-//   window (--hotkey-any-window: any window); estop always counts. Satisfies the
-//   deadman requirement of a non-sim publisher (no --allow-no-deadman needed);
-//   the replay's deadman/reset events are then ignored (rejected_events=N).
+//   window (--hotkey-any-window, sim only: any normal window); estop counts
+//   whatever normal window has the focus (not on the secure desktop / UAC /
+//   an elevated foreground window: every key reads up there, deadman too).
+//   Satisfies the deadman requirement of a non-sim publisher (no
+//   --allow-no-deadman needed); the replay's deadman/reset events are then
+//   ignored (rejected_events=N). Non-sim publishers additionally need a classic
+//   conhost console (not Windows Terminal / ConPTY: `conhost.exe itu_replay ...`),
+//   no Remote Desktop session, no --hotkey-any-window and
+//   safety.hotkey_stale_s <= min(0.25, cycle_dt * watchdog_factor); else exit 2.
 //   Hotkey stalled / key read error -> deadman released + E-stop latched.
 //   Default --hotkey scripted (the rules above). Bad key names -> exit 2.
 //

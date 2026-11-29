@@ -8,26 +8,42 @@
 // is safe under SafetyLayer's mutex).
 //
 // Semantics (Python core/safety.py PynputHotkey + app/main.py _poll_reset_key):
-//   * deadman = level: held while the key is down. It counts only after it was
-//     seen RELEASED at least once since start() (a key held or stuck at start
-//     must be released and pressed again; C++-only, Python has no such arming).
+//   * deadman = level: held while the key is down (and focused). It counts only
+//     after a physical RELEASE was seen while focused; losing focus disarms it.
+//     So a key held or stuck at start, held while unfocused, or held across a
+//     focus change must be released and pressed again in focus (C++-only,
+//     Python has no such arming).
 //   * estop   = press edge -> the estop handler ("estop hotkey") is called at
 //     once from the poll thread (SafetyLayer::trigger_estop, latched). The level
 //     is also reported by is_pressed(estop_key), and an edge is kept "unread"
 //     until is_pressed(estop_key) sees it, so a tap shorter than one control
 //     cycle still latches through SafetyLayer::update even without a handler.
-//   * reset   = press edge -> take_reset_edge() returns true once; AppRunner then
-//     calls SafetyLayer::reset_estop() (human: may clear ANY latch, refused while
-//     the deadman is held) and requests a respawn when the source is Lost. A
-//     reset held at start() is not an edge (release first).
+//   * reset   = a RAW key transition released -> pressed observed while focused
+//     (prev is tracked on the raw key: regaining focus with the key held, or a
+//     reset held at start(), is not an edge). take_reset_edge() returns the
+//     edge's poll time once; AppRunner discards edges older than 2 control
+//     cycles or older than the current latch, else calls
+//     SafetyLayer::reset_estop() (human: may clear ANY latch, refused while the
+//     deadman is held) and requests a respawn when the source is Lost.
 //
 // Focus (FocusFn): when it returns false, deadman and reset read RELEASED
 // (fail-closed: alt-tab away drops the deadman). The ESTOP key is read
-// regardless of focus (fail-safe direction: an E-stop is never ignored).
+// regardless of OUR focus, i.e. also while another normal desktop window has
+// the focus. It is NOT seen when the input desktop is not ours: secure desktop
+// (UAC prompt, Ctrl+Alt+Del, lock screen) or, per Windows UIPI, an elevated
+// foreground window when this process is not elevated. GetAsyncKeyState then
+// reads every key as up — estop is missed, but the deadman reads released too
+// (fail-closed: SafetyLayer holds; no motion without a deadman).
 // Production: win32_console_focus(require_foreground) — require_foreground
 // (default) = GetForegroundWindow() is this process's console window (or the
-// window owning it, e.g. a Windows Terminal tab); itu_replay --hotkey-any-window
-// passes false (keys count in any window).
+// window owning it); itu_replay --hotkey-any-window (sim publishers only)
+// passes false: deadman/reset then count whatever normal window has the focus.
+// Input injected by software (SendInput, AutoHotkey, remote tools) is
+// indistinguishable from a physical key here; a WH_KEYBOARD_LL hook (which sees
+// LLKHF_INJECTED) is the future option if that matters. Remote-control tools
+// (TeamViewer, AnyDesk, VNC, RDP shadowing) inject exactly such input and are
+// NOT detected (only a Remote Desktop session is, via remote_session): they
+// must not be installed on the robot PC.
 //
 // Fail-closed:
 //   * the key-state / focus function throws -> permanent fault: deadman reads
@@ -76,6 +92,18 @@ struct Win32HotkeyConfig {
   double stale_s = 0.1;               // safety.hotkey_stale_s, >= 3 poll periods, <= 5 s
   // false: no thread; the caller drives poll_once() (tests, AppConfig::manual_step).
   bool poll_thread = true;
+  // Non-empty (AppRunner sets it for non-sim publishers): called on EVERY poll;
+  // true -> permanent fault "hotkey error: remote session" (E-stop latched,
+  // deadman released). A Remote Desktop session started after launch must not
+  // keep driving the robot. An exception from it is a fault too.
+  std::function<bool()> remote_session;
+};
+
+// A reset press edge: released_at = the previous poll (the last time the key
+// was seen released), pressed_at = the poll that saw it pressed.
+struct ResetEdge {
+  double released_at = 0.0;
+  double pressed_at = 0.0;
 };
 
 class Win32HotkeyBackend : public HotkeyBackend {
@@ -104,7 +132,15 @@ class Win32HotkeyBackend : public HotkeyBackend {
   void stop() override;   // joins the poll thread; idempotent
 
   // true once per reset press edge since the last call.
-  bool take_reset_edge() { return reset_edge_.exchange(false); }
+  // The latest reset press edge, once per edge since the last call; nullopt
+  // when none. AppRunner uses pressed_at for the age check and released_at for
+  // the "pressed before the latch" check (an E-stop latched anywhere inside the
+  // poll window that saw the press — e.g. an estop + reset in the same poll —
+  // refuses the reset).
+  std::optional<ResetEdge> take_reset_edge() {
+    if (!reset_edge_.exchange(false)) return std::nullopt;
+    return ResetEdge{reset_released_t_.load(), reset_pressed_t_.load()};
+  }
   // "hotkey error: ..." (permanent) / "hotkey stalled" / nullopt when healthy
   // (also nullopt before start() and after stop()).
   std::optional<std::string> health_fault() const;
@@ -137,6 +173,8 @@ class Win32HotkeyBackend : public HotkeyBackend {
   std::atomic<bool> estop_held_{false};
   std::atomic<bool> estop_edge_unread_{false};
   std::atomic<bool> reset_edge_{false};
+  std::atomic<double> reset_released_t_{0.0};  // both stored before reset_edge_
+  std::atomic<double> reset_pressed_t_{0.0};
   std::atomic<double> last_poll_{0.0};
   mutable std::mutex fault_mtx_;
   std::string fault_reason_;  // guarded by fault_mtx_
@@ -155,10 +193,21 @@ class Win32HotkeyBackend : public HotkeyBackend {
 // (GetAsyncKeyState(vk) & 0x8000) != 0.
 Win32HotkeyBackend::KeyStateFn win32_key_state();
 // require_foreground false -> always true. true -> GetForegroundWindow() equals
-// GetConsoleWindow() or its root owner / owner window (Windows Terminal hosts
-// the console in a hidden pseudo-window owned by the terminal window); no
-// console window -> false.
-Win32HotkeyBackend::FocusFn win32_console_focus(bool require_foreground);
+// GetConsoleWindow(), or (exact = false only) its root owner / owner window;
+// no console window -> false. AppRunner passes exact = true for non-sim
+// publishers (the console must be a top-level conhost window anyway).
+Win32HotkeyBackend::FocusFn win32_console_focus(bool require_foreground, bool exact = false);
+// true only for a classic conhost console window: GetConsoleWindow() non-null,
+// visible (IsWindowVisible), not owned by another window (GW_OWNER null), a
+// top-level window (GetAncestor(GA_PARENT) == GetDesktopWindow()) and of window
+// class "ConsoleWindowClass". A ConPTY pseudo console (Windows Terminal,
+// VS Code, ssh, ...) is refused: its window is a hidden, owned stand-in, and the
+// terminal's tabs/panes share one top-level window, so "our console has the
+// focus" cannot be established. Required for non-sim publishers (AppRunner).
+bool win32_console_is_conhost();
+// GetSystemMetrics(SM_REMOTESESSION) != 0 (Remote Desktop session): refused for
+// non-sim publishers (keys may come from a remote machine over a lossy link).
+bool win32_remote_session();
 #endif
 
 }  // namespace itu

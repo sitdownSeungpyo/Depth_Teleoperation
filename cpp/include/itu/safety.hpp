@@ -118,6 +118,15 @@ class SafetyLayer {
   // Every distinct reason passed to trigger_estop() since the latch, first one
   // first (also C++-only); empty when not latched.
   std::vector<std::string> estop_reasons() const;
+  // Clock time of the current latch (the first trigger_estop() since the last
+  // reset); nullopt when not latched. C++-only (AppRunner discards a human
+  // reset key edge older than the latch).
+  std::optional<double> estop_latched_at() const;
+  // As reset_estop(), but also refuses (returns false, logs a warning) when the
+  // reset was pressed (press_t, this layer's clock) before the current latch:
+  // an older press cannot be the operator's answer to this E-stop. Check and
+  // clear under one lock. C++-only (AppRunner, human reset key).
+  bool reset_estop_pressed_at(double press_t);
 
   void update(const JointCommand& command, double mean_confidence = 1.0);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
@@ -155,7 +164,7 @@ class SafetyLayer {
   void log_nonfinite_locked(double now);
   void watchdog_loop();
   void stop_watchdog();
-  bool reset_estop_impl(const std::string* only_reason);
+  bool reset_estop_impl(const std::string* only_reason, const double* press_t);
 
   Publisher* pub_;
   SafetyConfig cfg_;
@@ -166,6 +175,7 @@ class SafetyLayer {
   std::atomic<bool> estopped_{false};
   std::string estop_reason_;                // guarded by mtx_
   std::vector<std::string> estop_reasons_;  // guarded by mtx_; distinct, in order
+  std::optional<double> estop_time_;        // guarded by mtx_
   double last_update_ = 0.0;
   bool armed_ = false;
   LossState loss_;

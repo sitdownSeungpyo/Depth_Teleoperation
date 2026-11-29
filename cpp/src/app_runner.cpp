@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <utility>
@@ -31,6 +32,19 @@ const char* to_string(StopReason r) {
 
 bool is_sim_publisher(const std::string& kind) {
   return kind == "mock" || kind == "mujoco" || kind == "pybullet";
+}
+
+std::optional<std::string> nonsim_hotkey_env_refusal(bool real_remote, bool real_conhost,
+                                                     const std::function<bool()>& hook_remote,
+                                                     const std::function<bool()>& hook_conhost) {
+  if (real_remote || (hook_remote && hook_remote()))
+    return std::string("Remote Desktop session (run it at the robot's PC)");
+  if (!real_conhost || (hook_conhost && !hook_conhost()))
+    return std::string(
+        "the console is not a classic top-level conhost window (Windows Terminal / ConPTY / no "
+        "console), so console focus cannot be established; start it in conhost, e.g. "
+        "`conhost.exe itu_replay.exe ...`");
+  return std::nullopt;
 }
 
 namespace {
@@ -66,10 +80,45 @@ std::unique_ptr<Win32HotkeyBackend> AppRunner::make_human_hotkey(const SafetyCon
   if (!keys) {
 #ifdef _WIN32
     keys = win32_key_state();
-    if (!focus) focus = win32_console_focus(!config_.hotkey_any_window);
+    // Non-sim: the foreground window must be the console window itself.
+    if (!focus) focus = win32_console_focus(!config_.hotkey_any_window, /*exact=*/!sim_);
 #else
     throw std::invalid_argument("AppRunner: the Win32 hotkey backend is only available on Windows");
 #endif
+  }
+  if (!sim_) {
+    // Hardware-safety gate for real publishers (see AppConfig).
+    const std::string pub = "publisher '" + config_.publisher_kind + "' (not a sim)";
+    if (config_.hotkey_any_window)
+      throw std::invalid_argument("--hotkey-any-window is refused for " + pub +
+                                  ": deadman/reset must count only in this console");
+    const double cap = std::min(0.25, scfg.cycle_dt_s * scfg.watchdog_factor);
+    if (!(hc.stale_s <= cap)) {
+      char msg[192];
+      std::snprintf(msg, sizeof(msg), "safety.hotkey_stale_s = %.3f s is above %.3f s "
+                    "(min(0.25, cycle_dt * watchdog_factor))", hc.stale_s, cap);
+      throw std::invalid_argument(std::string(msg) + " for " + pub);
+    }
+    bool real_remote = true, real_conhost = false;  // off Windows: no real check -> refuse
+#ifdef _WIN32
+    real_remote = win32_remote_session();
+    real_conhost = win32_console_is_conhost();
+#endif
+    if (const std::optional<std::string> why =
+            nonsim_hotkey_env_refusal(real_remote, real_conhost, config_.hotkey_remote_session,
+                                      config_.hotkey_console_is_conhost))
+      throw std::invalid_argument("--hotkey win32 is refused for " + pub + ": " + *why);
+    // Re-checked on every poll: a Remote Desktop session started later latches
+    // E-stop("hotkey error: remote session"). The hook can only add a refusal.
+    hc.remote_session = [hook = config_.hotkey_remote_session] {
+      bool remote = hook && hook();
+#ifdef _WIN32
+      remote = remote || win32_remote_session();
+#else
+      remote = true;
+#endif
+      return remote;
+    };
   }
   return std::make_unique<Win32HotkeyBackend>(std::move(hc), std::move(keys), std::move(focus),
                                               clock_);
@@ -140,7 +189,9 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   // Safety clock = default monotonic perf counter, the same base the
   // interpolating publishers use for command timestamps (perf_now_seconds).
   HotkeyBackend* hk = hotkey_ ? static_cast<HotkeyBackend*>(hotkey_.get()) : human_.get();
-  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hk, config_.clock);
+  // One clock source for the loop, the hotkey and SafetyLayer (reset-edge and
+  // latch times are compared across them).
+  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hk, clock_);
   // Poll thread -> E-stop at once. The thread runs only between safety start()
   // and stop() (and is stopped again on a failed start() and in ~AppRunner).
   if (human_)
@@ -417,14 +468,30 @@ void AppRunner::poll_human() {
       log_message(LogLevel::Warn, "E-stop reset refused (" + *fault + ")");
     return;
   }
-  if (!human_->take_reset_edge()) return;
+  const std::optional<ResetEdge> edge = human_->take_reset_edge();
+  if (!edge) return;
   const std::string& key = human_->config().reset_key;
+  // A reset edge is acted on only while fresh (<= 2 control cycles old).
+  const double age = clock_() - edge->pressed_at;
+  if (age > 2.0 * pipeline_->cycle_dt()) {
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "%.3f s old", age);
+    log_message(LogLevel::Warn, "E-stop reset key (" + key + ") edge ignored: stale (" + msg +
+                                    "); press it again");
+    return;
+  }
   const bool was = safety_->estopped();
-  const bool cleared = safety_->reset_estop();  // human: any latch; refused while deadman held
+  // Human: any latch; refused while the deadman is held, and (under the same
+  // lock) when the press is older than the current latch.
+  // released_at (the previous poll): a latch anywhere inside the poll window
+  // that saw the press (e.g. estop + reset in the same poll) refuses it.
+  const bool cleared = safety_->reset_estop_pressed_at(edge->released_at);
   if (was)
     log_message(LogLevel::Warn,
                 cleared ? "E-stop reset by operator (" + key + "); press the deadman to resume"
-                        : "E-stop reset refused (" + key + "): release the deadman, then retry");
+                : human_->is_pressed(human_->config().deadman_key)
+                    ? "E-stop reset refused (" + key + "): release the deadman, then retry"
+                    : "E-stop reset refused (" + key + "): press it again");
   // Same rule as the sim scripted reset (§4.13): respawn even if refused.
   if (source_->state() == SourceState::Lost) source_->request_respawn();
 }
