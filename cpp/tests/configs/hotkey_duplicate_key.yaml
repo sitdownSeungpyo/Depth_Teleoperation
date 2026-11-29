@@ -1,0 +1,4 @@
+# ctest app.hotkey_duplicate_key_exit2: default.yaml with reset == deadman key.
+include: ../../../config/default.yaml
+safety:
+  reset_key: SPACE

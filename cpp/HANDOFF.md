@@ -347,6 +347,8 @@ they land (the assembler runs on the IPC rx thread).
   | `--deadman-script` | (both modes) deadman required, scripted by replay events |
   | `--allow-no-deadman` | NON-sim publishers only: let commands flow without a deadman. Bench only; loud warning |
   | `--allow-scripted-operator` | NON-sim publishers only: apply the replay's / `--deadman-script`'s deadman + reset events. Bench only; loud warning |
+  | `--hotkey scripted\|win32` | default scripted. `win32`: human keyboard (§8.10; Windows only); deadman required and satisfied for every publisher |
+  | `--hotkey-any-window` | with `--hotkey win32`: deadman/reset count in any window (default: only while the console is foreground; estop always) |
   | `--log-level L` | (both modes) DEBUG / INFO / WARNING / ERROR |
 
   Deadman rule: replay with deadman/estop/reset events or `--deadman-script` → deadman
@@ -376,9 +378,8 @@ they land (the assembler runs on the IPC rx thread).
   publisher clears only an E-stop latched as `"estop hotkey"`
   (`SafetyLayer::reset_estop_if_reason`, checked and cleared under one lock); fault
   latches (`watchdog`, `source lost`, `control error: …`, `sidecar session lost: …`,
-  `publisher fault`, `event overflow`) need a real operator. **There is no human hotkey
-  backend in C++ yet, so a non-sim publisher can currently be driven only with
-  `--allow-scripted-operator` (or `--allow-no-deadman` for a replay without events).**
+  `publisher fault`, `event overflow`) need a real operator: `--hotkey win32` (§8.10,
+  the human keyboard backend; a human reset may clear any latch).
   Sim publishers keep the unrestricted scripted behaviour (E2E parity). Python
   divergence: `SafetyLayer::estop_reason()` / `reset_estop_if_reason()` are C++-only
   (Python `core/safety.py` has no reason accessor and does not need one: its operator
@@ -700,3 +701,82 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
 - Not done: Mode N in `AppRunner` / `itu_teleop` (live), hand/wrist/neck joints (the
   IK drives 4 joints per arm only; the other safe_pose joints are never commanded in
   Mode N). **Robot use requires hw-safety-reviewer + bench → canary.**
+
+### 8.10 Human operator keyboard: Win32HotkeyBackend (`--hotkey win32`)
+
+- `Win32HotkeyBackend` (`include/itu/win32_hotkey.hpp`, `src/win32_hotkey.cpp`, lib
+  `itu_app`, links `user32`) implements `HotkeyBackend` for a **human** operator. A poll
+  thread (`safety.hotkey_poll_hz`, default 200 Hz, range [20, 1000]) reads three keys
+  through an **injected** key-state function (production `win32_key_state()` =
+  `GetAsyncKeyState(vk) & 0x8000`; tests a fake: no test reads or writes the real
+  keyboard, nothing ever sends key presses) and publishes atomics; `is_pressed()` is
+  lock-free (it runs under SafetyLayer's mutex).
+- Keys (Python names, case-insensitive): `safety.deadman.key` (space),
+  `safety.estop_key` (esc), `safety.reset_key` (r; the key `app/main.py` reads).
+  Mapping (`hotkey_vk_from_name`, pynput names -> Windows VK, checked against
+  winuser.h by `static_assert`): `a`-`z`, `0`-`9`, `space esc enter tab backspace`,
+  `shift[_l|_r] ctrl[_l|_r] alt[_l|_r]`, `f1`-`f12`, `up down left right home end
+  page_up page_down insert delete`. Unknown names, two equal / overlapping keys
+  (`shift` vs `shift_l`), `poll_hz` or `hotkey_stale_s` out of range ->
+  `std::invalid_argument` in the AppRunner constructor -> `itu_replay` exit 2
+  (ctest `app.hotkey_unknown_key_exit2`, `app.hotkey_duplicate_key_exit2`; configs in
+  `tests/configs/`; they fail before any key is read).
+- Semantics: **deadman = level** (held while down); it counts only after it was seen
+  released once since start (a key held or stuck at start must be re-pressed; C++-only,
+  Python has no arming). **estop = press edge** -> `trigger_estop("estop hotkey")` at
+  once from the poll thread; the level is also visible to `SafetyLayer::update`
+  (`check_estop_key`) and an unread edge is kept, so a tap shorter than a control cycle
+  is not lost. **reset = press edge** (not when held at start) -> on the control thread,
+  every wake-up: `reset_estop()` (a human may clear ANY latch, fault latches included,
+  unlike scripted resets on non-sim publishers; refused while the deadman is held) and
+  `request_respawn()` when the source is Lost (same rule as the sim scripted reset,
+  §4.13). Log lines as in `app/main.py` (`E-stop reset by operator (r); press the
+  deadman to resume` / `E-stop reset refused (r): release the deadman, then retry`).
+- Focus: deadman and reset count only while `GetForegroundWindow()` is this console
+  (`GetConsoleWindow()`, or its root owner / owner window, which is how a Windows
+  Terminal tab is expected to look): alt-tab drops the deadman. **The estop key counts
+  in any window** (fail-safe direction). `--hotkey-any-window` makes deadman/reset
+  global. A Warn is logged on each loss of focus.
+- Fail-closed: a throwing key-state / focus function -> permanent fault: deadman reads
+  released, estop pressed, `trigger_estop("hotkey error: <what>")`, the poll thread
+  ends (restart the app; the dead thread cannot deliver a reset edge). No completed poll
+  for > `safety.hotkey_stale_s` (default 0.1 s, >= 3 poll periods, <= 5 s) -> deadman
+  reads released at once (SafetyLayer holds), and the control thread latches
+  `E-stop("hotkey stalled")` on its next wake-up (a pending reset edge is dropped);
+  resettable once polling is fresh again. Control thread dead too -> the safety
+  watchdog thread's E-stop("watchdog").
+- AppRunner: `AppConfig::hotkey = HotkeyKind::Win32` (+ `hotkey_any_window`) creates it
+  instead of the ScriptedHotkey; the deadman is then required for every publisher and
+  satisfies the non-sim requirement (no `--allow-no-deadman`). Source `deadman`/`reset`
+  events are rejected (`rejected_events`, one warning); scripted `estop` presses still
+  latch. Shutdown: `safety.stop()` joins the poll thread (step 3, after
+  `publisher.stop()`); a failed `start()` and `~AppRunner` stop it again before
+  `safety_` (its handler's target) is destroyed. Test hooks `hotkey_key_state` /
+  `hotkey_focus` (fake keyboard; with `manual_step` the poll thread is off and the test
+  calls `human_hotkey()->poll_once()`) are refused for non-sim publishers, like
+  `manual_step`. Off Windows without a fake -> `std::invalid_argument`.
+- `itu_replay --realtime [--source replay|ipc] --hotkey win32 [--hotkey-any-window]`
+  (default `--hotkey scripted` = the §8.5 rules). Off Windows `--hotkey win32` is a
+  usage error (exit 2). Summary lines gain `hotkey=scripted|win32`.
+- Tests (`tests/test_win32_hotkey.cpp`, fake keys only): `Win32HotkeyKeys.*` (mapping,
+  unknown names, duplicate / overlapping keys, poll_hz / stale_s range),
+  `Win32Hotkey.*` (deadman level + arming, estop edge once + tap not lost, estop held at
+  start latches, reset edge, focus gates deadman/reset but not estop, stale ->
+  fail-closed -> recovers, exception -> permanent fault), `Win32HotkeyThread.*` (poll +
+  stop joins, destructor joins, blocked key read -> fail-closed within stale_s,
+  exception ends the thread), `AppRunnerHuman.*` (manual_step: deadman gates commands,
+  estop latch + reset refused while held, human reset clears a fault latch + respawns,
+  stall -> E-stop("hotkey stalled") -> reset after recovery, key error -> E-stop the
+  keyboard cannot reset, scripted deadman/reset ignored + scripted estop applied, fake
+  keys refused for udp, Win32 satisfies the udp deadman requirement (construction
+  only), bad key names -> invalid_argument), `AppRunnerHumanThreaded.*` (estop key from
+  the poll thread < 0.1 s, ordered shutdown joins it, destructor without stop, failed
+  start stops it).
+- Not verified: the real `GetAsyncKeyState` / foreground path with a person at the
+  keyboard (no test touches the desktop); in particular the Windows Terminal owner
+  check is unverified. Bench check before use: `itu_replay --realtime --publisher mock
+  --hotkey win32 --loop --config config\default.yaml --replay
+  tests\fixtures\arm_circle.jsonl --log-level WARNING`, then hold space / tap esc /
+  release / tap r and watch the log; repeat in conhost and in Windows Terminal, and with
+  the window unfocused. **Robot use requires hw-safety-reviewer + bench -> canary; the
+  software E-stop is not a hardware E-stop (D10).**

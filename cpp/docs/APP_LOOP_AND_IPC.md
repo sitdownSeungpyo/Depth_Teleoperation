@@ -768,7 +768,7 @@ class SkeletonAssembler {              // mirrors the Python post-backend chain 
 | **Control** | AppRunner | drain `drain_events()` (lossless; reset/estop edges) → `f = source.next_frame(cycle_dt)` → `on_source_timeout(now)` on every wake-up → `ControlPipeline.on_frame` if a frame arrived. This is the same order as lockstep (§3.3), with the watchdog on its own thread | `next_frame(timeout = cycle_dt)` |
 | Safety watchdog | SafetyLayer (existing, `watchdog_thread=true`) | `watchdog_tick()` every `cycle_dt` | its own cv wait [V safety.hpp:150-153] |
 | Publisher worker | InterpolatingPublisherBase (existing) | interpolate + `emit` at `rate_hz` | — |
-| Hotkey | Win32 HotkeyBackend (device layer, P6) | `GetAsyncKeyState` polling or a low-level hook | — |
+| Hotkey | `Win32HotkeyBackend` (`itu_app`, `--hotkey win32`; HANDOFF §8.10) | `GetAsyncKeyState` polling at 200 Hz through an injected key-state function; estop edge → `trigger_estop` from this thread; reset edge → taken by the control thread (`reset_estop()` + respawn if Lost); no poll for > 0.1 s or a throwing read → deadman released + E-stop | cv wait (poll period) |
 
 Rules:
 
@@ -781,6 +781,10 @@ Rules:
 - Nothing shares mutable pipeline state. `ControlPipeline`, filters and calibration belong to
   the control thread alone. From P5.5 on, `SkeletonAssembler` belongs to the IPC rx thread
   alone.
+- The human hotkey (HANDOFF §8.10) does not use the EventFifo: the deadman is a level read
+  by `safety.update()`, the estop edge latches directly from the poll thread (SafetyLayer is
+  thread-safe), and the reset edge is an atomic flag the control thread takes on every
+  wake-up. Only scripted (replay) events go through the FIFO.
 - The live E-stop hotkey is also read inside `safety.update()` itself
   (`check_estop_key` [V safety.cpp:293]), so the FIFO is not the only E-stop path.
 - SafetyLayer is the only object touched by two threads (control + watchdog), and it is
@@ -881,7 +885,9 @@ Shutdown (Ctrl+C, end of replay, fatal error). The order is normative:
    ramp on shutdown (same as Python, where `run` just calls `safety.stop()`).
 3. **`safety.stop()`** joins the watchdog first, then calls `publisher.stop()`
    [V core/safety.py:222-228; same in C++], so stopping does not cause a spurious watchdog
-   E-stop. It also stops the hotkey (done by `safety.stop()` in Python; C++ must match).
+   E-stop. It also stops the hotkey (done by `safety.stop()` in Python; C++ matches: the
+   Win32 poll thread is joined there, and again by a failed `start()` / `~AppRunner`
+   before `safety` is destroyed).
 4. **`source.stop()` / IPC close.** Send BYE, join the IPC rx/tx/accept threads, wait for the
    sidecar to exit ≤ 2 s, then `TerminateProcess`. Close the Job object. Replay realtime:
    join the pacing thread.

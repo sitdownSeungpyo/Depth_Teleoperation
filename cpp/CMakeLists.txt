@@ -93,9 +93,14 @@ if(ITU_BUILD_APPS)
     src/replay_runner.cpp
     src/app_runner.cpp
     src/stop_signal.cpp
+    src/win32_hotkey.cpp
   )
   target_include_directories(itu_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(itu_app PUBLIC itu_core itu_publisher PRIVATE nlohmann_json::nlohmann_json)
+  if(WIN32)
+    # Win32HotkeyBackend: GetAsyncKeyState / GetForegroundWindow / GetConsoleWindow.
+    target_link_libraries(itu_app PRIVATE user32)
+  endif()
 
   # E2E runner (lockstep, §3/§5.7) and the control-step perf baseline.
   add_executable(itu_replay apps/itu_replay.cpp)

@@ -33,6 +33,48 @@ bool is_sim_publisher(const std::string& kind) {
   return kind == "mock" || kind == "mujoco" || kind == "pybullet";
 }
 
+namespace {
+double optional_double(const YAML::Node& s, const char* key, double dflt) {
+  if (!s || !s.IsMap()) return dflt;
+  const YAML::Node n = s[key];
+  if (!n || n.IsNull()) return dflt;
+  try {
+    return n.as<double>();
+  } catch (const YAML::Exception&) {
+    throw std::invalid_argument(std::string("safety.") + key + " must be a number");
+  }
+}
+}  // namespace
+
+std::unique_ptr<Win32HotkeyBackend> AppRunner::make_human_hotkey(const SafetyConfig& scfg) {
+  Win32HotkeyConfig hc;
+  hc.deadman_key = scfg.deadman_key;
+  hc.estop_key = scfg.estop_key;
+  const YAML::Node s = config_.cfg["safety"];
+  if (s && s.IsMap() && s["reset_key"] && !s["reset_key"].IsNull()) {
+    try {
+      hc.reset_key = s["reset_key"].as<std::string>();
+    } catch (const YAML::Exception&) {
+      throw std::invalid_argument("safety.reset_key must be a key name");
+    }
+  }
+  hc.poll_hz = optional_double(s, "hotkey_poll_hz", hc.poll_hz);
+  hc.stale_s = optional_double(s, "hotkey_stale_s", hc.stale_s);
+  hc.poll_thread = !config_.manual_step;
+  Win32HotkeyBackend::KeyStateFn keys = config_.hotkey_key_state;
+  Win32HotkeyBackend::FocusFn focus = config_.hotkey_focus;
+  if (!keys) {
+#ifdef _WIN32
+    keys = win32_key_state();
+    if (!focus) focus = win32_console_focus(!config_.hotkey_any_window);
+#else
+    throw std::invalid_argument("AppRunner: the Win32 hotkey backend is only available on Windows");
+#endif
+  }
+  return std::make_unique<Win32HotkeyBackend>(std::move(hc), std::move(keys), std::move(focus),
+                                              clock_);
+}
+
 AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
                      const SourceFactory& source, AppHooks hooks)
     : config_(std::move(config)), hooks_(std::move(hooks)), publisher_(std::move(publisher)) {
@@ -48,13 +90,18 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   const bool sim = is_sim_publisher(config_.publisher_kind);
   sim_ = sim;
   scripted_operator_ok_ = sim || config_.allow_scripted_operator;
-  bool with_hotkey = config_.with_hotkey;
+  const bool human = config_.hotkey == HotkeyKind::Win32;
+  // A fake key state is a script, not a human: never on real hardware.
+  if ((config_.hotkey_key_state || config_.hotkey_focus) && !sim)
+    throw std::invalid_argument("AppRunner: hotkey_key_state / hotkey_focus are test hooks, sim "
+                                "publishers only (publisher '" + config_.publisher_kind + "')");
+  bool with_hotkey = config_.with_hotkey || human;
   if (!with_hotkey && !sim && !config_.allow_no_deadman) {
     // Fail closed: a non-sim publisher never runs without a deadman by default.
     with_hotkey = true;
     log_message(LogLevel::Warn, "deadman required for publisher '" + config_.publisher_kind +
                                     "' (not a sim): nothing moves without a human deadman "
-                                    "(none in C++ yet); pass --allow-no-deadman to override "
+                                    "(--hotkey win32); pass --allow-no-deadman to override "
                                     "(bench only)");
   }
   SafetyConfig scfg =
@@ -62,7 +109,16 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   // Live mode: the watchdog runs on its own thread (§5.4). manual_step (tests):
   // the caller ticks it on its virtual clock.
   scfg.watchdog_thread = !config_.manual_step;
-  if (with_hotkey) {
+  if (human) {
+    human_ = make_human_hotkey(scfg);
+    log_message(LogLevel::Warn, "human operator keyboard: hold '" + scfg.deadman_key +
+                                    "' (deadman), '" + scfg.estop_key + "' = E-stop, '" +
+                                    human_->config().reset_key + "' = E-stop reset" +
+                                    (config_.hotkey_any_window
+                                         ? std::string(" (keys count in ANY window)")
+                                         : std::string(" (deadman/reset only while this console "
+                                                       "is the foreground window; estop always)")));
+  } else if (with_hotkey) {
     hotkey_ = std::make_unique<ScriptedHotkey>(scfg.deadman_key, scfg.estop_key);
     if (!sim && config_.allow_scripted_operator)
       log_message(LogLevel::Warn,
@@ -83,7 +139,12 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   gravity_cfg_ = config_gravity_up(config_.cfg);
   // Safety clock = default monotonic perf counter, the same base the
   // interpolating publishers use for command timestamps (perf_now_seconds).
-  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hotkey_.get(), config_.clock);
+  HotkeyBackend* hk = hotkey_ ? static_cast<HotkeyBackend*>(hotkey_.get()) : human_.get();
+  safety_ = std::make_unique<SafetyLayer>(publisher_.get(), scfg, hk, config_.clock);
+  // Poll thread -> E-stop at once. The thread runs only between safety start()
+  // and stop() (and is stopped again on a failed start() and in ~AppRunner).
+  if (human_)
+    human_->set_estop_handler([this](const std::string& r) { safety_->trigger_estop(r); });
   // The source is destroyed before safety_ (reverse declaration order) and
   // stopped before it in stop(), so this callback never outlives safety_.
   source_ = source([this] { safety_->trigger_estop("event overflow"); });
@@ -109,6 +170,8 @@ AppRunner::~AppRunner() {
     stop_flag_.store(true);
     control_.join();
   }
+  // The poll thread's E-stop handler uses safety_ (destroyed before human_).
+  if (human_) human_->stop();
 }
 
 void AppRunner::start() {
@@ -135,6 +198,9 @@ void AppRunner::start() {
       }
       safety_started_ = false;
     }
+    // SafetyLayer::start() starts the hotkey before the publisher: a failing
+    // publisher start leaves the poll thread running.
+    if (human_) human_->stop();
     if (source_started_) {
       try {
         source_->stop();
@@ -304,6 +370,17 @@ void AppRunner::control_main() {
 
 void AppRunner::apply_event(const OperatorEvent& e) {
   ++events_;
+  // A human keyboard is the operator: a file never holds its deadman or resets.
+  if (human_ && (e.key == "deadman" || e.key == "reset")) {
+    ++rejected_;
+    if (!rejected_warned_) {
+      rejected_warned_ = true;
+      log_message(LogLevel::Warn, "scripted deadman/reset events ignored: the human keyboard "
+                                  "(--hotkey win32) is the operator input");
+    }
+    if (hooks_.after_event) hooks_.after_event(e);
+    return;
+  }
   // Non-sim publisher without the opt-in: a scripted deadman/reset is not an
   // operator. Reject it (estop presses below are always honoured).
   if (hotkey_ && !scripted_operator_ok_ && (e.key == "deadman" || e.key == "reset")) {
@@ -331,6 +408,25 @@ void AppRunner::apply_event(const OperatorEvent& e) {
   }
   if (e.key == "estop" && e.pressed) safety_->trigger_estop("estop hotkey");
   if (hooks_.after_event) hooks_.after_event(e);
+}
+
+void AppRunner::poll_human() {
+  if (const std::optional<std::string> fault = human_->health_fault()) {
+    safety_->trigger_estop(*fault);  // logs once per latch / new reason
+    if (human_->take_reset_edge())
+      log_message(LogLevel::Warn, "E-stop reset refused (" + *fault + ")");
+    return;
+  }
+  if (!human_->take_reset_edge()) return;
+  const std::string& key = human_->config().reset_key;
+  const bool was = safety_->estopped();
+  const bool cleared = safety_->reset_estop();  // human: any latch; refused while deadman held
+  if (was)
+    log_message(LogLevel::Warn,
+                cleared ? "E-stop reset by operator (" + key + "); press the deadman to resume"
+                        : "E-stop reset refused (" + key + "): release the deadman, then retry");
+  // Same rule as the sim scripted reset (§4.13): respawn even if refused.
+  if (source_->state() == SourceState::Lost) source_->request_respawn();
 }
 
 void AppRunner::control_loop() {
@@ -367,6 +463,7 @@ bool AppRunner::wakeup() {
     }
   }
   for (const OperatorEvent& e : source_->drain_events()) apply_event(e);
+  if (human_) poll_human();
   const double now = clock_();
   if (pipeline_->on_source_timeout(now)) ++timeouts_;
   if (!item) return true;

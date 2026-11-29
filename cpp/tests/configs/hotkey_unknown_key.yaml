@@ -1,0 +1,4 @@
+# ctest app.hotkey_unknown_key_exit2: default.yaml with an unknown reset key name.
+include: ../../../config/default.yaml
+safety:
+  reset_key: not_a_key

@@ -43,6 +43,18 @@
 //   --publisher mujoco only when built with ITU_BUILD_NUMIK (model:
 //   publisher.mujoco.model_path, default ./models/ubp.xml).
 //
+//   Human operator keyboard (--hotkey win32, Windows only; both --source
+//   replay and ipc): Win32HotkeyBackend polls safety.deadman.key (hold),
+//   safety.estop_key (press = E-stop) and safety.reset_key (press = E-stop
+//   reset, refused while the deadman is held; a human reset clears ANY latch and
+//   respawns a lost sidecar) with GetAsyncKeyState at safety.hotkey_poll_hz
+//   (200). Deadman and reset count only while this console is the foreground
+//   window (--hotkey-any-window: any window); estop always counts. Satisfies the
+//   deadman requirement of a non-sim publisher (no --allow-no-deadman needed);
+//   the replay's deadman/reset events are then ignored (rejected_events=N).
+//   Hotkey stalled / key read error -> deadman released + E-stop latched.
+//   Default --hotkey scripted (the rules above). Bad key names -> exit 2.
+//
 // Sidecar source (P5.2, APP_LOOP_AND_IPC.md §4; no camera yet):
 //
 //   itu_replay --realtime --source ipc --sidecar-cmd "<python> -m itu_sidecar --fake-from R.jsonl"
@@ -52,8 +64,8 @@
 //   " --host 127.0.0.1 --port N" appended (token in env ITU_SIDECAR_TOKEN) and
 //   feeds it synthetic gray RGB8 frames (camera.color_resolution at camera.fps)
 //   — the fake sidecar answers with the recording's skeletons. --replay is not
-//   used. A lost session latches E-stop; there is no respawn here (no operator
-//   reset input in this app). Timeouts: config ipc.* (see HANDOFF.md §8.6).
+//   used. A lost session latches E-stop; only --hotkey win32 (operator reset
+//   key) requests a respawn. Timeouts: config ipc.* (see HANDOFF.md §8.6).
 //   Extra summary fields: source=ipc session= state= sent= results= dropped_results=
 //   stale= drop_tx= rejected= loss="...".
 //
@@ -112,9 +124,11 @@ void usage(std::ostream& o) {
        "       itu_replay --realtime --config CFG --replay REPLAY.jsonl\n"
        "                  [--publisher mock|udp|mujoco] [--udp-host H] [--udp-port P]\n"
        "                  [--duration S] [--loop] [--deadman-script] [--allow-no-deadman]\n"
-       "                  [--allow-scripted-operator] [--log-level L]\n"
+       "                  [--allow-scripted-operator] [--hotkey scripted|win32]\n"
+       "                  [--hotkey-any-window] [--log-level L]\n"
        "       itu_replay --realtime --source ipc --sidecar-cmd CMD [--sidecar-cwd DIR]\n"
-       "                  --config CFG [--publisher ...] [--duration S] [--log-level L]\n";
+       "                  --config CFG [--publisher ...] [--duration S] [--hotkey scripted|win32]\n"
+       "                  [--hotkey-any-window] [--log-level L]\n";
 }
 
 bool parse_level(const std::string& s, itu::LogLevel& out) {
@@ -202,6 +216,8 @@ struct RealtimeArgs {
   bool loop = false;
   bool allow_no_deadman = false;
   bool allow_scripted_operator = false;
+  std::string hotkey = "scripted";  // scripted | win32
+  bool hotkey_any_window = false;
   std::string source = "replay";  // replay | ipc
   std::string sidecar_cmd, sidecar_cwd;
 };
@@ -258,6 +274,8 @@ int run_realtime(const YAML::Node& cfg, itu::ReplayData data, const RealtimeArgs
   ac.with_hotkey = has_events || deadman_script;  // the lockstep runner's rule
   ac.allow_no_deadman = ra.allow_no_deadman;  // non-sim publishers only (AppConfig)
   ac.allow_scripted_operator = ra.allow_scripted_operator;  // non-sim only (AppConfig)
+  ac.hotkey = ra.hotkey == "win32" ? itu::HotkeyKind::Win32 : itu::HotkeyKind::Scripted;
+  ac.hotkey_any_window = ra.hotkey_any_window;
   ac.stop_at_end_of_source = true;
 
   std::unique_ptr<itu::Publisher> pub;
@@ -298,7 +316,8 @@ int run_realtime(const YAML::Node& cfg, itu::ReplayData data, const RealtimeArgs
             << " source_timeouts=" << r.stats.source_timeouts << " wakeups=" << r.stats.wakeups
             << " estopped=" << (r.estopped ? "true" : "false")
             << " deadman=" << (deadman ? "required" : "off")
-            << " rejected_events=" << r.stats.rejected_events << std::endl;
+            << " rejected_events=" << r.stats.rejected_events << " hotkey=" << ra.hotkey
+            << std::endl;
   if (r.reason == itu::StopReason::ControlError) {
     std::cerr << "error: control thread: " << r.error << "\n";
     return 3;
@@ -326,9 +345,11 @@ int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
   itu::AppConfig ac;
   ac.cfg = cfg;
   ac.publisher_kind = ra.publisher;
-  ac.with_hotkey = false;  // no operator input here: sim -> no deadman, else required
+  ac.with_hotkey = false;  // no scripted operator input here: sim -> no deadman, else required
   ac.allow_no_deadman = ra.allow_no_deadman;
   ac.allow_scripted_operator = ra.allow_scripted_operator;
+  ac.hotkey = ra.hotkey == "win32" ? itu::HotkeyKind::Win32 : itu::HotkeyKind::Scripted;
+  ac.hotkey_any_window = ra.hotkey_any_window;
   ac.stop_at_end_of_source = true;  // Stopped = handshake rejected (config bug)
 
   std::unique_ptr<itu::Publisher> pub;
@@ -373,7 +394,7 @@ int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
             << " results=" << st.results << " dropped_results=" << st.results_dropped
             << " stale=" << st.stale << " drop_tx=" << st.drop_tx
             << " rejected=" << st.rejected_hellos << " loss=\"" << st.last_loss_reason << "\""
-            << std::endl;
+            << " hotkey=" << ra.hotkey << std::endl;
   if (r.reason == itu::StopReason::ControlError) {
     std::cerr << "error: control thread: " << r.error << "\n";
     return 3;
@@ -462,6 +483,12 @@ int main(int argc, char** argv) {
     } else if (a == "--allow-scripted-operator") {
       ra.allow_scripted_operator = true;
       realtime_only = true;
+    } else if (a == "--hotkey") {
+      ok = value(ra.hotkey) && (ra.hotkey == "scripted" || ra.hotkey == "win32");
+      realtime_only = true;
+    } else if (a == "--hotkey-any-window") {
+      ra.hotkey_any_window = true;
+      realtime_only = true;
     } else if (a == "-h" || a == "--help") {
       usage(std::cout);
       return 0;
@@ -515,14 +542,23 @@ int main(int argc, char** argv) {
       std::cerr << "itu_replay: --sidecar-cmd needs --source ipc\n";
       bad = true;
     }
+    if (ra.hotkey == "win32") {
+#ifndef _WIN32
+      std::cerr << "itu_replay: --hotkey win32 is only available on Windows\n";
+      bad = true;
+#endif
+    } else if (ra.hotkey_any_window) {
+      std::cerr << "itu_replay: --hotkey-any-window needs --hotkey win32\n";
+      bad = true;
+    }
     if (ra.publisher == "udp" && ra.udp_host.empty()) {
       std::cerr << "itu_replay: --publisher udp needs an explicit --udp-host\n";
       bad = true;
     }
   } else {
     if (realtime_only) {
-      std::cerr << "itu_replay: --publisher/--udp-*/--duration/--loop/--source/--sidecar-* need "
-                   "--realtime\n";
+      std::cerr << "itu_replay: --publisher/--udp-*/--duration/--loop/--source/--sidecar-*/"
+                   "--hotkey* need --realtime\n";
       bad = true;
     }
     bad = bad || out.empty();

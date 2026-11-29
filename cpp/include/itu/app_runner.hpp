@@ -34,6 +34,14 @@
 // (watchdog, source lost, control error, sidecar session lost, ...) need a
 // real operator, which C++ does not have yet. Sim publishers keep the
 // unrestricted scripted behaviour (E2E parity with app/main.py).
+// Human operator (AppConfig::hotkey = Win32, Win32HotkeyBackend, HANDOFF §8.10):
+// the deadman is required for every publisher; source deadman/reset events are
+// rejected (counted; estop presses still latch). Its estop key edge latches
+// E-stop("estop hotkey") from the poll thread at once. Every control wake-up,
+// before the D8 check: a hotkey health fault (stalled / error) latches E-stop
+// with that reason (and drops a pending reset edge); else a reset key edge ->
+// reset_estop() (a human may clear ANY latch; refused while the deadman is
+// held) and, when the source is Lost, request_respawn() (the sim scripted rule).
 // Session loss (FrameSource::set_session_loss_handler, IPC sources) latches
 // E-stop("sidecar session lost: <reason>") at once, from the source's thread.
 // A session_id() change seen by the control thread (before the next frame)
@@ -46,6 +54,8 @@
 //      <= cycle_dt); the source keeps running, so no spurious D8 E-stop; output
 //      holds the last sent pose (no ramp on shutdown)
 //   3. safety.stop(): joins the watchdog, then publisher.stop(), then hotkey.stop()
+//      (the Win32 poll thread is joined there; start() failures and the
+//      destructor stop it again before safety_ is destroyed)
 //   4. source.stop(): joins the source threads
 // The log sink is owned by the caller and must outlive the runner.
 //
@@ -64,6 +74,7 @@
 #include "itu/publisher.hpp"
 #include "itu/safety.hpp"
 #include "itu/scripted_hotkey.hpp"
+#include "itu/win32_hotkey.hpp"
 
 #include <yaml-cpp/yaml.h>
 
@@ -78,6 +89,8 @@
 #include <thread>
 
 namespace itu {
+
+enum class HotkeyKind { Scripted, Win32 };
 
 struct AppConfig {
   YAML::Node cfg;                      // full app config (config/default.yaml schema)
@@ -95,6 +108,22 @@ struct AppConfig {
   // deadman/reset events to a NON-sim publisher. Bench only; logged loudly.
   // Scripted resets still never clear a fault latch (see the file comment).
   bool allow_scripted_operator = false;
+  // Operator input. Scripted: see with_hotkey. Win32: a HUMAN keyboard
+  // (Win32HotkeyBackend; keys safety.deadman.key / estop_key / reset_key,
+  // safety.hotkey_poll_hz (200) / hotkey_stale_s (0.1)); deadman required for
+  // every publisher, with_hotkey / allow_no_deadman / allow_scripted_operator
+  // are ignored. Not available off Windows without hotkey_key_state
+  // (constructor throws std::invalid_argument).
+  HotkeyKind hotkey = HotkeyKind::Scripted;
+  // Win32: keys count whatever window has the focus (default: only while this
+  // console is the foreground window; estop always counts).
+  bool hotkey_any_window = false;
+  // Tests only: fake key state / focus for the Win32 backend instead of
+  // GetAsyncKeyState. Sim publishers only (else the constructor throws
+  // std::invalid_argument). With manual_step the poll thread is off: the test
+  // calls human_hotkey()->poll_once().
+  std::function<bool(int vk)> hotkey_key_state;
+  std::function<bool()> hotkey_focus;
   // Source session change (FrameSource::session_id(), IPC respawn): the
   // pipeline's smoother and filter are always reset; true also drops the
   // calibration so a new one is collected (default: carried over, logged).
@@ -135,7 +164,7 @@ struct AppStats {
   std::uint64_t cmds = 0;             // stage Cmd
   std::uint64_t events = 0;           // operator events drained and applied
   std::uint64_t source_timeouts = 0;  // wake-ups where the D8 rule fired
-  std::uint64_t rejected_events = 0;  // scripted deadman/reset rejected (non-sim, no opt-in)
+  std::uint64_t rejected_events = 0;  // scripted deadman/reset rejected (non-sim w/o opt-in, or Win32)
 };
 
 struct AppRunResult {
@@ -188,7 +217,9 @@ class AppRunner {
   std::string error() const;
   double cycle_dt() const { return pipeline_->cycle_dt(); }
   // true when commands need the deadman (a hotkey exists; see AppConfig).
-  bool deadman_required() const { return hotkey_ != nullptr; }
+  bool deadman_required() const { return hotkey_ != nullptr || human_ != nullptr; }
+  // The Win32 human backend (AppConfig::hotkey = Win32), else null.
+  Win32HotkeyBackend* human_hotkey() { return human_.get(); }
   SafetyLayer& safety() { return *safety_; }
   FrameSource& source() { return *source_; }
   Publisher& publisher() { return *publisher_; }
@@ -198,6 +229,8 @@ class AppRunner {
   void control_loop();
   bool wakeup();  // one control-loop iteration; false = the loop ends
   void apply_event(const OperatorEvent& e);
+  void poll_human();
+  std::unique_ptr<Win32HotkeyBackend> make_human_hotkey(const SafetyConfig& scfg);
   void finish(StopReason reason, std::string error = {});
 
   // Declaration order = §5.6 ownership order; destruction runs in reverse, but
@@ -208,6 +241,7 @@ class AppRunner {
   std::optional<Eigen::Vector3d> gravity_cfg_;
   std::unique_ptr<Publisher> publisher_;
   std::unique_ptr<ScriptedHotkey> hotkey_;
+  std::unique_ptr<Win32HotkeyBackend> human_;  // exclusive with hotkey_
   std::unique_ptr<SafetyLayer> safety_;
   std::unique_ptr<FrameSource> source_;
   std::unique_ptr<ControlPipeline> pipeline_;

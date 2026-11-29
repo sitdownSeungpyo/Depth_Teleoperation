@@ -39,6 +39,7 @@ if(ITU_BUILD_APPS)
     test_app_runner.cpp
     test_ipc_faults.cpp
     test_fault_safety.cpp
+    test_win32_hotkey.cpp
   )
   target_link_libraries(itu_tests PRIVATE itu_app itu_ipc itu_ipc_source)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
@@ -103,6 +104,16 @@ if(ITU_BUILD_APPS)
                    --config "${_itu_repo}/config/default.yaml"
                    --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl")
   set_tests_properties(app.realtime_udp_needs_host PROPERTIES WILL_FAIL TRUE)
+  # --hotkey win32 with a bad key name / duplicate keys -> exit 2 (usage /
+  # config). Fails in the AppRunner constructor: no key is ever read.
+  foreach(bad unknown_key duplicate_key)
+    add_test(NAME app.hotkey_${bad}_exit2
+             COMMAND "${CMAKE_COMMAND}" -DEXE=$<TARGET_FILE:itu_replay> -DEXPECT=2
+                     -DCONFIG=${CMAKE_CURRENT_SOURCE_DIR}/configs/hotkey_${bad}.yaml
+                     -DREPLAY=${_itu_repo}/tests/fixtures/arm_circle.jsonl
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_exit_code.cmake")
+    set_tests_properties(app.hotkey_${bad}_exit2 PROPERTIES TIMEOUT 30)
+  endforeach()
   if(ITU_BUILD_NUMIK)
     add_test(NAME app.realtime_mujoco
              COMMAND itu_replay --realtime --publisher mujoco --loop --duration 2
