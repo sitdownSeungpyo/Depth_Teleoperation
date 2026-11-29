@@ -520,7 +520,7 @@ def test_start_refused_on_hardware_error_time_based_profile_or_unknown_model(
     from publisher.dynamixel_publisher import ADDR_HARDWARE_ERROR_STATUS, DynamixelFault
 
     for setup, match in (
-        (lambda b: b.hw_error.update({2: 0x20}), "Hardware Error Status 0x20 at start"),
+        (lambda b: b.hw_error.update({2: 0x20}), r"Hardware Error Status 0x20 \(overload\) at start"),
         (lambda b: b.read1_err.update({(1, ADDR_HARDWARE_ERROR_STATUS): 0x80}), "alert bit"),
         (lambda b: b.read1_rc.update({(2, ADDR_HARDWARE_ERROR_STATUS): -3001}), "read of addr 70"),
         (lambda b: b.drive_mode.update({1: 0x04}), "time-based"),
@@ -854,3 +854,85 @@ def test_scripted_jog_loop_commands_only_the_jog_joint() -> None:
     assert events[0] == "start" and events[-1] == "stop"
     assert 190 <= len(cmds) <= 202 and out["frames"] == len(cmds)
     assert all(set(p) == {"r_elbow"} and abs(p["r_elbow"]) <= 0.15 and c == 1.0 for p, c in cmds)
+
+
+# -------------------------------- follow-up: Drive Mode Reverse, HW error bits
+def test_drive_mode_reverse_bit_must_match_declared_servo_reverse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    # servo-side reverse set but not declared -> refused, nothing written
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.drive_mode[2] = 0x01
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match=r"b \(id=2\).*Reverse bit is 1.*servo_reverse is false"):
+        _pub(directions_validated=True).start()
+    assert bus.events == []
+    # declared reverse but the servo is not reversed -> refused
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match=r"a \(id=1\).*Reverse bit is 0.*servo_reverse is true"):
+        _pub(directions_validated=True, servo_reverse={"a": True}).start()
+    assert bus.events == []
+    # declared and matching -> starts
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.drive_mode[1] = 0x01
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, servo_reverse={"a": True, "b": False})
+    pub.start()
+    pub.stop()
+    assert _torque_writes(bus, 1) == [1, 2]
+    with pytest.raises(ValueError, match="non-servo joint"):
+        _pub(servo_reverse={"zz": True})
+
+
+def test_servo_reverse_from_config_defaults_false_and_requires_bool() -> None:
+    from core.config import load_config
+    from publisher.dynamixel_publisher import build_servo_reverse_from_config
+
+    assert build_servo_reverse_from_config({"a": {"sign": 1}, "b": {"sign": 1, "servo_reverse": True}}) \
+        == {"a": False, "b": True}
+    with pytest.raises(ValueError, match="servo_reverse must be true/false"):
+        build_servo_reverse_from_config({"a": {"servo_reverse": "yes"}})
+    dxl = load_config("config/ubp.yaml")["publisher"]["dynamixel"]
+    shipped = build_servo_reverse_from_config(dxl["joint_directions"]["joints"])
+    assert set(dxl["servos"]) <= set(shipped) and not any(shipped.values())
+
+
+@pytest.mark.parametrize("status", [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x21])
+def test_any_nonzero_hardware_error_status_faults(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    # at start
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.hw_error[1] = status
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match=f"Hardware Error Status 0x{status:02x}"):
+        _pub(directions_validated=True).start()
+    assert bus.events == []
+    # during operation (bits never decoded for the decision)
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True)
+    pub._open()  # noqa: SLF001
+    t = _ticking(monkeypatch)
+    bus.hw_error[2] = status
+    with pytest.raises(DynamixelFault, match=f"Hardware Error Status 0x{status:02x}"):
+        for _ in range(100):
+            t[0] += 0.01
+            pub._emit(_cmd(a=0.0))  # noqa: SLF001
+    assert pub.faulted
+
+
+def test_describe_hw_error_uses_table_bits() -> None:
+    from publisher.dynamixel_publisher import describe_hw_error
+
+    assert describe_hw_error(0x01) == "input voltage"
+    assert describe_hw_error(0x04) == "overheating"
+    assert describe_hw_error(0x08) == "motor encoder"
+    assert describe_hw_error(0x10) == "electrical shock"
+    assert describe_hw_error(0x20) == "overload"
+    assert describe_hw_error(0x21) == "input voltage, overload"
+    assert describe_hw_error(0x42) == "unknown bit 1, unknown bit 6"
+    assert describe_hw_error(0) == "alert bit only"

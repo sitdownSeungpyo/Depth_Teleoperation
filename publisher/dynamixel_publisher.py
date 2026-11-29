@@ -27,8 +27,18 @@ log = logging.getLogger(__name__)
 
 # Protocol 2.0 control table — MX-64, MX-28 (2.0 firmware), XL430, 2XL430 모두 동일
 # (ROBOTIS e-Manual X-series / MX(2.0) tables; not board-verified here).
-ADDR_DRIVE_MODE = 10  # bit 2: 0 = velocity-based profile, 1 = time-based
+ADDR_DRIVE_MODE = 10  # bit 0: reverse mode; bit 2: 0 = velocity-based profile, 1 = time-based
+DRIVE_MODE_REVERSE_BIT = 0x01
 DRIVE_MODE_TIME_BASED_BIT = 0x04
+# Hardware Error Status bits — for the LOG MESSAGE only. The fault decision is
+# "any non-zero status" (unknown / future bits fault too).
+HW_ERROR_BITS = {
+    0x01: "input voltage",
+    0x04: "overheating",
+    0x08: "motor encoder",
+    0x10: "electrical shock",
+    0x20: "overload",
+}
 ADDR_TORQUE_ENABLE = 64
 ADDR_HARDWARE_ERROR_STATUS = 70  # 1 byte; non-zero = overload / overheat / voltage / ...
 ADDR_PROFILE_ACCELERATION = 108  # 4 byte, velocity-based: 214.577 rev/min^2 per unit
@@ -179,10 +189,16 @@ class DynamixelPublisher(InterpolatingPublisherBase):
     fast. For a direction check without an operator use app.main
     ``--dxl-jog-scripted`` (fixed sine, :func:`jog_script_target`).
 
-    Start sequence (hw-safety F-D): per servo, Hardware Error Status must be 0,
-    Drive Mode velocity-based, and the current Torque Enable state is noted;
-    Present Position of every servo is written as Goal Position and Goal
-    Position is read back (mismatch -> refused); Profile Velocity / Profile
+    Start sequence (hw-safety F-D): per servo, Hardware Error Status must be 0
+    (ANY non-zero value refuses; bits are decoded only for the message),
+    Drive Mode velocity-based, Drive Mode bit 0 (Reverse) must equal the
+    joint's declared ``servo_reverse`` (default False: the direction table's
+    ``sign`` stays the only sign source — a servo-side reverse would silently
+    compound with it), and the current Torque Enable state is noted; Present
+    Position of every servo is written as Goal Position and Goal Position is
+    read back (mismatch -> refused — ROBOTIS does not document the Goal
+    Position value after power-up, and the sync write has no status packet);
+    Profile Velocity / Profile
     Acceleration are written (``profile_velocity`` / ``profile_acceleration``,
     raw register units, REQUIRED: a servo-side speed / acceleration backstop);
     then torque is enabled — torque-on causes no motion. If any step fails, the
@@ -225,8 +241,14 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         on_exit: str = "hold",
         hw_error_check_hz: float = 4.0,
         read_fail_limit: int = 3,
+        servo_reverse: dict[str, bool] | None = None,
     ) -> None:
         super().__init__(rate_hz=rate_hz)
+        unknown_rev = sorted(set(servo_reverse or {}) - set(servos))
+        if unknown_rev:
+            raise ValueError("servo_reverse names non-servo joint(s): " + ", ".join(unknown_rev))
+        # Expected Drive Mode Reverse bit per servo; undeclared -> False.
+        self._servo_reverse = {j: bool((servo_reverse or {}).get(j, False)) for j in servos}
         unsupported = sorted(f"{j}={s.model}" for j, s in servos.items()
                              if s.model not in SUPPORTED_MODELS)
         if unsupported:
@@ -332,14 +354,22 @@ class DynamixelPublisher(InterpolatingPublisherBase):
             hw = self._read1(joint, ADDR_HARDWARE_ERROR_STATUS, COMM_SUCCESS)
             if hw != 0:
                 raise DynamixelFault(
-                    f"{joint} (id={spec.id}) Hardware Error Status 0x{hw:02x} at start; "
-                    "fix the cause and power-cycle the servo"
+                    f"{joint} (id={spec.id}) Hardware Error Status 0x{hw:02x} "
+                    f"({describe_hw_error(hw)}) at start; fix the cause and power-cycle the servo"
                 )
             drive = self._read1(joint, ADDR_DRIVE_MODE, COMM_SUCCESS)
             if drive & DRIVE_MODE_TIME_BASED_BIT:
                 raise DynamixelFault(
                     f"{joint} (id={spec.id}) Drive Mode 0x{drive:02x} is time-based; "
                     "Profile Velocity would not limit speed"
+                )
+            reverse = bool(drive & DRIVE_MODE_REVERSE_BIT)
+            if reverse != self._servo_reverse[joint]:
+                raise DynamixelFault(
+                    f"{joint} (id={spec.id}) Drive Mode 0x{drive:02x}: Reverse bit is "
+                    f"{int(reverse)} but joint_directions.joints.{joint}.servo_reverse is "
+                    f"{str(self._servo_reverse[joint]).lower()}; a servo-side reverse flips "
+                    "Goal/Present and compounds with the direction table's sign"
                 )
             was_on[joint] = self._read1(joint, ADDR_TORQUE_ENABLE, COMM_SUCCESS) != 0
 
@@ -716,9 +746,21 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         self._hw_fail[joint] = 0
         if int(data) != 0 or err & STATUS_ALERT_BIT:
             self._latch_fault(f"{joint} (id={spec.id}): Hardware Error Status 0x{int(data):02x} "
-                              f"(status err=0x{err:02x}) — overload / overheat / voltage / "
-                              "encoder; the servo may have shut its torque off")
+                              f"({describe_hw_error(int(data))}, status err=0x{err:02x}); "
+                              "the servo may have shut its torque off")
             raise DynamixelFault(str(self._fault_reason))
+
+
+def describe_hw_error(status: int) -> str:
+    """Human-readable Hardware Error Status bits (log text only, never the
+    fault decision). 0 with the alert bit -> 'alert bit only'."""
+    status = int(status)
+    if status == 0:
+        return "alert bit only"
+    names = [name for bit, name in HW_ERROR_BITS.items() if status & bit]
+    names += [f"unknown bit {b}" for b in range(8)
+              if status & (1 << b) and (1 << b) not in HW_ERROR_BITS]
+    return ", ".join(names)
 
 
 def _signed32(unit: int) -> int:
@@ -756,4 +798,17 @@ def build_directions_from_config(
             min_rad=float(spec["min_rad"]),
             max_rad=float(spec["max_rad"]),
         )
+    return out
+
+
+def build_servo_reverse_from_config(directions_cfg: dict[str, Any] | None) -> dict[str, bool]:
+    """YAML ``joint_directions.joints.<joint>.servo_reverse`` (default false) ->
+    {joint: expected Drive Mode Reverse bit}. Must be a YAML bool."""
+    out: dict[str, bool] = {}
+    for joint, spec in (directions_cfg or {}).items():
+        value = spec.get("servo_reverse", False)
+        if not isinstance(value, bool):
+            raise ValueError(f"joint_directions.joints.{joint}.servo_reverse must be true/false, "
+                             f"got {value!r}")
+        out[str(joint)] = value
     return out

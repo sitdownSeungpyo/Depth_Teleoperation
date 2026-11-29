@@ -99,6 +99,7 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str, dxl_jog: str | No
         from publisher.dynamixel_publisher import (
             DynamixelPublisher,
             build_directions_from_config,
+            build_servo_reverse_from_config,
             build_servos_from_config,
         )
 
@@ -127,6 +128,7 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str, dxl_jog: str | No
             on_exit=str(dxl_cfg.get("on_exit", "hold")),
             hw_error_check_hz=float(dxl_cfg.get("hw_error_check_hz", 4.0)),
             read_fail_limit=int(dxl_cfg.get("read_fail_limit", 3)),
+            servo_reverse=build_servo_reverse_from_config(jd_cfg.get("joints")),
         )
     raise ValueError(f"unknown publisher: {publisher_kind}")
 

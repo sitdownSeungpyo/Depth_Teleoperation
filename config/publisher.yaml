@@ -58,6 +58,9 @@ publisher:
     #   관절마다 +각도 회전방향과 모델 영점의 서보각을 측정해 채우고 validated: true.
     #   validated: false 면 시작 시 큰 경고. 모델 규약: core/retarget.py KINEMATICS["ubp"]
     #   (전방 = ubp -x, +shoulder_pitch 는 팔을 뒤(+x)로) — 실기와 일치 여부 미검증.
+    #   servo_reverse (관절별, 기본 false): 서보 Drive Mode bit0(Reverse)의 기대값.
+    #   시작 시 읽어서 다르면 시작 거부 — 부호는 위 sign 하나로만 정하고, 서보 쪽
+    #   Reverse 를 실제로 켠 관절만 servo_reverse: true 로 명시(두 부호가 곱해짐).
     joint_directions:
       validated: false
       joints:
