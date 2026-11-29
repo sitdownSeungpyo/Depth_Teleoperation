@@ -479,3 +479,70 @@ def test_realsense_tracker_sets_flag_and_resets_hands() -> None:
     trk._rs_pipeline, trk._rs_align = Pipe(), SimpleNamespace(process=lambda f: f)
     flags = [trk._process_one().operator_reacquired for _ in range(5)]
     assert flags == [True, False, False, True, False] and Hand.resets == 2
+
+
+# ------------------------------------- operator_reacquired is sticky until delivered
+def test_sidecar_carries_reacquired_to_the_next_body() -> None:
+    from itu_sidecar import adapters
+    from itu_sidecar import protocol as P
+    from itu_sidecar.connection import InFrame
+    from itu_sidecar.pipeline import PipelineEngine
+    from tracker.body_backend import BodyDetection, Raw2D
+
+    c = person(320)
+
+    class Body:
+        _min_visibility = 0.5
+
+        def __init__(self) -> None:
+            self.k = 0
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def detect_2d(self, rgb: Any, ts: int) -> Any:
+            self.k += 1
+            return Raw2D(dict(c.keypoints_px), dict(c.score), (W, H), reacquired=self.k in (1, 5))
+
+        def lift(self, raw: Any, depth: Any) -> Any:
+            if self.k == 1:
+                raise RuntimeError("lift failed on the acquiring frame")
+            kp = {n: np.array([x / 1000.0, y / 1000.0, 0.0]) for n, (x, y) in raw.keypoints_px.items()}
+            return BodyDetection(kp, dict(raw.score), reacquired=raw.reacquired)
+
+    eng = PipelineEngine(Body(), None, body_kind="world3d_hip", body_backend="fake")
+    real_apply = eng.lr_guard.apply
+    eng.lr_guard.apply = lambda raw: None if eng.body.k == 5 else real_apply(raw)  # guard rejects frame 5
+    out = []
+    for k in range(8):
+        res = eng.infer(InFrame(P.FrameHeader(k, k * 33_000_000, 8, 4, 24), bytes(8 * 4 * 3), k))
+        adapters.validate(res)
+        out.append((res["status"], None if res["body"] is None else res["body"]["operator_reacquired"]))
+    assert out == [("error", None), ("ok", True), ("ok", False), ("ok", False),
+                   ("no_body", None), ("ok", True), ("ok", False), ("ok", False)]
+
+
+def test_realsense_tracker_flag_survives_an_unread_slot() -> None:
+    from core.types import SkeletonFrame
+    from tracker.realsense_tracker import RealSenseTracker
+
+    def frame(t: float, flag: bool) -> SkeletonFrame:
+        f = SkeletonFrame(timestamp=t, keypoints={}, confidence={})
+        f.operator_reacquired = flag
+        return f
+
+    trk = RealSenseTracker()
+    trk._publish(frame(1.0, True))
+    trk._publish(frame(2.0, False))  # replaced before any reader took the flagged frame
+    trk._publish(frame(3.0, False))
+    got = trk.latest()
+    assert got.timestamp == 3.0 and got.operator_reacquired
+    trk._publish(frame(4.0, False))  # delivered: no longer sticky
+    assert trk.latest().operator_reacquired is False
+    trk._publish(frame(5.0, True))
+    assert trk.latest().operator_reacquired  # read directly
+    trk._publish(frame(6.0, False))
+    assert trk.latest().operator_reacquired is False

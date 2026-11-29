@@ -10,6 +10,11 @@ bodies. This selector keeps one operator:
   shoulders, elbows and wrists at score >= ``min_score``), take the one with the
   largest ``shoulder width x centrality`` (centrality = 1 - 0.5 x |torso x -
   image centre| / half width). None qualifies -> no operator this frame.
+  The FIRST acquisition of a session has no identity check by design (there is
+  nothing to compare with yet: whoever is acquired is enrolled). Its barrier is
+  the startup HOLD: the first acquisition is flagged ``reacquired`` like any
+  other, and core does not command the robot until the deadman is released
+  and pressed again -- the person at the deadman confirms who is tracked.
 * **Tracking** (locked): each candidate's cost is the mean image distance of its
   torso points (both shoulders; both hips when both frames have them) to the
   locked operator's, matched label-agnostically (min over the two left/right
@@ -47,7 +52,12 @@ bodies. This selector keeps one operator:
 Clothing colour is a heuristic, not proof of identity (CRITERIA.md decision 13
 has the measured margins); the deadman re-press latch is the barrier. A frame
 without an operator is reported as no body: TeleopStep's source-loss rule (D8)
-holds, ramps to the safe pose and E-stops at 3 s if it lasts. Deterministic.
+runs (grace, then ramp to the safe pose, E-stop at 3 s if it lasts). The HOLD
+latched on ``operator_reacquired`` does NOT block that D8 ramp / E-stop during
+a loss; it only blocks *resuming* teleoperation until a deadman release ->
+press. The flag lives on one frame, so its carriers keep it sticky until a
+frame with a body is delivered (``itu_sidecar.pipeline.PipelineEngine``,
+``tracker.realsense_tracker.RealSenseTracker``). Deterministic.
 """
 
 from __future__ import annotations

@@ -113,6 +113,7 @@ class RealSenseTracker:
         # When None, hands are skipped; retargeter falls back to 0 for w_yaw/w_pitch.
         self._hand_backend = hand_backend
         self._operator_acquisitions = 0
+        self._reacquired_pending = False  # a flagged frame not yet read (see _publish)
         self._lock = threading.Lock()
         self._latest: SkeletonFrame | None = None
         self._stop = threading.Event()
@@ -214,6 +215,7 @@ class RealSenseTracker:
         if lock is not None:
             lock.forget()  # each run enrolls its own operator
         self._operator_acquisitions = 0
+        self._reacquired_pending = False
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="realsense-tracker", daemon=True
@@ -244,7 +246,21 @@ class RealSenseTracker:
 
     def latest(self) -> SkeletonFrame | None:
         with self._lock:
-            return self._latest
+            frame = self._latest
+            if frame is not None and getattr(frame, "operator_reacquired", False):
+                self._reacquired_pending = False  # the flagged frame reached a reader
+            return frame
+
+    def _publish(self, frame: SkeletonFrame) -> None:
+        """Store ``frame`` as the latest. ``operator_reacquired`` is a one-frame
+        event: if a flagged frame is replaced before any reader took it, the
+        flag moves to the replacing frame (sticky until delivered)."""
+        with self._lock:
+            if getattr(frame, "operator_reacquired", False):
+                self._reacquired_pending = True
+            elif self._reacquired_pending:
+                frame.operator_reacquired = True
+            self._latest = frame
 
     def latest_color(self) -> NDArray[np.uint8] | None:
         """Most recent BGR color frame (for live monitors). None until first capture."""
@@ -434,5 +450,4 @@ class RealSenseTracker:
             _ = rs  # keep symbol referenced for potential future use
             if frame is None:
                 continue
-            with self._lock:
-                self._latest = frame
+            self._publish(frame)

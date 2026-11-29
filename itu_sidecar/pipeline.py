@@ -165,6 +165,10 @@ class PipelineEngine:
         self._last_ts_ms = -1
         self.hand_failures = 0
         self.reacquisitions = 0
+        # operator_reacquired is a one-frame event: if the acquiring frame yields
+        # no body payload (L/R guard reject, exception after detect_2d, ...), the
+        # flag rides on the next RESULT that has a body (sticky until emitted)
+        self._reacquired_pending = False
         self.world3d_consistency = world3d_consistency
         self.world3d_rejects: dict[str, int] = {"left": 0, "right": 0}
         self.last_world3d_rejects: dict[str, str] = {}
@@ -213,6 +217,7 @@ class PipelineEngine:
             # the operator lock (tracker/operator_lock.py) acquired a (new)
             # operator: per-person temporal state must not carry over
             self.reacquisitions += 1
+            self._reacquired_pending = True
             if self.lr_guard is not None:
                 self.lr_guard.reset()
             reset = getattr(self.hand, "reset", None)
@@ -289,6 +294,9 @@ class PipelineEngine:
             ts = self._timestamp_ms(fh.capture_ns)
             body, wrists, raw = self._infer_body(rgb, ts)
             hands = [] if body is None else self._infer_hands(rgb, ts, wrists, raw)
+            if body is not None and (self._reacquired_pending or body.get("operator_reacquired")):
+                body["operator_reacquired"] = True
+                self._reacquired_pending = False
         except Exception as e:  # noqa: BLE001 - one bad frame is status "error" (§4.8)
             log.warning("inference failed on frame %d: %s", fh.frame_id, e)
             return adapters.result(

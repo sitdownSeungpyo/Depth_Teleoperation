@@ -252,7 +252,21 @@ Thresholds unchanged; these change what is gated and on which denominator.
       path, `RealSenseTracker`, which also resets the hand backend; RTMPose
       rebuilds its depth-lift state itself). Core latches a HOLD on it that
       only a deadman release -> press clears. `run_eval` records the flag per
-      frame but does not forward it (no deadman offline).
+      frame but does not forward it (no deadman offline);
+    - the flag is one frame long, so its producers keep it sticky until a frame
+      with a body is delivered (hw-safety re-review #4): the sidecar puts it on
+      the next RESULT with a body when the acquiring frame produced none (L/R
+      guard reject, exception after detection), and `RealSenseTracker` moves
+      it to the next frame when a flagged frame is replaced in its latest-slot
+      before any reader took it. Downstream (app loop slot, C++ RESULT drops)
+      is handled there;
+    - the HOLD does NOT block D8: during a loss the grace -> ramp -> E-stop
+      sequence still runs; the HOLD only blocks *resuming* teleoperation until
+      a deadman release -> press;
+    - the FIRST acquisition has no identity check by design (nothing enrolled
+      yet; whoever is acquired is enrolled). Its barrier is the startup HOLD:
+      that frame is flagged too, so the robot does not move until the person at
+      the deadman releases and presses it.
 
     Measured margins (`scratchpad/scripts/idcal.py`; enrolled = mean of 30
     frames): signature distance to the enrolled one, same person max 0.671
