@@ -8,6 +8,7 @@ Usage (PowerShell):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import queue
 import threading
@@ -351,6 +352,30 @@ def _run_jog_scripted(
             "latency_p95_s": 0.0, "latency_p50_s": 0.0}
 
 
+def _offer_drop_oldest(slot: "queue.Queue[Any]", frame: Any) -> None:
+    """Put ``frame`` into the 1-slot queue, dropping an untaken older frame.
+
+    ``operator_reacquired`` is sticky until consumed: if the dropped frame
+    carried it, the replacement carries it too (otherwise the HOLD latched on
+    re-acquisition would be lost). Only the pump thread produces."""
+    try:
+        slot.put_nowait(frame)
+        return
+    except queue.Full:
+        pass
+    try:
+        dropped = slot.get_nowait()
+    except queue.Empty:  # the control loop took it meanwhile: nothing lost
+        dropped = None
+    if (dropped is not None and getattr(dropped, "operator_reacquired", False)
+            and not getattr(frame, "operator_reacquired", False)):
+        if dataclasses.is_dataclass(frame) and not isinstance(frame, type):
+            frame = dataclasses.replace(frame, operator_reacquired=True)
+        else:
+            frame.operator_reacquired = True
+    slot.put_nowait(frame)
+
+
 def _percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
@@ -431,14 +456,7 @@ def run(
             for f in tracker.stream():
                 if pump_stop.is_set():
                     break
-                try:
-                    slot.put_nowait(f)
-                except queue.Full:  # drop-oldest; this thread is the only producer
-                    try:
-                        slot.get_nowait()
-                    except queue.Empty:
-                        pass
-                    slot.put_nowait(f)
+                _offer_drop_oldest(slot, f)
         except BaseException as exc:  # noqa: BLE001 - reported to the control loop
             stream_error.append(exc)
         finally:

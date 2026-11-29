@@ -94,6 +94,10 @@ class InterpolatingPublisherBase:
     def _emit(self, command: JointCommand) -> None:
         raise NotImplementedError
 
+    def _idle(self) -> None:
+        """Worker tick with no command yet (nothing set_target'ed). Default:
+        nothing. An exception faults the worker like a failed _emit."""
+
     def _interpolate(self, now: float) -> JointCommand | None:
         with self._lock:
             prev = self._prev
@@ -144,13 +148,16 @@ class InterpolatingPublisherBase:
         while not self._stop.is_set():
             now = time.perf_counter()
             cmd = self._interpolate(now)
-            if cmd is not None:
-                try:
+            try:
+                if cmd is not None:
                     self._emit(cmd)
-                except Exception:  # noqa: BLE001
-                    self._faulted = True
-                    log.exception("publisher emit failed, stopping worker")
-                    return
+                else:
+                    self._idle()
+            except Exception:  # noqa: BLE001
+                self._faulted = True
+                log.exception("publisher emit failed, stopping worker")
+                return
+            if cmd is not None:
                 with self._lock:
                     self._latest_emit = cmd
             next_tick += self._dt

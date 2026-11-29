@@ -32,6 +32,11 @@ DRIVE_MODE_REVERSE_BIT = 0x01
 DRIVE_MODE_TIME_BASED_BIT = 0x04
 # Hardware Error Status bits — for the LOG MESSAGE only. The fault decision is
 # "any non-zero status" (unknown / future bits fault too).
+# Teleop start: present position (model rad) may sit this far outside the
+# direction table's [min_rad, max_rad] (encoder noise at a hard stop); beyond
+# it the first goal would be clamped to the range edge and the servo would
+# jump there at profile speed, bypassing the software slew / acceleration.
+START_RANGE_TOL_RAD = 0.02
 HW_ERROR_BITS = {
     0x01: "input voltage",
     0x04: "overheating",
@@ -39,6 +44,8 @@ HW_ERROR_BITS = {
     0x10: "electrical shock",
     0x20: "overload",
 }
+ADDR_OPERATING_MODE = 11  # 1 byte; 3 = Position Control Mode (single turn)
+OPERATING_MODE_POSITION = 3
 ADDR_TORQUE_ENABLE = 64
 ADDR_HARDWARE_ERROR_STATUS = 70  # 1 byte; non-zero = overload / overheat / voltage / ...
 ADDR_PROFILE_ACCELERATION = 108  # 4 byte, velocity-based: 214.577 rev/min^2 per unit
@@ -206,8 +213,12 @@ class DynamixelPublisher(InterpolatingPublisherBase):
     before), the port is closed and :class:`DynamixelFault` is raised. A servo
     absent from a command is held at its present / last commanded position.
 
-    During operation the worker also reads ONE servo's Hardware Error Status
-    per tick, rate-limited to a full sweep at ``hw_error_check_hz``: a non-zero
+    Operating Mode (addr 11) must be 3 (Position Control), and in teleop mode
+    every present position (model rad) must lie inside its direction-table
+    [min_rad, max_rad] (+-START_RANGE_TOL_RAD), else the start is refused.
+
+    From torque enable on (also before the first command) the worker reads
+    ONE servo's Hardware Error Status per tick, rate-limited to a full sweep at ``hw_error_check_hz``: a non-zero
     status (or the status-packet alert bit), ``read_fail_limit`` consecutive
     failed reads of one servo, or ``read_fail_limit`` consecutive failed
     Present Position reads (:meth:`current_joint_state`) latch ``faulted``: the
@@ -371,6 +382,12 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                     f"{str(self._servo_reverse[joint]).lower()}; a servo-side reverse flips "
                     "Goal/Present and compounds with the direction table's sign"
                 )
+            op_mode = self._read1(joint, ADDR_OPERATING_MODE, COMM_SUCCESS)
+            if op_mode != OPERATING_MODE_POSITION:
+                raise DynamixelFault(
+                    f"{joint} (id={spec.id}) Operating Mode {op_mode} is not Position Control "
+                    f"({OPERATING_MODE_POSITION}); set it with Dynamixel Wizard (torque off)"
+                )
             was_on[joint] = self._read1(joint, ADDR_TORQUE_ENABLE, COMM_SUCCESS) != 0
 
         # Goal := present position for every servo BEFORE torque enable, so
@@ -379,6 +396,20 @@ class DynamixelPublisher(InterpolatingPublisherBase):
         if present is None:
             raise DynamixelFault("present-position read failed at start; refusing to enable torque")
         self._hold_units = present
+        if self._mode == "teleop":
+            outside = []
+            for joint in self._servos:
+                d = self._directions[joint]
+                model = d.to_model(dxl_unit_to_angle_rad(present[joint]))
+                if not (d.min_rad - START_RANGE_TOL_RAD <= model <= d.max_rad + START_RANGE_TOL_RAD):
+                    outside.append(f"{joint} (id={self._servos[joint].id}) at {model:+.3f} rad, "
+                                   f"range [{d.min_rad}, {d.max_rad}]")
+            if outside:
+                raise DynamixelFault(
+                    "teleop: present position outside the joint_directions range (the first goal "
+                    "would be clamped to the edge and jump there at profile speed); move the "
+                    "joint(s) into range by hand first: " + "; ".join(outside)
+                )
         if self._mode == "jog":
             joint = str(self._jog_joint)
             model = self._directions[joint].to_model(dxl_unit_to_angle_rad(present[joint]))
@@ -669,6 +700,16 @@ class DynamixelPublisher(InterpolatingPublisherBase):
                 return out
             except Exception as exc:  # noqa: BLE001 - any bus error == no feedback
                 return self._feedback_error("%s: %s", type(exc).__name__, exc)
+
+    def _idle(self) -> None:
+        """Worker tick with no command yet (after torque enable, before the first
+        set_target): keep polling Hardware Error Status at the same rate."""
+        with self._bus_lock:
+            if self._port_handler is None or self._packet_handler is None:
+                return
+            if self._fault_reason is not None:
+                raise DynamixelFault(self._fault_reason)
+            self._poll_hardware_error(_comm_success())
 
     def _emit(self, command: JointCommand) -> None:
         with self._bus_lock:

@@ -237,6 +237,7 @@ class _Bus:
         self.torque: dict[int, int] = {i: 0 for i in present}
         self.hw_error: dict[int, int] = {}
         self.drive_mode: dict[int, int] = {}
+        self.operating_mode: dict[int, int] = {}  # addr 11; missing -> 3 (position)
         self.torque_fail_ids: set[int] = set()
         self.drop_goal_write = False  # sync write "succeeds" but servos never latch it
         self.goal_offset = 0  # Goal readback differs from what was written
@@ -313,7 +314,8 @@ def _bus_sdk(monkeypatch: pytest.MonkeyPatch, bus: _Bus) -> None:
                 ADDR_DRIVE_MODE, ADDR_HARDWARE_ERROR_STATUS, ADDR_TORQUE_ENABLE)
             value = {ADDR_TORQUE_ENABLE: bus.torque.get(i, 0),
                      ADDR_HARDWARE_ERROR_STATUS: bus.hw_error.get(i, 0),
-                     ADDR_DRIVE_MODE: bus.drive_mode.get(i, 0)}[addr]
+                     ADDR_DRIVE_MODE: bus.drive_mode.get(i, 0),
+                     11: bus.operating_mode.get(i, 3)}[addr]
             return value, bus.read1_rc.get((i, addr), COMM_SUCCESS), bus.read1_err.get((i, addr), 0)
         def getTxRxResult(self, rc):  # noqa: N802
             return f"rc{rc}"
@@ -936,3 +938,202 @@ def test_describe_hw_error_uses_table_bits() -> None:
     assert describe_hw_error(0x21) == "input voltage, overload"
     assert describe_hw_error(0x42) == "unknown bit 1, unknown bit 6"
     assert describe_hw_error(0) == "alert bit only"
+
+
+# ------------------------------------------- hw re-review #4 (fake bus only)
+@pytest.mark.parametrize("mode", [0, 1, 4, 5, 16])
+def test_start_refused_unless_operating_mode_is_position(
+    monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.operating_mode[2] = mode
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match=rf"b \(id=2\) Operating Mode {mode} is not Position"):
+        _pub(directions_validated=True).start()
+    assert bus.events == []  # nothing written, no torque
+    # jog mode is checked too
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    bus.operating_mode[1] = mode
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match="Operating Mode"):
+        _pub(mode="jog", jog_joint="a").start()
+    assert bus.events == []
+
+
+def test_teleop_start_refused_when_present_outside_direction_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from publisher.dynamixel_publisher import DynamixelFault
+
+    rng = {"a": JointDirection(min_rad=-0.5, max_rad=0.5), "b": JointDirection()}
+    unit = 2.0 * math.pi / DXL_RESOLUTION
+    # b fine; a at +0.6 rad (beyond max 0.5 + tol 0.02)
+    bus = _Bus({1: DXL_CENTER + round(0.6 / unit), 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match=r"present position outside.*a \(id=1\) at \+0\.6"):
+        _pub(directions_validated=True, directions=rng).start()
+    assert _torque_writes(bus, 1) == [] and bus.closed
+    # sign / zero offset applied before the check: servo at -0.6 rad with sign -1 -> model +0.6
+    rng_neg = {"a": JointDirection(sign=-1.0, min_rad=-0.5, max_rad=0.5), "b": JointDirection()}
+    bus = _Bus({1: DXL_CENTER - round(0.6 / unit), 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    with pytest.raises(DynamixelFault, match="present position outside"):
+        _pub(directions_validated=True, directions=rng_neg).start()
+    # just inside the tolerance (max + 0.01 rad) starts
+    bus = _Bus({1: DXL_CENTER + round(0.51 / unit), 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, directions=rng)
+    pub.start()
+    pub.stop()
+    assert _torque_writes(bus, 1) == [1, 2]
+
+
+def test_hardware_error_polled_from_start_before_first_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    from core.safety import SafetyConfig, SafetyLayer
+
+    bus = _Bus({1: DXL_CENTER, 2: DXL_CENTER})
+    _bus_sdk(monkeypatch, bus)
+    pub = _pub(directions_validated=True, hw_error_check_hz=20.0)
+    safety = SafetyLayer(publisher=pub, config=SafetyConfig(watchdog_thread=False,
+                                                            allow_without_deadman=True))
+    pub.start()  # real worker thread, fake bus; no set_target ever
+    try:
+        _time.sleep(0.2)
+        assert not pub.faulted and pub.current() is None
+        bus.hw_error[2] = 0x04  # overheating before any command was sent
+        deadline = _time.monotonic() + 2.0
+        while not pub.faulted and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert pub.faulted
+        assert "overheating" in str(pub._fault_reason)  # noqa: SLF001
+        safety.watchdog_tick()
+        assert safety.estopped
+        assert not [e for e in bus.events if e[0] == "goal" and e is not bus.events[0]]
+    finally:
+        pub.stop()
+    assert _torque_writes(bus, 0) == []  # on_exit hold after a fault: torque stays on
+
+
+def test_idle_tick_without_open_port_is_a_noop() -> None:
+    pub = _pub()
+    pub._idle()  # noqa: SLF001 - never opened: no bus access, no fault
+    assert not pub.faulted
+
+
+# ----------------------------- app/main.py: operator_reacquired through the slot
+def _frame(t: float, reacq: bool = False):
+    from core.types import SkeletonFrame
+
+    return SkeletonFrame(timestamp=t, keypoints={}, confidence={}, operator_reacquired=reacq)
+
+
+def test_drop_oldest_slot_keeps_operator_reacquired_sticky() -> None:
+    import queue
+
+    from app.main import _offer_drop_oldest
+
+    slot: queue.Queue = queue.Queue(maxsize=1)
+    a = _frame(1.0, reacq=True)
+    _offer_drop_oldest(slot, a)
+    _offer_drop_oldest(slot, _frame(2.0))  # drops a (untaken) -> flag carried
+    _offer_drop_oldest(slot, _frame(3.0))  # drops that one -> still carried
+    got = slot.get_nowait()
+    assert got.timestamp == 3.0 and got.operator_reacquired
+    assert a.operator_reacquired  # the dropped original is not modified away
+    # once consumed it is not sticky any more
+    _offer_drop_oldest(slot, _frame(4.0))
+    _offer_drop_oldest(slot, _frame(5.0))
+    got = slot.get_nowait()
+    assert got.timestamp == 5.0 and not got.operator_reacquired
+    # a frame that already carries the flag is unaffected; plain replacement too
+    _offer_drop_oldest(slot, _frame(6.0))
+    _offer_drop_oldest(slot, _frame(7.0, reacq=True))
+    assert slot.get_nowait().operator_reacquired
+    # the tracker's frame object is not mutated when the flag is carried
+    _offer_drop_oldest(slot, _frame(8.0, reacq=True))
+    plain = _frame(9.0)
+    _offer_drop_oldest(slot, plain)
+    assert slot.get_nowait().operator_reacquired and not plain.operator_reacquired
+
+
+def test_main_run_latches_hold_for_a_reacquired_frame_dropped_in_the_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End to end: the tracker emits a reacquired frame immediately followed by
+    plain ones faster than the loop takes them; the HOLD must still latch."""
+    import threading
+
+    import app.main as app_main
+
+    latched: list[str] = []
+    release = threading.Event()
+
+    class Tracker:
+        def start(self):
+            pass
+
+        def stop(self):
+            release.set()
+
+        def stream(self):
+            # burst: reacquired + 4 plain frames before the loop can take one
+            yield _frame(0.0, reacq=True)
+            for k in range(1, 5):
+                yield _frame(float(k))
+            release.wait(5.0)
+
+    class Step:
+        cycle_dt = 0.05
+        target_calib_frames = 1
+
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self, now):
+            pass
+
+        def next_source_deadline(self, now):
+            return None
+
+        def on_source_timeout(self, now):
+            pass
+
+        def on_frame(self, frame, now, gravity_up):
+            if frame.operator_reacquired:
+                latched.append("hold")
+
+            class R:
+                calibration_done = None
+                stage = "calib"
+            return R()
+
+    real_offer = app_main._offer_drop_oldest  # noqa: SLF001
+    burst_done = threading.Event()
+    n = [0]
+
+    def offer(slot, f):
+        real_offer(slot, f)
+        n[0] += 1
+        if n[0] == 5:
+            burst_done.set()
+
+    monkeypatch.setattr(app_main, "_offer_drop_oldest", offer)
+    monkeypatch.setattr(app_main, "_build_tracker", lambda *a: Tracker())
+    monkeypatch.setattr(app_main, "TeleopStep", Step)
+    orig_get = app_main.queue.Queue.get
+
+    def slow_get(self, block=True, timeout=None):  # the loop takes only after the burst
+        if block:  # the control loop; the pump's get_nowait() stays immediate
+            burst_done.wait(2.0)
+        return orig_get(self, block, timeout)
+
+    monkeypatch.setattr(app_main.queue.Queue, "get", slow_get)
+    app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
+                 publisher_kind="mock", duration_s=1.0)
+    assert latched == ["hold"]

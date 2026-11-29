@@ -197,6 +197,23 @@ confidence + whether the hand was detected.
   check each joint's direction in jog mode: `--dxl-jog JOINT` moves only `JOINT`
   (within ±0.2 rad, at most 0.3 rad/s), and `--dxl-jog-scripted` (used with
   `--dxl-jog`) drives `JOINT` with a fixed sine instead of the tracked pose.
+- **Bench checklist:** follow the jog-phase bench checklist in `cpp/HANDOFF.md`
+  ("Bench checklist additions") before any teleop run.
+- **Dynamixel Wizard pre-check (every servo, torque off):** Operating Mode =
+  Position Control (3); Drive Mode bit 0 (Reverse) matches
+  `joint_directions.joints.<joint>.servo_reverse` (default `false`) and bit 2 = 0
+  (velocity-based profile, not time-based); U2D2 / USB-serial latency timer = 1 ms.
+  The publisher reads Operating Mode, Drive Mode and Hardware Error Status at start
+  and refuses to enable torque on a mismatch. In teleop mode it also refuses if a
+  joint's present position is outside its `joint_directions` range — move the joint
+  into range by hand first.
+- **Operator HOLD:** the robot does not follow the operator until the deadman has
+  been released and pressed again after (a) the first operator acquisition at
+  startup, (b) an operator re-acquisition, or (c) a tracking / source loss of at
+  least `safety.hold_after_loss_s` (0.5 s). The HOLD latches and is cleared only
+  by that deadman release → press. The HOLD does not block the D8 source-loss rule:
+  during a loss the robot still ramps toward `safety.safe_pose`, and E-stops after
+  `safety.source_estop_s`.
 - **Torque on exit:** `on_exit: hold` is the default, so torque stays on after the
   program exits and the robot holds its last pose. Power the robot down with the
   hardware E-stop / power switch, with the arms supported.
@@ -235,7 +252,10 @@ python -m app.main --config .\config\default.yaml --tracker mock --publisher moc
    velocity clamp.
 
 5. **Safety** — deadman hotkey state, confidence threshold, frame-loss grace
-   period, watchdog, ramp to safe_pose on E-stop.
+   period, watchdog. On source loss (D8) it ramps to `safe_pose`, then E-stops
+   after `source_estop_s`. An E-stop holds the last sent pose with torque on; it
+   does not ramp. The software E-stop is not a safety function, so a hardware
+   E-stop / STO is still required.
 
 6. **Publisher** — mock / udp / pybullet / mujoco / dynamixel. A 100 Hz
    interpolating loop (operator 30 Hz < robot command 100 Hz).
