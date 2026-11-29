@@ -101,12 +101,10 @@ struct AppConfig {
   // deadman stays required (a ScriptedHotkey that only source events can press;
   // with none, nothing moves) unless allow_no_deadman is set explicitly.
   bool with_hotkey = false;
-  // Explicit opt-out (itu_replay --allow-no-deadman): commands flow to a
-  // NON-sim publisher without a deadman. Bench use only; logged loudly.
+  // itu_replay --allow-no-deadman / --allow-scripted-operator: REFUSED for a
+  // non-sim publisher (constructor throws std::invalid_argument; Python parity,
+  // hw-safety re-review #4 F9). Sim publishers do not need them.
   bool allow_no_deadman = false;
-  // Explicit opt-in (itu_replay --allow-scripted-operator): apply scripted
-  // deadman/reset events to a NON-sim publisher. Bench only; logged loudly.
-  // Scripted resets still never clear a fault latch (see the file comment).
   bool allow_scripted_operator = false;
   // Operator input. Scripted: see with_hotkey. Win32: a HUMAN keyboard
   // (Win32HotkeyBackend; keys safety.deadman.key / estop_key / reset_key,

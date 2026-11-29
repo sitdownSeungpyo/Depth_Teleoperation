@@ -91,14 +91,14 @@ if(ITU_BUILD_APPS)
                    --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
   set_tests_properties(app.realtime_udp_loopback PROPERTIES
     FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;deadman=off" TIMEOUT 30)
-  # Explicit bench opt-out: commands flow without a deadman (loud warning).
+  # --allow-no-deadman is refused for a non-sim publisher (re-review #4 F9).
   add_test(NAME app.realtime_udp_allow_no_deadman
            COMMAND itu_replay --realtime --publisher udp --udp-host 127.0.0.1 --udp-port 39917
                    --allow-no-deadman --loop --duration 1
                    --config "${_itu_repo}/config/default.yaml"
                    --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
   set_tests_properties(app.realtime_udp_allow_no_deadman PROPERTIES
-    FAIL_REGULAR_EXPRESSION "E-STOP;estopped=true;deadman=required" TIMEOUT 30)
+    PASS_REGULAR_EXPRESSION "sim publishers only" TIMEOUT 30)
   add_test(NAME app.realtime_udp_needs_host
            COMMAND itu_replay --realtime --publisher udp
                    --config "${_itu_repo}/config/default.yaml"

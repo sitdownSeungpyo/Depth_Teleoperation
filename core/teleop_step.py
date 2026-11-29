@@ -135,6 +135,13 @@ def build_safety_config(
 ) -> SafetyConfig:
     s_cfg = cfg["safety"]
     cycle_dt = cycle_dt_from_cfg(cfg, loop_dt)
+    acc = _optional_positive(cfg["filter"], "max_acceleration_rad_s2")
+    if acc is None and publisher_kind not in SIM_PUBLISHERS:
+        # Re-review #4 F7: the speed-up limit is mandatory on hardware.
+        raise ValueError(
+            f"filter.max_acceleration_rad_s2 is required (finite > 0) for publisher "
+            f"{publisher_kind!r} (not a sim)"
+        )
     return SafetyConfig(
         deadman_key=str(s_cfg["deadman"]["key"]),
         estop_key=str(s_cfg["estop_key"]),
@@ -151,7 +158,7 @@ def build_safety_config(
         max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
         require_reference=publisher_kind not in SIM_PUBLISHERS,
         # Same speed-up limit as the filter (hw-safety re-review #3, item 2).
-        max_output_acceleration_rad_s2=_optional_positive(cfg["filter"], "max_acceleration_rad_s2"),
+        max_output_acceleration_rad_s2=acc,
     )
 
 
@@ -419,11 +426,13 @@ class TeleopStep:
                     del self._last_raw[j]
 
     def _resync_after_interruption(self, now: float) -> None:
-        """After source loss (D8), a D8 ramp, or an E-stop (once it is reset):
-        drop the continuity reference (canonical decomposition, fresh IK seed)
-        and restart the filter from the pose actually SENT, so output resumes
-        from where the robot was commanded to be (velocity + acceleration
-        limited) instead of from the pre-interruption filter state."""
+        """After source loss (D8), a D8 ramp, an E-stop reset, a deadman press
+        or an operator-HOLD clear: restart the filter from the pose actually
+        SENT and take the decomposition's continuity reference from it too
+        (sent / output_gain), so output resumes from where the robot was
+        commanded to be — on ITS shoulder branch (hw-safety re-review #4 F1: a
+        canonical restart switched branch at the press, hand 0.5-0.7 m off,
+        158-198 deg of joint travel). Canonical only when nothing was sent."""
         st = self._safety.debug_state()
         # Not commanding: E-stopped, deadman released (the filter keeps tracking
         # while the robot holds) or the operator HOLD latched -> resync on the
@@ -444,6 +453,10 @@ class TeleopStep:
             self._filt.reseed(sent, now - self.cycle_dt)
             self.ik_seed.update(sent)
         self._last_raw = {}
+        for j, v in sent.items():
+            g = self._output_gain.get(j, 1.0)
+            if g != 0.0:
+                self._last_raw[j] = v / g
         self._resync = False
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
@@ -507,9 +520,17 @@ class TeleopStep:
 
         if frame.operator_reacquired:
             # First acquisition or a re-acquisition (possibly a different
-            # person, e.g. a bystander): HOLD until a deadman release -> press.
+            # person, e.g. a bystander): HOLD until a deadman release -> press,
+            # and calibrate again (arm length / rest offsets are the previous
+            # person's; no commands until the window is collected; re-review
+            # #4 F11). Numik has no calibration.
             safety.latch_hold("operator re-acquired")
             self._resync = True
+            if self.calibration is not None:
+                log.warning("operator re-acquired: recalibrating (%d frames)",
+                            self.target_calib_frames)
+            self.calibration = None
+            self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
         # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
         frame = self._kp_smoother.smooth(frame)
         mean_conf = frame.mean_confidence()

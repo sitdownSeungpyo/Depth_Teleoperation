@@ -1012,3 +1012,147 @@ TEST_F(IpcApp, BadTokenEndsTheRunAsEndOfSourceWithoutEstop) {
 }
 
 }  // namespace
+
+// ---- hw-safety re-review #4 F2 / F3 ------------------------------------------
+namespace {
+
+// A wrapper around the fake sidecar (itu_sidecar is the Python side's code;
+// the wrapper only patches it in-process): --x-minor0 sends HELLO minor 0 (an
+// older sidecar), --x-stale-flagged delays every template whose body carries
+// operator_reacquired by 250 ms (its RESULT is stale on arrival).
+std::string fake_wrapper() {
+  const auto path = std::filesystem::temp_directory_path() / "itu_rr4_fake_wrapper.py";
+  std::ofstream f(path, std::ios::binary);
+  f << "import sys, time, runpy\n"
+    << "sys.path.insert(0, r'" << kRepo << "')\n"
+    << "args = [a for a in sys.argv[1:] if not a.startswith('--x-')]\n"
+    << "if '--x-minor0' in sys.argv:\n"
+    << "    import itu_sidecar.protocol as P\n"
+    << "    P.PROTO_MINOR = 0\n"
+    << "if '--x-stale-flagged' in sys.argv:\n"
+    << "    import itu_sidecar.fake as F\n"
+    << "    _orig = F.FakeEngine.infer\n"
+    << "    def infer(self, frame):\n"
+    << "        t = self.results[frame.index % len(self.results)]\n"
+    << "        if (t.get('body') or {}).get('operator_reacquired'):\n"
+    << "            time.sleep(0.25)\n"
+    << "        return _orig(self, frame)\n"
+    << "    F.FakeEngine.infer = infer\n"
+    << "sys.argv = ['itu_sidecar'] + args\n"
+    << "runpy.run_module('itu_sidecar', run_name='__main__', alter_sys=True)\n";
+  return path.string();
+}
+
+std::string wrapped_cmd(const std::string& fixture, const std::string& extra) {
+  return "\"" + kPython + "\" \"" + fake_wrapper() + "\" --fake-from \"" + fixture + "\" " + extra;
+}
+
+nlohmann::json world3d_result(double head_x, bool flagged) {
+  nlohmann::json r = pixel2d_result();
+  r["body"]["kind"] = "world3d_hip";
+  r["body"]["keypoints"] = {{"left_shoulder", {-0.2, -0.4, 0.0}}, {"right_shoulder", {0.2, -0.4, 0.1}},
+                            {"left_hip", {-0.1, 0.0, 0.0}},       {"right_hip", {0.1, 0.0, 0.0}},
+                            {"head", {head_x, -0.6, 0.0}}};
+  if (flagged) r["body"]["operator_reacquired"] = true;
+  return r;
+}
+
+}  // namespace
+
+// F3: require_operator_reacquired (non-sim) refuses a minor-0 sidecar at the
+// handshake (config error: Stopped, no respawn, no E-stop).
+TEST_F(IpcFaults, Minor0SidecarIsRefusedWhenReacquisitionIsRequired) {
+  auto& s = make({}, [&](IpcSourceConfig& c) {
+    c.sidecar_cmd = wrapped_cmd(kFixture, "--x-minor0");
+    c.require_operator_reacquired = true;
+  });
+  ASSERT_TRUE(s.wait_state(SourceState::Stopped, 20.0)) << static_cast<int>(s.state());
+  EXPECT_GE(s.stats().rejected_hellos, 1u);
+  EXPECT_EQ(losses_.size(), 0u);
+  s.request_respawn();  // config error: no respawn
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(s.session_id(), 1u);
+  EXPECT_GE(log_.count(LogLevel::Warn, "rejected connection: sidecar protocol minor 0 < 1 cannot "
+                                       "report operator re-acquisition"),
+            1);
+}
+
+// F3 (sim): accepted; the first ok RESULT of the session counts as reacquired.
+TEST_F(IpcFaults, Minor0SidecarAcceptedForSimWithFirstResultReacquired) {
+  const std::string tpl = write_templates("rr4_minor0", {world3d_result(0.0, false)});
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = wrapped_cmd(tpl, "--x-minor0"); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect_n(5);
+  ASSERT_GE(frames.size(), 5u);
+  EXPECT_TRUE(frames[0].frame.operator_reacquired);
+  for (std::size_t k = 1; k < frames.size(); ++k) EXPECT_FALSE(frames[k].frame.operator_reacquired) << k;
+  EXPECT_GE(log_.count(LogLevel::Warn, "sidecar protocol minor 0 < 1 reports no operator re-acquisition"), 1);
+}
+
+// F2: a stale RESULT carrying operator_reacquired is not delivered, but its
+// flag reaches the next delivered item (head x 0.5 marks the flagged template).
+TEST_F(IpcFaults, StaleReacquiredFlagIsCarriedToTheNextDeliveredItem) {
+  std::vector<nlohmann::json> tpls{world3d_result(0.5, true)};
+  for (int k = 0; k < 9; ++k) tpls.push_back(world3d_result(0.0, false));
+  const std::string tpl = write_templates("rr4_stale", tpls);
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = wrapped_cmd(tpl, "--x-stale-flagged"); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect_until([&](const auto& v) {
+    int flagged = 0;
+    for (const auto& f : v) flagged += f.frame.operator_reacquired ? 1 : 0;
+    return flagged >= 2 && s.stats().stale >= 2;
+  });
+  int flagged = 0;
+  for (const auto& f : frames) {
+    ASSERT_FALSE(f.no_body);
+    EXPECT_NE(f.frame.keypoints.at("head").x(), 0.5) << "the flagged template is always stale";
+    flagged += f.frame.operator_reacquired ? 1 : 0;
+  }
+  EXPECT_GE(s.stats().stale, 2u);
+  EXPECT_GE(flagged, 2) << "every stale flagged RESULT's flag reached a delivered item";
+}
+
+// F2: a no-depth pixel2d RESULT with the flag -> a no_body item that carries it.
+TEST_F(IpcFaults, NoDepthReacquiredFlagRidesOnTheNoBodyItem) {
+  nlohmann::json px = pixel2d_result();
+  px["body"]["operator_reacquired"] = true;
+  const std::string tpl = write_templates("rr4_nodepth", {px, world3d_result(0.0, false)});
+  auto& s = make({}, [&](IpcSourceConfig& c) { c.sidecar_cmd = sidecar_cmd({}, tpl); });
+  ASSERT_TRUE(s.wait_state(SourceState::Ready, 20.0)) << s.stats().last_loss_reason;
+  const auto frames = collect_n(6);
+  ASSERT_GE(frames.size(), 6u);
+  int flagged_no_body = 0;
+  for (const auto& f : frames) {
+    if (f.no_body) {
+      EXPECT_TRUE(f.frame.operator_reacquired);
+      ++flagged_no_body;
+    }
+  }
+  EXPECT_GE(flagged_no_body, 1);
+}
+
+// F2 through AppRunner: the no_body item's flag latches the operator HOLD
+// (ControlPipeline::on_operator_reacquired).
+TEST_F(IpcApp, NoBodyItemWithReacquiredFlagLatchesTheHold) {
+  nlohmann::json px = pixel2d_result();
+  px["body"]["operator_reacquired"] = true;
+  const std::string tpl = write_templates("rr4_nodepth_app", {px});
+  itu::AppConfig ac;
+  ac.cfg = itu::load_config(kRepo + "/config/default.yaml");
+  ac.publisher_kind = "mock";
+  ac.with_hotkey = true;  // HOLD is enforced only with a deadman backend
+  IpcSourceConfig c = test_config({});
+  c.sidecar_cmd = sidecar_cmd({}, tpl);
+  auto runner = std::make_unique<itu::AppRunner>(
+      std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
+      [this, c](std::function<void()> on_overflow) {
+        auto src = std::make_unique<IpcFrameSource>(c, std::move(on_overflow));
+        ipc_ = src.get();
+        return src;
+      });
+  runner->start();
+  ASSERT_TRUE(ipc_->wait_state(SourceState::Ready, 20.0));
+  ASSERT_TRUE(wait_for([&] { return runner->safety().hold_latched().has_value(); }, 15.0));
+  EXPECT_EQ(*runner->safety().hold_latched(), "operator re-acquired");
+  runner->stop();
+}

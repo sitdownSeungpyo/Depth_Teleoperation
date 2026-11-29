@@ -153,9 +153,10 @@ class SafetyLayer {
   JointMap sent_pose() const;
   // Whether the deadman counts as held right now.
   bool deadman_held();
-  // Operator HOLD latch (Python latch_hold / hold_latched): output keeps
-  // sending the sent pose until a deadman release -> press edge. Enforced only
-  // with a hotkey backend (logged once and ignored without one: sim / CI).
+  // Operator HOLD latch (Python latch_hold / hold_latched): no teleop tracking
+  // until a deadman release -> press edge; the D8 grace -> ramp still runs while
+  // tracking is lost, else the sent pose is held. Enforced only with a hotkey
+  // backend (logged once and ignored without one: sim / CI).
   void latch_hold(const std::string& reason);
   std::optional<std::string> hold_latched() const;
   // Finite pose feedback when require_reference, else {} (filter start seed).
@@ -178,6 +179,8 @@ class SafetyLayer {
   JointMap robot_pose_locked();
   JointMap feedback_with_backoff_locked(const JointCommand& cmd, double now);
   void hold_locked(double now);
+  // Merge out into sent_pose_ (velocities updated) and send it.
+  void send_locked(const JointMap& out, const JointCommand& command, double now);
   void log_nonfinite_locked(double now);
   void watchdog_loop();
   void stop_watchdog();

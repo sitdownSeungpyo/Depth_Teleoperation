@@ -1,5 +1,6 @@
 // LatestSlot<T>: drop-oldest single slot, counters, stop() unblocks waiters.
 #include "itu/latest_slot.hpp"
+#include "itu/frame_source.hpp"
 
 #include <gtest/gtest.h>
 
@@ -110,4 +111,19 @@ TEST(LatestSlot, FloodProducerAccountsForEveryPut) {
   EXPECT_TRUE(increasing);  // drop-oldest never reorders
   EXPECT_EQ(s.puts(), static_cast<std::uint64_t>(kN));
   EXPECT_EQ(s.taken() + s.dropped(), s.puts());
+}
+
+// hw-safety re-review #4 F2: operator_reacquired is sticky across a replaced,
+// untaken frame.
+TEST(LatestSlot, FrameItemOperatorReacquiredIsSticky) {
+  itu::LatestSlot<itu::FrameItem> slot;
+  itu::FrameItem a, b;
+  a.frame.operator_reacquired = true;
+  slot.put(a);
+  slot.put(b);  // replaces a before anyone took it
+  const auto got = slot.try_take();
+  ASSERT_TRUE(got);
+  EXPECT_TRUE(got->frame.operator_reacquired);
+  slot.put(itu::FrameItem{});
+  EXPECT_FALSE(slot.try_take()->frame.operator_reacquired);  // consumed, not sticky forever
 }

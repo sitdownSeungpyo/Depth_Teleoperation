@@ -183,6 +183,13 @@ class ControlPipeline {
   // unless require_recalibration, which drops it and collects a new one.
   // C++-only (Python TeleopStep has no session concept).
   void on_new_session(bool require_recalibration);
+  // The tracker acquired an operator (first acquisition / re-acquisition):
+  // latch the SafetyLayer operator HOLD, resync, recalibrate. Called by
+  // on_frame for a frame carrying the flag, and by AppRunner for a no_body
+  // item that carries it (the flag must not be lost; re-review #4 F2).
+  void on_operator_reacquired();
+  // The decomposition's continuity reference (retarget prev); tests only.
+  const JointMap& continuity_reference() const { return last_raw_; }
 
   const std::optional<Calibration>& calibration() const { return calibration_; }
   const ControlPipelineConfig& config() const { return cfg_; }

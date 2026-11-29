@@ -22,6 +22,12 @@ struct FrameItem {
   bool no_body = false;                       // P5: RESULT status no_body/error -> unusable
 };
 
+// LatestSlot hook: operator_reacquired is sticky — a replaced, untaken item's
+// flag is carried into its replacement (re-review #4 F2).
+inline void slot_merge(FrameItem& newer, const FrameItem& older) {
+  newer.frame.operator_reacquired = newer.frame.operator_reacquired || older.frame.operator_reacquired;
+}
+
 // key: "deadman" | "estop" | "reset". t: seconds on the item time base (replay:
 // rebased by the first frame's timestamp).
 struct OperatorEvent {

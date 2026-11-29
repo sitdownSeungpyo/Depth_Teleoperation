@@ -590,3 +590,45 @@ TEST(ControlPipeline, OperatorReacquiredAndSourceLossLatchHold) {
   ASSERT_EQ(fx.spy.holds.size(), 2u);
   EXPECT_EQ(fx.spy.holds[1], "source lost");
 }
+
+// Re-review #4 F1: a resync (deadman press, E-stop reset, HOLD clear) takes
+// the decomposition's continuity from the SENT pose (/ output_gain), not the
+// canonical solution. F11: re-acquisition recalibrates (no cmd until done).
+TEST(ControlPipeline, ResyncContinuityFromSentPoseAndReacquisitionRecalibrates) {
+  Fixture fx;
+  auto frames = tpose_frames();
+  ASSERT_EQ(fx.run_until_cmd(frames, 32).stage, Stage::Cmd);
+  JointMap sent = fx.spy.sent;
+  sent["r_wrist_yaw"] = 0.7;  // not measured by tpose (no hands): survives as reference
+  fx.spy.sent = sent;
+  fx.spy.state.estopped = true;
+  fx.pipe.on_frame(frames[32], frames[32].timestamp, std::nullopt);
+  fx.spy.state.estopped = false;
+  fx.pipe.on_frame(frames[33], frames[33].timestamp, std::nullopt);
+  // continuity reference = sent pose (/ gain 1), then the frame's raw outputs merged in
+  ASSERT_EQ(fx.pipe.continuity_reference().count("r_wrist_yaw"), 1u);
+  EXPECT_EQ(fx.pipe.continuity_reference().at("r_wrist_yaw"), 0.7);
+
+  SkeletonFrame f = frames[34];
+  f.operator_reacquired = true;
+  const StepResult r = fx.pipe.on_frame(f, f.timestamp, std::nullopt);
+  EXPECT_EQ(r.stage, Stage::Calib);
+  EXPECT_FALSE(fx.pipe.calibration());
+  int calib = 0;
+  for (std::size_t k = 35; k < frames.size() && k < 35 + 40; ++k) {
+    const StepResult rr = fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    if (rr.stage == Stage::Calib) ++calib;
+    else break;
+  }
+  EXPECT_GE(calib, fx.cfg.calibration_frames - 2);
+}
+
+// Re-review #4 F7: the speed-up limit is required for non-sim publishers.
+TEST(ControlPipeline, AccelerationLimitRequiredForNonSim) {
+  YAML::Node cfg = default_cfg();
+  const double loop_dt = default_loop_dt(cfg);
+  EXPECT_EQ(*build_safety_config(cfg, loop_dt, true, "udp").max_output_acceleration_rad_s2, 30.0);
+  cfg["filter"].remove("max_acceleration_rad_s2");
+  EXPECT_THROW(build_safety_config(cfg, loop_dt, true, "udp"), std::invalid_argument);
+  EXPECT_FALSE(build_safety_config(cfg, loop_dt, false, "mock").max_output_acceleration_rad_s2);
+}

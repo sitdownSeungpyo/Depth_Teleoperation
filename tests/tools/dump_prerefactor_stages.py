@@ -130,6 +130,11 @@ def _build_safety_config(
         allow_without_deadman=not with_hotkey,
         max_output_velocity_rad_s=float(s_cfg.get("max_output_velocity_rad_s", 3.0)),
         require_reference=publisher_kind not in _SIM_PUBLISHERS,
+        # POST-FREEZE (re-review #3 item 2 / #4 F7): the safety speed-up limit.
+        max_output_acceleration_rad_s2=(
+            None if cfg["filter"].get("max_acceleration_rad_s2") is None
+            else float(cfg["filter"]["max_acceleration_rad_s2"])
+        ),
     )
     return safety_cfg
 
@@ -321,7 +326,9 @@ def run_scenario(
                 sent_now = safety.sent_pose()
                 if sent_now:
                     filt.reseed(sent_now, now - reseed_dt)
-                last_raw = {}
+                # continuity from the sent pose (re-review #4 F1)
+                last_raw = {j: v / output_gain.get(j, 1.0) for j, v in sent_now.items()
+                            if output_gain.get(j, 1.0) != 0.0}
                 resync = False
 
             if calibration is None:

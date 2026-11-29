@@ -13,6 +13,11 @@
 
 namespace itu {
 
+// Called on put() when v replaces an untaken value: lets T keep sticky state
+// of the dropped one (FrameItem ORs operator_reacquired, frame_source.hpp).
+template <class T>
+void slot_merge(T& /*newer*/, const T& /*older*/) {}
+
 template <class T>
 class LatestSlot {
  public:
@@ -22,7 +27,10 @@ class LatestSlot {
     {
       std::lock_guard<std::mutex> lk(m_);
       if (stopped_) return false;
-      if (value_.has_value()) ++dropped_;
+      if (value_.has_value()) {
+        ++dropped_;
+        slot_merge(v, *value_);
+      }
       value_ = std::move(v);
       ++puts_;
     }

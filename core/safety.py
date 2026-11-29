@@ -23,8 +23,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from core.types import ARM_GROUPS, JointCommand
-
-_ARM_JOINTS = frozenset(j for g in ARM_GROUPS for j in g)
 from publisher.base import Publisher
 
 log = logging.getLogger(__name__)
@@ -123,8 +121,10 @@ class SafetyConfig:
     # step's direction, >= 0, + a * dt) * dt: the output accelerates from rest
     # after a deadman press, an E-stop reset or the first command instead of
     # stepping 0 -> max_output_velocity in one cycle (hw-safety re-review #3,
-    # item 2). Braking is not limited; the D8 ramp to safe_pose (its own cosine
-    # profile) is exempt. Same value as filter.max_acceleration_rad_s2.
+    # item 2). Every joint (arm groups coordinated, wrists / head / torso per
+    # joint; re-review #4 F8), the D8 ramp included (F12: a reversal into the
+    # ramp starts from rest). Braking is not limited. Same value as
+    # filter.max_acceleration_rad_s2 (required for non-sim publishers).
     max_output_acceleration_rad_s2: float | None = None
 
 
@@ -197,8 +197,8 @@ class SafetyLayer:
         self._wd_thread: threading.Thread | None = None
         # Per-joint velocity of the last sent step (rad/s); cleared by a hold.
         self._sent_vel: dict[str, float] = {}
-        # Operator HOLD latch (latch_hold): output holds the sent pose until a
-        # deadman release -> press edge; reason string while latched.
+        # Operator HOLD latch (latch_hold): no teleop tracking until a deadman
+        # release -> press edge (D8 ramp still runs); reason while latched.
         self._hold_latched: str | None = None
         self._hold_release_seen = False
         self._hold_unenforced_logged = False
@@ -303,9 +303,10 @@ class SafetyLayer:
 
     def latch_hold(self, reason: str) -> None:
         """Latch an operator HOLD (operator re-acquired, or source / lock lost
-        longer than the source timeout): output keeps sending the sent pose and
-        only a deadman release -> press edge clears it — not the filter, not
-        time. Enforced only with a deadman hotkey backend: without one
+        for safety.hold_after_loss_s): no teleop tracking until a deadman
+        release -> press edge clears it — not the filter, not time. The D8
+        grace -> ramp to safe_pose (from the sent pose) still runs while
+        tracking is lost; otherwise the sent pose is held. Enforced only with a deadman hotkey backend: without one
         (allow_without_deadman, sim / CI) there is no edge to clear it, so it
         is logged once and ignored."""
         with self._lock:
@@ -380,7 +381,9 @@ class SafetyLayer:
             elif now - self._loss.started_at > self._cfg.loss_grace_period_s and not self._loss.ramping:
                 self._loss.ramping = True
                 self._loss.ramp_start = now
-                self._loss.ramp_from = dict(command.positions)
+                # From the pose actually SENT (re-review #4 F12), not the last
+                # filtered command the robot may not have reached.
+                self._loss.ramp_from = {**command.positions, **self._sent_pose}
                 log.warning("tracking loss > %.2fs; ramping to safe pose", self._cfg.loss_grace_period_s)
         else:
             self._loss = _LossState()
@@ -461,7 +464,7 @@ class SafetyLayer:
         out: dict[str, float] = {}
         stepped: dict[str, tuple[float, float, float]] = {}  # joint -> (ref, value, step)
         acc = self._cfg.max_output_acceleration_rad_s2
-        accel_on = acc is not None and acc > 0.0 and not self._loss.ramping
+        accel_on = acc is not None and acc > 0.0
         for joint, value in cmd.positions.items():
             ref = self._sent_pose.get(joint)
             dt = dt_sent
@@ -490,7 +493,7 @@ class SafetyLayer:
                 out[joint] = value
                 continue
             step = vmax * dt
-            if accel_on and joint in _ARM_JOINTS and value != ref:
+            if accel_on and value != ref:
                 v_along = max(0.0, math.copysign(1.0, value - ref) * self._sent_vel.get(joint, 0.0))
                 step = min(step, (v_along + acc * dt) * dt)
             out[joint] = min(max(value, ref - step), ref + step)
@@ -548,9 +551,31 @@ class SafetyLayer:
                 elif self._hold_release_seen:
                     log.warning("operator HOLD (%s) cleared by deadman press", self._hold_latched)
                     self._hold_latched = None
-            if self._estopped or not held or self._hold_latched is not None:
+            if self._estopped or not held:
                 # Hold the last command actually sent; never synthesise a pose.
                 self._hold(now)
+                return
+            if self._hold_latched is not None:
+                # Operator HOLD: no teleop tracking — but the D8 grace -> ramp ->
+                # E-stop sequence still runs (re-review #4 F6, user-approved D8):
+                # while tracking is lost the robot ramps to safe_pose from the
+                # sent pose; otherwise it holds the sent pose.
+                conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
+                ramped = self._maybe_ramp(
+                    JointCommand(timestamp=command.timestamp, positions=dict(self._sent_pose),
+                                 source_frame_ts=command.source_frame_ts),
+                    conf, now,
+                )
+                if not self._loss.ramping:
+                    self._hold(now)
+                    return
+                command = ramped
+                out = self._slew(command, now)
+                if not _all_finite(out):
+                    self._log_nonfinite(now)
+                    self._hold(now)
+                    return
+                self._send_locked(out, command, now)
                 return
 
             conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
@@ -561,19 +586,23 @@ class SafetyLayer:
                 return
             if not out and not self._sent_pose:
                 return  # no joint has a reference and nothing was ever sent
-            dt_v = self._slew_dt(now)
-            for j, v in out.items():
-                ref = self._sent_pose.get(j)
-                self._sent_vel[j] = 0.0 if ref is None or dt_v <= 0.0 else (v - ref) / dt_v
-            self._sent_pose.update(out)
-            cmd = JointCommand(
-                timestamp=command.timestamp,
-                positions=dict(self._sent_pose),
-                source_frame_ts=command.source_frame_ts,
-            )
-            self._pub.set_target(cmd)
-            self._last_sent = cmd
-            self._last_send_time = now
+            self._send_locked(out, command, now)
+
+    def _send_locked(self, out: dict[str, float], command: JointCommand, now: float) -> None:
+        """Merge ``out`` into the sent pose and send it. Lock held."""
+        dt_v = self._slew_dt(now)
+        for j, v in out.items():
+            ref = self._sent_pose.get(j)
+            self._sent_vel[j] = 0.0 if ref is None or dt_v <= 0.0 else (v - ref) / dt_v
+        self._sent_pose.update(out)
+        cmd = JointCommand(
+            timestamp=command.timestamp,
+            positions=dict(self._sent_pose),
+            source_frame_ts=command.source_frame_ts,
+        )
+        self._pub.set_target(cmd)
+        self._last_sent = cmd
+        self._last_send_time = now
 
     def watchdog_tick(self) -> None:
         """E-stop on a main-loop stall or a publisher fault.

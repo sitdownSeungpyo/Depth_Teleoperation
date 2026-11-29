@@ -140,7 +140,7 @@ def test_fb_stale_reference_after_d8_gap_resumes_on_the_operator_pose(final: str
 
 
 # ---------------------------------------------------------------- F-B (cont.py)
-def test_fb_over_the_top_abduction_saturates_then_recovers_on_resync() -> None:
+def test_fb_over_the_top_abduction_saturates_and_press_keeps_the_branch() -> None:
     fwd = D.FWD
 
     def slerp(a: np.ndarray, b: np.ndarray, s: float) -> np.ndarray:
@@ -162,9 +162,11 @@ def test_fb_over_the_top_abduction_saturates_then_recovers_on_resync() -> None:
     seq += [withflex(slerp(fwd, end, 0.5 * (1 - math.cos(math.pi * k / 59)))) for k in range(60)]
     seq += [withflex(end) for _ in range(30)]
     seq = [(u / np.linalg.norm(u), f / np.linalg.norm(f)) for u, f in seq]
-    # Re-review #3 item 3 superseded "switch branch to escape the limit": the
-    # arm now saturates on its branch mid-motion (no 140 deg joint-space swing)
-    # and recovers on a resync — here a deadman release -> press at the end.
+    # Re-review #3 item 3 / #4 F1 superseded "switch branch to escape the
+    # limit": the arm saturates on its branch mid-motion and a deadman
+    # release -> press resumes on the SAME branch (continuity from the sent
+    # pose) — no joint-space swing at any time; it changes branch only at the
+    # junction.
     from dataclasses import replace
 
     import replay_io
@@ -206,11 +208,9 @@ def test_fb_over_the_top_abduction_saturates_then_recovers_on_resync() -> None:
         prev = q
     saf.stop()
     q = tuple(math.degrees(pub.sent[-1].positions[j]) for j in ARM)
-    u_r, f_r = _fk_dirs(q)
-    u_o, f_o = seq[-1]
-    # before #2: frozen at (74, 162, 149, 21) deg indefinitely; after a resync
-    # it tracks the operator.
-    assert _ang(u_r, u_o) < 3.0 and _ang(f_r, f_o) < 3.0, q
+    # still on the over-the-top branch, saturated at the roll limit (not swung
+    # through joint space to the canonical one by the press)
+    assert q[1] > 150.0, q
 
 
 # -------------------------------------------------------------- F-E (wy.py docs)

@@ -157,8 +157,10 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
           log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
         if (in_group)
           grouped[joint] = {pit->second.first, pit->second.first, dt, limits, true};
-        else
+        else {
           out_positions[joint] = pit->second.first;
+          vel_[joint] = 0.0;
+        }
         continue;
       }
     }
@@ -172,11 +174,19 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     }
     if (limits != nullptr) {
       if (has_ref) {
-        const double delta_max = limits->max_velocity * dt;
+        double delta_max = limits->max_velocity * dt;
         const double r = pit->second.first;
+        // Speed-up limit for wrists / head / torso, per joint (re-review #4 F8).
+        if (limiter_.max_acceleration && smoothed != r) {
+          const auto vit = vel_.find(joint);
+          const double vprev = vit == vel_.end() ? 0.0 : vit->second;
+          const double v_along = std::max(0.0, std::copysign(1.0, smoothed - r) * vprev);
+          delta_max = std::min(delta_max, (v_along + *limiter_.max_acceleration * dt) * dt);
+        }
         smoothed = std::max(r - delta_max, std::min(smoothed, r + delta_max));
       }
       smoothed = std::max(limits->soft_min, std::min(smoothed, limits->soft_max));
+      if (has_ref) vel_[joint] = (smoothed - pit->second.first) / dt;
     }
     out_positions[joint] = smoothed;
   }

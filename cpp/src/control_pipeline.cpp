@@ -223,7 +223,8 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
   const bool sim =
       publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet";
   c.require_reference = !sim;
-  // Same speed-up limit as the filter (hw-safety re-review #3, item 2).
+  // Same speed-up limit as the filter (hw-safety re-review #3, item 2);
+  // required for non-sim publishers (re-review #4 F7).
   if (const YAML::Node f = child(cfg, "filter"); present(f)) {
     if (const YAML::Node acc = child(f, "max_acceleration_rad_s2"); present(acc) && !acc.IsNull()) {
       const double a = as_double(acc, "filter.max_acceleration_rad_s2");
@@ -232,6 +233,9 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
       c.max_output_acceleration_rad_s2 = a;
     }
   }
+  if (!c.max_output_acceleration_rad_s2 && !sim)
+    throw std::invalid_argument("filter.max_acceleration_rad_s2 is required (finite > 0) for "
+                                "publisher '" + publisher_kind + "' (not a sim)");
   if (!(c.max_output_velocity_rad_s > 0.0)) {  // <= 0 or NaN: slew limiter disabled
     // The output slew limiter is the last bound on step jumps (e.g. after a
     // new-session filter reset); a non-sim publisher must not run without it.
@@ -390,8 +394,27 @@ void ControlPipeline::resync_after_interruption(double now) {
     filter_.reseed(sent, now - cfg_.cycle_dt);  // one normal cycle step from the sent pose
     for (const auto& [j, v] : sent) ik_seed_[j] = v;
   }
+  // Continuity from the SENT pose (/ output_gain): resume on the robot's own
+  // shoulder branch, canonical only when nothing was sent (re-review #4 F1).
   last_raw_.clear();
+  for (const auto& [j, v] : sent) {
+    double g = 1.0;
+    if (auto it = cfg_.output_gain.find(j); it != cfg_.output_gain.end()) g = it->second;
+    if (g != 0.0) last_raw_[j] = v / g;
+  }
   resync_ = false;
+}
+
+void ControlPipeline::on_operator_reacquired() {
+  // HOLD until a deadman release -> press, resync, and calibrate again: arm
+  // length / rest offsets belong to the previous person (re-review #4 F11).
+  safety_->latch_hold("operator re-acquired");
+  resync_ = true;
+  if (calibration_)
+    log_message(LogLevel::Warn, "operator re-acquired: recalibrating (" +
+                                    std::to_string(cfg_.calibration_frames) + " frames)");
+  calibration_.reset();
+  collector_ = CalibrationCollector(cfg_.calibration_frames);
 }
 
 void ControlPipeline::on_new_session(bool require_recalibration) {
@@ -470,12 +493,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
-  if (frame_in->operator_reacquired) {
-    // First acquisition / re-acquisition (possibly a bystander): HOLD until a
-    // deadman release -> press (hw-safety re-review #3, item 1).
-    safety_->latch_hold("operator re-acquired");
-    resync_ = true;
-  }
+  if (frame_in->operator_reacquired) on_operator_reacquired();
   // Smooth keypoints BEFORE alignment + IK (singularity noise suppression).
   const SkeletonFrame frame = smoother_.smooth(*frame_in);
   res.mean_confidence = numpy_mean_confidence(frame);

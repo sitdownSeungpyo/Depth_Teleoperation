@@ -616,12 +616,23 @@ TEST(AppRunnerDeadman, NonSimPublisherWithoutFlagKeepsDeadmanRequired) {
   EXPECT_EQ(r.no_deadman_override_warnings, 0);
 }
 
-TEST(AppRunnerDeadman, NonSimPublisherWithExplicitFlagFlowsWithLoudWarning) {
-  const DeadmanRun r = run_kind("udp", /*allow_no_deadman=*/true);
-  EXPECT_FALSE(r.deadman_required);
-  EXPECT_GT(r.cmds, 10u);
-  EXPECT_GT(r.emitted, 0u);
-  EXPECT_EQ(r.no_deadman_override_warnings, 1);
+// hw-safety re-review #4 F9 (Python parity): neither override exists for a
+// non-sim publisher — construction refuses them.
+TEST(AppRunnerDeadman, NonSimPublisherRefusesTheOverrides) {
+  for (int which = 0; which < 2; ++which) {
+    AppConfig ac;
+    ac.cfg = default_cfg();
+    ac.publisher_kind = "udp";
+    (which == 0 ? ac.allow_no_deadman : ac.allow_scripted_operator) = true;
+    EXPECT_THROW(AppRunner(std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
+                           [](std::function<void()> on_overflow) {
+                             return std::make_unique<itu::ReplaySource>(
+                                 arm_circle(), itu::ReplaySource::Pacing::Realtime,
+                                 std::move(on_overflow), true);
+                           }),
+                 std::invalid_argument)
+        << which;
+  }
 }
 
 TEST(AppRunnerDeadman, SimPublisherKeepsImplicitAllow) {
@@ -731,76 +742,9 @@ TEST(AppRunnerScripted, NonSimScriptedEstopIsAlwaysHonoured) {
   EXPECT_EQ(r.estop_reason, "estop hotkey");
 }
 
-TEST(AppRunnerScripted, NonSimOptInAppliesScriptedDeadmanWithLoudWarning) {
-  const ScriptedRun r = run_scripted("udp", true, {kDeadmanDown});
-  EXPECT_EQ(r.rejected, 0u);
-  EXPECT_EQ(r.opt_in_warnings, 1);
-  EXPECT_GT(r.emitted, 0u);
-  EXPECT_FALSE(r.estopped);
-}
-
-TEST(AppRunnerScripted, NonSimOptInScriptedResetCannotClearFaultLatch) {
-  for (const char* fault : {"watchdog", "sidecar session lost: eof", "control error: x"}) {
-    const ScriptedRun r = run_scripted("udp", true, {kResetDown, kResetUp}, fault);
-    EXPECT_TRUE(r.estopped) << fault;
-    EXPECT_EQ(r.estop_reason, fault);
-    EXPECT_EQ(r.fault_reset_refusals, 1) << fault;
-  }
-}
-
-// hw-safety re-review #1, through AppRunner: scripted estop latches "estop
-// hotkey", then a fault fires while latched, then the scripted reset comes.
-TEST(AppRunnerScripted, NonSimOptInScriptedResetCannotClearAFaultAfterAHotkeyLatch) {
-  for (const char* fault : {"watchdog", "sidecar session lost: eof", "event overflow"}) {
-    LogCapture log;
-    std::ifstream f(kRepo + "/tests/fixtures/arm_circle.jsonl", std::ios::binary);
-    std::stringstream ss;
-    std::string line;
-    for (int i = 0; i < 45 && std::getline(f, line); ++i) ss << line << '\n';
-    ss << R"({"event": "estop", "pressed": true, "t": 0.2})" << '\n'
-       << R"({"event": "estop", "pressed": false, "t": 0.3})" << '\n'
-       << kResetDown << '\n'   // t = 0.5
-       << kResetUp << '\n';
-    itu::ReplayData data = itu::parse_replay(ss);
-    const YAML::Node cfg = default_cfg();
-    itu::JointMap fb;
-    for (const auto& kv : cfg["safety"]["safe_pose"]) fb[kv.first.as<std::string>()] = 0.0;
-    AppConfig ac;
-    ac.cfg = cfg;
-    ac.publisher_kind = "udp";
-    ac.with_hotkey = true;
-    ac.allow_scripted_operator = true;
-    std::atomic<bool> faulted{false};
-    AppHooks hooks;
-    AppRunner* self = nullptr;
-    // The fault fires right after the scripted estop was applied (t = 0.2),
-    // i.e. while latched and before the reset at t = 0.5.
-    hooks.after_event = [&](const itu::OperatorEvent& e) {
-      if (e.key == "estop" && e.pressed && !faulted.exchange(true)) self->safety().trigger_estop(fault);
-    };
-    AppRunner runner(
-        std::move(ac), std::make_unique<FeedbackMockPublisher>(fb),
-        [&](std::function<void()> on_overflow) {
-          return std::make_unique<itu::ReplaySource>(std::move(data),
-                                                     itu::ReplaySource::Pacing::Realtime,
-                                                     std::move(on_overflow), false);
-        },
-        hooks);
-    self = &runner;
-    const itu::AppRunResult r = runner.run(nullptr, 10.0);
-    SCOPED_TRACE(fault);
-    EXPECT_TRUE(faulted.load());
-    EXPECT_TRUE(r.estopped) << "a fault after the hotkey latch needs a real operator";
-    EXPECT_EQ(runner.safety().estop_reasons(), (std::vector<std::string>{"estop hotkey", fault}));
-    EXPECT_EQ(log.count(LogLevel::Warn, "E-stop reset refused: latched by 'estop hotkey', '"), 1);
-  }
-}
-
-TEST(AppRunnerScripted, NonSimOptInScriptedResetClearsEstopHotkeyLatch) {
-  const ScriptedRun r = run_scripted("udp", true, {kResetDown, kResetUp}, "estop hotkey");
-  EXPECT_FALSE(r.estopped);
-  EXPECT_EQ(r.fault_reset_refusals, 0);
-}
+// (The former NonSimOptIn* tests exercised --allow-scripted-operator on a non-sim
+// publisher; that override is refused now — AppRunnerDeadman.
+// NonSimPublisherRefusesTheOverrides.)
 
 TEST(AppRunnerScripted, SimScriptedResetStillClearsAnyLatch) {
   const ScriptedRun r = run_scripted("mock", false, {kResetDown, kResetUp}, "watchdog");

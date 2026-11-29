@@ -266,7 +266,9 @@ JointCommand SafetyLayer::maybe_ramp_locked(const JointCommand& command, double 
     } else if (now - *loss_.started_at > cfg_.loss_grace_period_s && !loss_.ramping) {
       loss_.ramping = true;
       loss_.ramp_start = now;
+      // From the pose actually SENT (re-review #4 F12; Python _maybe_ramp).
       loss_.ramp_from = command.positions;
+      for (const auto& [j, v] : sent_pose_) loss_.ramp_from[j] = v;
       char msg[96];
       std::snprintf(msg, sizeof(msg), "tracking loss > %.2fs; ramping to safe pose",
                     cfg_.loss_grace_period_s);
@@ -353,12 +355,8 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
   JointMap out;
   std::map<std::string, std::tuple<double, double, double>> stepped;  // joint -> (ref, value, step)
   const auto& acc = cfg_.max_output_acceleration_rad_s2;
-  const bool accel_on = acc.has_value() && *acc > 0.0 && !loss_.ramping;
-  auto is_arm = [](const std::string& j) {
-    for (const auto& g : arm_groups())
-      if (std::find(g.begin(), g.end(), j) != g.end()) return true;
-    return false;
-  };
+  // Every joint, the D8 ramp included (re-review #4 F8 / F12).
+  const bool accel_on = acc.has_value() && *acc > 0.0;
   for (const auto& [joint, value] : cmd.positions) {
     std::optional<double> ref;
     double dt = dt_sent;
@@ -386,7 +384,7 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
       continue;
     }
     double step = vmax * dt;
-    if (accel_on && value != *ref && is_arm(joint)) {
+    if (accel_on && value != *ref) {
       const auto vit = sent_vel_.find(joint);
       const double vprev = vit == sent_vel_.end() ? 0.0 : vit->second;
       const double v_along = std::max(0.0, std::copysign(1.0, value - *ref) * vprev);
@@ -457,13 +455,34 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
       hold_latched_.reset();
     }
   }
-  if (estopped_.load() || !held || hold_latched_) {
+  if (estopped_.load() || !held) {
     // Hold the last command actually sent; never synthesise a pose.
     hold_locked(now);
     return;
   }
 
   const double conf = std::isfinite(mean_confidence) ? mean_confidence : 0.0;
+  if (hold_latched_) {
+    // Operator HOLD: no teleop tracking, but the D8 grace -> ramp -> E-stop
+    // still runs from the sent pose (re-review #4 F6; Python update()).
+    JointCommand base;
+    base.timestamp = command.timestamp;
+    base.source_frame_ts = command.source_frame_ts;
+    base.positions = sent_pose_;
+    const JointCommand ramped = maybe_ramp_locked(base, conf, now);
+    if (!loss_.ramping) {
+      hold_locked(now);
+      return;
+    }
+    const JointMap out = slew_locked(ramped, now);
+    if (!all_finite(out)) {
+      log_nonfinite_locked(now);
+      hold_locked(now);
+      return;
+    }
+    send_locked(out, ramped, now);
+    return;
+  }
   const JointMap out = slew_locked(maybe_ramp_locked(command, conf, now), now);
   if (!all_finite(out)) {  // e.g. a non-finite safe_pose
     log_nonfinite_locked(now);
@@ -471,6 +490,10 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
     return;
   }
   if (out.empty() && sent_pose_.empty()) return;  // no reference, nothing ever sent
+  send_locked(out, command, now);
+}
+
+void SafetyLayer::send_locked(const JointMap& out, const JointCommand& command, double now) {
   {
     const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;
     const double dt_v = last_send_time_.has_value()

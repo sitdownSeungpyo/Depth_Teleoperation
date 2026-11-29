@@ -141,6 +141,11 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   const double cycle_dt = cycle_dt_from_cfg(config_.cfg, loop_dt);
   const bool sim = is_sim_publisher(config_.publisher_kind);
   sim_ = sim;
+  // Python parity (re-review #4 F9): neither override exists for a non-sim
+  // publisher — a file or nothing never stands in for a human deadman there.
+  if (!sim && (config_.allow_no_deadman || config_.allow_scripted_operator))
+    throw std::invalid_argument("AppRunner: --allow-no-deadman / --allow-scripted-operator are "
+                                "sim publishers only (publisher '" + config_.publisher_kind + "')");
   scripted_operator_ok_ = sim || config_.allow_scripted_operator;
   const bool human = config_.hotkey == HotkeyKind::Win32;
   // A fake key state is a script, not a human: never on real hardware.
@@ -545,7 +550,10 @@ bool AppRunner::wakeup() {
     seen_session_ = sid;
   }
   std::optional<SkeletonFrame> frame;
-  if (!item->no_body) frame = std::move(item->frame);
+  if (!item->no_body)
+    frame = std::move(item->frame);
+  else if (item->frame.operator_reacquired)
+    pipeline_->on_operator_reacquired();  // the flag rides on a no_body item: not lost
   const auto& g = item->gravity_up ? item->gravity_up : gravity_cfg_;
   const StepResult res = pipeline_->on_frame(frame, now, g);
   ++frames_;

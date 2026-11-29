@@ -30,14 +30,12 @@
 //   Deadman: a replay with deadman/estop/reset events, or --deadman-script,
 //   needs the deadman (scripted by those events). Without them, sim publishers
 //   (mock, mujoco) run without a deadman (loud warning); a non-sim publisher
-//   (udp) still requires it — nothing moves — unless --allow-no-deadman is
-//   given (bench only; loud warning).
+//   (udp) still requires it — nothing moves. --allow-no-deadman and
+//   --allow-scripted-operator are refused (exit 2) for non-sim publishers
+//   (Python parity, hw-safety re-review #4 F9).
 //   Scripted operator events (replay deadman/reset, --deadman-script) are a
 //   file, not a human: for a non-sim publisher they are rejected (counted,
-//   rejected_events=N, one warning; estop presses still latch) unless
-//   --allow-scripted-operator is given (bench only; loud warning). Even then a
-//   scripted reset clears only an "estop hotkey" latch, never a fault
-//   (watchdog, source lost, control error, sidecar session lost, ...).
+//   rejected_events=N, one warning; estop presses still latch).
 //   --publisher udp needs an explicit --udp-host (the config default may be a
 //   robot address); --udp-port defaults to publisher.udp.port (else 9000).
 //   --publisher mujoco only when built with ITU_BUILD_NUMIK (model:
@@ -346,6 +344,8 @@ int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
   }
   ic.sidecar_cmd = ra.sidecar_cmd;
   ic.working_dir = ra.sidecar_cwd;
+  // A non-sim publisher needs operator re-acquisition reports (minor >= 1).
+  ic.require_operator_reacquired = !itu::is_sim_publisher(ra.publisher);
   if (ic.capture_fps <= 0.0) ic.capture_fps = 30.0;
 
   itu::AppConfig ac;

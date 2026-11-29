@@ -111,6 +111,10 @@ struct IpcSourceConfig {
   double max_result_age_s = 0.100;   // config ipc.max_result_age_s (provisional)
   double hello_timeout_s = 5.0;      // per pending connection, capped by the READY deadline
   double drain_s = 0.5;              // after our BYE, wait this long for the sidecar's BYE
+  // Refuse (HELLO_ACK accepted:false, config error, no respawn) a sidecar whose
+  // protocol minor is < 1: it cannot report operator re-acquisition. Set for
+  // non-sim publishers (re-review #4 F3; itu_replay / AppRunner).
+  bool require_operator_reacquired = false;
   double exit_wait_s = 2.0;          // then wait for the process to exit, then terminate
   double send_timeout_s = 0.5;       // a blocked send (peer not reading) -> session loss
   int image_w = 640, image_h = 480;  // HELLO_ACK image + synthetic capture size

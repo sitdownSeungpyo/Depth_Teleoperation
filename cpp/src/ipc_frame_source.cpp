@@ -1086,6 +1086,14 @@ void IpcFrameSource::run_session() {
           reject(p, "bad token", true, payload_pid(p.buf.data() + ipc::kHeaderSize, h.payload_len));
           continue;
         }
+        if (cfg_.require_operator_reacquired && m.body.value("minor", std::int64_t{0}) < 1) {
+          reject(p,
+                 "sidecar protocol minor " + std::to_string(m.body.value("minor", std::int64_t{0})) +
+                     " < 1 cannot report operator re-acquisition (body.operator_reacquired); "
+                     "required for a non-sim publisher",
+                 true, payload_pid(p.buf.data() + ipc::kHeaderSize, h.payload_len));
+          continue;
+        }
         sess = p.s;
         p.s = kBadSock;
         carry.assign(p.buf.begin() + static_cast<std::ptrdiff_t>(ipc::kHeaderSize + h.payload_len),
@@ -1154,6 +1162,10 @@ void IpcFrameSource::run_session() {
   const std::int64_t peer_minor = hello.value("minor", std::int64_t{0});
   const bool legacy_peer = peer_minor < 1;  // no body.operator_reacquired
   bool legacy_first_seen = false;
+  // operator_reacquired of a RESULT that is not delivered as a body frame
+  // (stale / late / no depth / unsupported): carried to the next delivered
+  // item so the HOLD is never skipped (re-review #4 F2).
+  bool pending_reacq = false;
   if (legacy_peer)
     log_message(LogLevel::Warn, "ipc: sidecar protocol minor " + std::to_string(peer_minor) +
                                     " < 1 reports no operator re-acquisition: the operator HOLD "
@@ -1170,6 +1182,13 @@ void IpcFrameSource::run_session() {
   auto on_result = [&](const json& b, double now) -> std::string {
     const auto fid = b.at("frame_id").get<std::uint64_t>();
     const std::string status = b.at("status").get<std::string>();
+    if (status == "ok") {
+      const auto bit = b.find("body");
+      if (bit != b.end() && bit->is_object())
+        if (const auto r = bit->find("operator_reacquired"); r != bit->end() && r->is_boolean() &&
+                                                             r->get<bool>())
+          pending_reacq = true;
+    }
     std::optional<FrameItem> item;
     {
       std::lock_guard<std::mutex> lk(mtx_);
@@ -1264,6 +1283,10 @@ void IpcFrameSource::run_session() {
             log_message(LogLevel::Warn, "ipc: sidecar frame error: " +
                                             (e != b.end() && e->is_string() ? e->get<std::string>()
                                                                             : std::string("?")));
+          }
+          if (pending_reacq) {
+            fi.frame.operator_reacquired = true;  // delivered (body or no_body item)
+            pending_reacq = false;
           }
           last_delivered_id_ = fid;
           ++stats_.delivered;

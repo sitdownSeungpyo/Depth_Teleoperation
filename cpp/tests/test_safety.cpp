@@ -850,3 +850,46 @@ TEST(Safety, OperatorHoldLatchClearsOnlyOnDeadmanEdge) {
   s2.latch_hold("operator re-acquired");
   EXPECT_FALSE(s2.hold_latched());  // no hotkey: logged, not enforced
 }
+
+// Re-review #4 F6: the operator HOLD does not block the D8 ramp to safe_pose.
+// F12: the ramp starts from the SENT pose. F8: the speed-up limit covers wrists.
+TEST(Safety, HoldKeepsD8RampFromSentPoseAndWristSpeedUpLimited) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 1.0 / 30.0;
+  cfg.loss_grace_period_s = 0.5;
+  cfg.ramp_to_safe_s = 1.5;
+  cfg.confidence_threshold = 0.5;
+  cfg.max_output_acceleration_rad_s2 = 30.0;
+  cfg.safe_pose = {{"r_shoulder_pitch", 0.0}, {"r_wrist_yaw", 0.0}};
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  for (int k = 0; k < 20; ++k) {
+    t = k / 30.0;
+    s.update(cmd({{"r_shoulder_pitch", 1.0}, {"r_wrist_yaw", 0.0}}), 1.0);
+  }
+  const double at_loss = pub.sent().back().at("r_shoulder_pitch");
+  s.latch_hold("source lost");
+  bool ramped = false;
+  for (int k = 20; k < 110; ++k) {  // 3 s of confidence 0 (D8 updates)
+    t = k / 30.0;
+    s.update(cmd({{"r_shoulder_pitch", 3.0}, {"r_wrist_yaw", 0.0}}), 0.0);
+    ramped = ramped || s.debug_state().ramping;
+    EXPECT_LE(pub.sent().back().at("r_shoulder_pitch"), at_loss + 1e-9);  // never tracks 3.0
+  }
+  EXPECT_TRUE(ramped);
+  EXPECT_NEAR(pub.sent().back().at("r_shoulder_pitch"), 0.0, 1e-6);  // reached safe_pose
+  EXPECT_TRUE(s.hold_latched());
+
+  RecordingPublisher pub2;
+  FakeHotkey hot2;
+  double t2 = 0.0;
+  SafetyLayer s2(&pub2, cfg, &hot2, [&t2] { return t2; });
+  hot2.press("space");
+  s2.update(cmd({{"r_wrist_yaw", 0.0}}), 1.0);
+  t2 = 1.0 / 30.0;
+  s2.update(cmd({{"r_wrist_yaw", 1.0}}), 1.0);
+  EXPECT_NEAR(pub2.sent().back().at("r_wrist_yaw"), 30.0 / 900.0, 1e-12);  // a dt^2 from rest
+}

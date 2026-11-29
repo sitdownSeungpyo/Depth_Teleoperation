@@ -155,7 +155,8 @@ class JointLimiterConfig:
     # the 5x violation check and the per-step clamp. 0.15 s ~ 4-5 frames at 30 fps;
     # continuous joints (dt = one frame) are unaffected.
     max_dt_s: float = 0.15
-    # Arm (ARM_GROUPS) speed-up limit, rad/s^2; None = off. A joint's step may
+    # Speed-up limit, rad/s^2; None = off (arm groups coordinated, other joints
+    # per joint; re-review #4 F8). A joint's step may
     # be at most (its previous velocity along the new step's direction, >= 0,
     # + max_acceleration * dt) * dt: a released / reseeded / reversing arm
     # accelerates from rest instead of stepping to the full velocity cap
@@ -281,6 +282,7 @@ class FilterAndLimiter:
                         grouped[joint] = (ref[0], ref[0], dt, limits, True)
                     else:
                         out_positions[joint] = ref[0]
+                        self._vel[joint] = 0.0
                     continue
 
             smoothed = self._filter_for(joint).update(target, timestamp)
@@ -289,12 +291,19 @@ class FilterAndLimiter:
                 grouped[joint] = (ref[0], smoothed, dt, limits, False)
                 continue
             if limits is not None:
-                # Per-step velocity clamp.
+                # Per-step velocity clamp (+ the speed-up limit for wrists /
+                # head / torso, per joint; re-review #4 F8).
                 if ref is not None:
                     delta_max = limits.max_velocity * dt
+                    acc = self.limiter.max_acceleration
+                    if acc is not None and smoothed != ref[0]:
+                        v_along = max(0.0, math.copysign(1.0, smoothed - ref[0]) * self._vel.get(joint, 0.0))
+                        delta_max = min(delta_max, (v_along + acc * dt) * dt)
                     smoothed = max(ref[0] - delta_max, min(smoothed, ref[0] + delta_max))
                 # Position clamp.
                 smoothed = max(limits.soft_min, min(smoothed, limits.soft_max))
+                if ref is not None:
+                    self._vel[joint] = (smoothed - ref[0]) / dt
 
             out_positions[joint] = smoothed
 

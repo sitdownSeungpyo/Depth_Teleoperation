@@ -389,7 +389,14 @@ TEST(FaultSafety, StaleRecoveryBeforeEstopResumesSlewLimited) {
   // actually sent, so the recovery frame's command starts there (within one
   // velocity step) instead of jumping toward the tracked target; the return is
   // velocity/acceleration limited and every sent step stays slew-bounded.
-  EXPECT_LE(max_abs_diff(rec->res.filtered->positions, before), h.v() * h.dt_cap());
+  // Joints with filter limits (default.yaml has none for shoulder yaw / torso:
+  // those pass the filter unclamped and are bounded by the safety slew only).
+  JointMap limited;
+  for (const auto& [j, x] : rec->res.filtered->positions)
+    if (itu::ControlPipelineConfig::from_yaml(itu::load_config(kRepo + "/config/default.yaml"))
+            .limiter.limits.count(j))
+      limited[j] = x;
+  EXPECT_LE(max_abs_diff(limited, before), h.v() * h.dt_cap());
   expect_slew_bounded(hist, h.v(), h.dt_cap());
   // ... and output converges back onto the tracked command.
   const auto lastc = h.last_cmd_before(kInf);

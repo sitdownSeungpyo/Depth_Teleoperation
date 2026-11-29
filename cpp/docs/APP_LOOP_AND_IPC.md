@@ -469,18 +469,27 @@ Field rules the codec enforces [D] (unknown keys are always ignored):
   a loss (possibly a different person). C++ copies it to `SkeletonFrame::operator_reacquired`;
   `ControlPipeline` then latches the SafetyLayer operator HOLD (below).
 
-**Operator HOLD (hw-safety re-review #3, item 1).** `SafetyLayer.latch_hold(reason)` makes
-every update re-send the sent pose until the deadman is released and pressed again (an
-edge; not cleared by the filter or by time). It is latched on `operator_reacquired` and
-whenever the source / operator lock is lost for longer than `source_timeout_s`
-(`on_source_timeout` after the first command). It is enforced only with a deadman hotkey
-backend: without one (`allow_without_deadman`, sim / CI) there is no edge to clear it, so
-it is logged once and ignored. The first commanding frame after the press resyncs the
-pipeline (canonical decomposition, filter reseeded from the sent pose).
-**Older sidecar (HELLO `minor` < 1)**, which never sends the field: the C++ frame source
-treats the first `ok` RESULT of each session as `operator_reacquired = true` (HOLD at every
-session start, warning logged); later losses latch through the source-timeout rule. A
-re-acquisition with no gap ≥ `source_timeout_s` is not detectable from such a sidecar.
+**Operator HOLD (hw-safety re-reviews #3 / #4).** `SafetyLayer.latch_hold(reason)` stops
+teleop tracking until the deadman is released and pressed again (an edge; not cleared by
+the filter or by time). It is latched on `operator_reacquired` (which also restarts the
+calibration window: no commands until recalibrated) and when the source / operator lock
+has been lost for `safety.hold_after_loss_s` (default 0.5 s = the D8 grace; shorter stalls
+resume by themselves). The HOLD does **not** block the D8 sequence: while tracking stays
+lost the robot still does grace → ramp to `safe_pose` (from the sent pose, speed-up
+limited) → E-stop at `source_estop_s`; otherwise it holds the sent pose. It is enforced
+only with a deadman hotkey backend (sim / CI without one: logged once, ignored). The first
+commanding frame after the press resyncs: filter reseeded from the sent pose, and the
+shoulder decomposition continues from the sent pose (its branch), canonical only when
+nothing was ever sent. The flag is sticky: a replaced, untaken frame (LatestSlot) or a
+RESULT that is not delivered as a body frame (stale / late / no depth / unsupported)
+carries it to the next delivered item, and a `no_body` item that carries it still
+latches the HOLD (AppRunner → `ControlPipeline::on_operator_reacquired`).
+**Older sidecar (HELLO `minor` < 1)**, which never sends the field: refused at the
+handshake (HELLO_ACK `accepted:false`, config error, no respawn) when the publisher is not
+a sim (`IpcSourceConfig::require_operator_reacquired`, set by itu_replay). With a sim
+publisher it is accepted and the first `ok` RESULT of each session counts as
+`operator_reacquired = true` (warning logged); later losses latch through
+`hold_after_loss_s`; a re-acquisition with no gap is not detectable from such a sidecar.
 
 ### 4.5 RESULT schema (`KeypointFrame` on the wire)
 
