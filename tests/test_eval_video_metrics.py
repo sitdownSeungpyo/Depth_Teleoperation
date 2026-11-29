@@ -271,3 +271,39 @@ def test_a5_standing_block_only_for_world_landmarks() -> None:
     assert M.evaluate_gate(dict(_good(), a5_cv=bad, a5_source="world3d_hip"))["A5"]["status"] == M.BLOCKED
     # RTMPose 2D + measured depth (production path): the depth lift is ours -> gated
     assert M.evaluate_gate(dict(_good(), a5_cv=bad, a5_source="pixel2d"))["A5"]["status"] == M.FAIL
+
+
+def test_group_ratio_per_side_decision_14() -> None:
+    # busy left arm vs its own fast segments, quiet right arm: pooling would dilute the driver
+    dq = {"l_shoulder_pitch": [0.10] * 20, "l_elbow": [0.05] * 20, "r_shoulder_pitch": [0.01] * 20}
+    drv = {"left": [0.10] * 20, "right": [0.01] * 20}
+    g = M.group_ratio_per_side(dq, drv)
+    assert g["per_side"]["left"]["ratio"] == pytest.approx(1.0)
+    assert g["per_side"]["right"]["ratio"] == pytest.approx(1.0)
+    assert g["ratio"] == pytest.approx(1.0)
+    assert M.group_ratio(dq, drv["left"] + drv["right"])["ratio"] == pytest.approx(1.0)  # p95 of the pool = 0.1
+    pooled = M.group_ratio(dq, drv["left"][:2] + drv["right"] * 3)  # quiet arm dominates the pool
+    assert pooled["ratio"] > 1.2
+    assert set(g["per_joint_p95"]) == set(dq)
+    # the worse side decides
+    g = M.group_ratio_per_side(dict(dq, r_elbow=[0.02] * 20), drv)
+    assert g["ratio"] == pytest.approx(2.0) and g["per_side"]["right"]["ratio"] == pytest.approx(2.0)
+    # a side without data is excluded; no side at all -> None (FAIL in the gate)
+    g = M.group_ratio_per_side({"l_elbow": [0.05] * 20}, {"left": [0.1] * 20, "right": [0.2] * 20})
+    assert g["per_side"]["right"]["ratio"] is None and g["ratio"] == pytest.approx(0.5)
+    g = M.group_ratio_per_side({"l_elbow": [0.05] * 20, "r_elbow": [0.05] * 20}, {"left": [0.1] * 20})
+    assert g["per_side"]["right"]["ratio"] is None and g["ratio"] == pytest.approx(0.5)
+    assert M.group_ratio_per_side({}, {"left": [0.1]})["ratio"] is None
+    # a still arm (driver p95 0) whose joints move is inf, not excluded
+    g = M.group_ratio_per_side({"l_elbow": [0.05] * 20, "r_elbow": [0.01] * 20},
+                               {"left": [0.1] * 20, "right": [0.0] * 20})
+    assert g["ratio"] == math.inf
+    assert M.group_ratio_per_side({"r_elbow": [0.0] * 20}, {"right": [0.0] * 20})["ratio"] == 0.0
+
+
+def test_a8b_gate_uses_the_per_side_arm_ratio() -> None:
+    a8b = {"numik": {"groups": {"arm": 1.1}, "max_velocity": 2.0,
+                     "arm_per_side": {"left": 1.1, "right": 0.9}, "info_arm_pooled": 1.6}}
+    assert M.evaluate_gate(dict(_good(), a8b=a8b))["A8b"]["status"] == M.PASS  # pooled is INFO only
+    a8b["numik"]["groups"]["arm"] = math.inf
+    assert M.evaluate_gate(dict(_good(), a8b=a8b))["A8b"]["status"] == M.FAIL

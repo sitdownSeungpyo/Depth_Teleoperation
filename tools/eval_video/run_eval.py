@@ -767,6 +767,7 @@ def compute_metrics(
         # A8 context: how fast the OPERATOR's segments turn (smoothed, aligned
         # input of the IK), rad/frame. A joint |dq| p95 near this is motion, not jitter.
         seg_rate: list[float] = []
+        seg_rate_side: dict[str, list[float]] = {s: [] for s in SIDES}  # A8b arm, decision 14
         prev_al = None
         for r in res:
             al = r.aligned.keypoints if (r is not None and r.aligned is not None) else None
@@ -779,6 +780,7 @@ def compute_metrics(
                         except KeyError:
                             continue
                         seg_rate.append(math.radians(M.angle_deg(d0, d1)))
+                        seg_rate_side[s].append(seg_rate[-1])
             prev_al = al
         md["operator_segment_rate_rad_per_frame"] = M.stats(seg_rate)
         # Supplement to A8 (not gated): commanded |dq| p95 against the operator's
@@ -824,8 +826,11 @@ def compute_metrics(
                             dq_grp["wrist"].setdefault(j, []).append(d)
                             at_cap.setdefault(j, []).append(dt > 0 and d >= 0.999 * vcap * dt)
             prev_i = i
+        # decision 14: the arm group is gated per side (each arm against its own
+        # segments); the pooled two-arm ratio of decision 5 stays as INFO.
         md["a8b_groups"] = {
-            "arm": M.group_ratio(dq_grp["arm"], seg_rate),
+            "arm": dict(M.group_ratio_per_side(dq_grp["arm"], seg_rate_side),
+                        info_pooled=M.group_ratio(dq_grp["arm"], seg_rate)),
             "wrist": M.group_ratio(dq_grp["wrist"], hand_rate),
         }
         md["operator_hand_rate_rad_per_frame"] = M.stats(hand_rate)
@@ -911,8 +916,11 @@ def compute_metrics(
                 grp = v["a8b_groups"][gname]
                 if grp["per_joint_p95"]:  # group present in this mode (numik: no wrist joints)
                     groups[gname] = grp["ratio"]
+            arm = v["a8b_groups"]["arm"]
             gi["a8b"][mname] = {"groups": groups,
-                                "max_velocity": max(v["max_sent_velocity"].values(), default=None)}
+                                "max_velocity": max(v["max_sent_velocity"].values(), default=None),
+                                "arm_per_side": {s: g["ratio"] for s, g in arm["per_side"].items()},
+                                "info_arm_pooled": arm["info_pooled"]["ratio"]}
         gi["a9"] = {m: max(v["saturation_filtered_soft"].values(), default=0.0) for m, v in modes.items()}
         # A10: operator hand-orientation turn rate (what the wrist retarget consumes)
         p95s = [v["operator_hand_rate_rad_per_frame"]["p95"] for v in modes.values()
@@ -1093,6 +1101,16 @@ def report_md(meta: dict[str, Any], m: dict[str, Any], gate: dict[str, Any]) -> 
             {k: md["operator_segment_rate_rad_per_frame"][k] for k in ("p50", "p95")}))
         L.append("- A8 supplement (commanded |dq| p95 vs operator turn rate p95): " + _fmt(md["a8_supplement"]))
         for gname, grp in md["a8b_groups"].items():
+            if gname == "arm":  # decision 14: per side, pooled = INFO
+                L.append(f"- A8b arm (per side, decision 14): ratio {_fmt(grp['ratio'])}; " + "; ".join(
+                    f"{s} {_fmt(g['ratio'])} = cmd {_fmt(g['cmd_dq_p95_max_joint'])} / driver "
+                    f"{_fmt(g['operator_rate_p95'])} (n {g['n_driver']})" for s, g in grp["per_side"].items())
+                    + "; per joint p95 " + _fmt(grp["per_joint_p95"]))
+                p = grp["info_pooled"]
+                L.append(f"- A8b arm INFO pooled (decision 5 definition): {_fmt(p['ratio'])} = cmd "
+                         f"{_fmt(p['cmd_dq_p95_max_joint'])} / driver {_fmt(p['operator_rate_p95'])} "
+                         f"(n {p['n_driver']})")
+                continue
             L.append(f"- A8b {gname}: ratio {_fmt(grp['ratio'])} = cmd {_fmt(grp['cmd_dq_p95_max_joint'])} / "
                      f"driver {_fmt(grp['operator_rate_p95'])} (n {grp['n_driver']}); per joint p95 "
                      + _fmt(grp["per_joint_p95"]))

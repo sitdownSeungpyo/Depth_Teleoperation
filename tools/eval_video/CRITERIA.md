@@ -82,8 +82,21 @@ Thresholds unchanged; these change what is gated and on which denominator.
      dropout vs 0.08 elsewhere.
    Fix in the sidecar hand path (tracker/hand_backend.py): per-side VIDEO-mode
    crop landmarkers, crop-size hysteresis (15 %), an orientation outlier gate
-   (> 24 rad/s vs the last accepted hand → hold it, at most 3 frames) and a
-   ≤ 100 ms dropout bridge; no added latency (nothing is delayed). 90-frame
+   and a ≤ 100 ms dropout bridge; no added latency (nothing is delayed). The
+   gate (as committed in 91e84d2): a hand whose palm frame (landmarks 0 / 5 / 17)
+   differs from the last ACCEPTED hand by more than `ORI_MAX_RATE_RAD_S` (24 rad/s)
+   × the frame step — the time since the previous temporal call (`detect()`),
+   not the time since the last accepted hand — is replaced by that last accepted
+   hand ("held"), at most `ORI_CONFIRM` = 3 frames in a row, then the new
+   orientation is accepted; the reference is dropped after `ORI_RESET_MS` = 200 ms
+   (right after a reset, with no previous call, the step is the time since the
+   last accepted hand). Before 91e84d2 the allowance was 24 rad/s × the time
+   since the last accepted hand, so it widened with every held frame (≥ π after
+   4 frames at 25 fps) and let MediaPipe's palm flips through during exactly
+   the flip sequences (wt_sofie: alternating ~2.5 rad flips accepted on the
+   2nd–3rd held frame). wt_sofie on 91e84d2 (cached detection, hand
+   post-processing replayed): A10 0.403 rad/frame at 25 fps = 0.336 at 30 fps
+   (PASS), A8b wrist 0.714. 90-frame
    nsl_anthem smoke, A10 p95: 0.876 (IMAGE crops) → 0.738 (VIDEO crops) →
    0.353 (+ gate) → 0.348 (+ hold, PASS). Full clips on 1babfe9 still failed
    (anthem 0.374, sofie 0.424 at 30 fps); second step (sidecar): One-Euro
@@ -159,6 +172,20 @@ Thresholds unchanged; these change what is gated and on which denominator.
    statistics but are printed by the CLI and listed in `metrics.json` /
    `report.md` with their errors; every other frame still gates (> 30° → FAIL).
    No other criterion and no other clip is affected.
+   Addendum (2026-11-30, diagnosis only, no gate change; A11 nsl_anthem stays
+   FAIL): the left-arm frames that still fail right after the exclusions
+   (k = 301–304 on 91e84d2: ubp 301–302 at 33.9 / 32.0°, upperbody_sim 301–303
+   up to 37.9°, numik 301–304 up to 38.0°; 301–306 in the earlier diagnosis) are
+   the command catching up, not a pipeline flip. At 294–300 the operator's
+   aligned forearm turns 7–11 rad/s (upper arm < 1 rad/s) and the raw
+   analytic_ubp command moves shoulder yaw at up to 16.3 rad/s and the elbow at
+   7–10 rad/s, while the approved output limits are 3 rad/s slew + 30 rad/s²
+   acceleration. The filtered command trails the raw one by up to 0.94 rad
+   (shoulder yaw, k 296) / 0.88 rad (elbow, k 300), which at 3 rad/s is
+   ≥ 0.3 s of catch-up. The orchestrator's diagnosis puts the catch-up of the
+   sent pose at > 0.5 s, beyond the 250 ms lag tolerance of decision 8 (sent-pose
+   timing not re-measured here; `scratchpad/fx/d1314/slew_probe.py` measures the
+   operator and raw / filtered rates).
 10. **Operator lock (SAFETY, 2026-11-29; `tracker/operator_lock.py`).** Both
     body backends keep ONE operator with continuity instead of "person 0"
     (RTMPose returned people in detector order: 104 person-switch jumps in 668
@@ -286,6 +313,58 @@ Thresholds unchanged; these change what is gated and on which denominator.
     (RTMPose, scale jump); the sidecar output on nsl_anthem / wt_sofie is
     identical to 1e17044 frame for frame.
 
+14. **A8b arm group per side (2026-11-30).** Decision 5 divided the fastest arm
+    joint's `|Δq|` p95 (either arm) by the p95 of all four segment series
+    pooled over both arms, so a quieter arm and the slower upper arms lowered
+    the denominator of the busier arm's joints. Now each arm's ratio = that
+    arm's max-joint `|Δq|` p95 (shoulder pitch / roll / yaw, elbow) / that same
+    arm's upper-arm + forearm turn-rate p95 (same consecutive aligned pairs as
+    before, split by side); the group passes when both sides are ≤ **1.2**. A
+    side without joint deltas or without driver samples is excluded; no side
+    at all = FAIL (as before); a side with data whose driver p95 is 0 is inf
+    (FAIL), never excluded (`metrics.group_ratio_per_side`). The pooled value is
+    still reported (`info_arm_pooled`, INFO). Wrist group, velocity limit and
+    threshold unchanged. Evidence (91e84d2, cached detection, hand
+    post-processing replayed; `scratchpad/fx/a8bdefs.py`, `d1314/`): the
+    filtered arm-joint `|Δq|` p95 is ≤ the raw (pre-filter) command's for every
+    arm joint, mode and clip (the filter removes motion, it adds none); driver
+    p95 per side nsl_anthem left 0.160 / right 0.087 vs pooled 0.124 rad/frame,
+    wt_sofie 0.161 / 0.100 vs 0.129. Arm ratio left / right (pooled):
+    nsl_anthem ubp 0.861 / 0.850 (1.114), upperbody_sim 1.268 / 1.450 (1.640),
+    numik 1.246 / 1.335 (1.611) → still FAIL on upperbody_sim and numik;
+    wt_sofie ubp 0.822 / 0.936 (1.023), upperbody_sim 1.093 / 1.168 (1.360),
+    numik 1.086 / 0.780 (1.352) → PASS. On nsl_anthem the remaining excess is
+    not filter jitter (filtered ≤ raw): the raw retarget / IK command turns the
+    joints faster than the segments turn (joint-space amplification), which
+    this criterion still reports as a FAIL.
+
+15. **A11 rule-based model-inconsistency exclusion: evaluated 2026-11-30 and
+    REJECTED (not a gate mechanism; do not retry in this form).** Proposal: on
+    MediaPipe world landmarks, exclude an A11 side-frame automatically when the
+    model's 3D forearm contradicts its own 2D (instead of decision 9's
+    hand-picked list), failing A11 when > 5 % of a mode's gated side-frames are
+    excluded. Tested definition (pinhole, principal point at the image centre,
+    long-side FOV <= 75 deg so f >= f_min; scale k = 2D / 3D in-plane shoulder
+    width): *length* = 3D forearm < 0.8 x L_min, L_min = (l2 / k) * max(0, 1 +
+    min(dz_near, 0) * k / f_min) / sqrt(1 + r^2), r = |elbow px - centre| / f_min;
+    *direction* = in-plane 3D vs 2D direction > 30 deg + asin(r |dz| / |dxy|)
+    for a 2D forearm >= 0.25 x shoulder width. A true pinhole projection is
+    never flagged (checked on 400 random arms), so every flag is a real
+    disagreement. Evidence (91e84d2, cached detection; `scratchpad/fx/d1314/`,
+    code kept in `d1314/d15_backup/`):
+    - nsl_anthem: 129 / 129 / 130 of 1798 / 1798 / 1856 side-frames (ubp /
+      upperbody_sim / numik) = 7.2 / 7.2 / 7.0 % -> A11 FAIL on the 5 % guard
+      alone. Most flagged frames are *length* flags with a length ratio of
+      about 0.75 and the in-plane direction within 5 deg (e.g. right arm 170-183,
+      582-586), with A11 errors < 5 deg: the test catches MediaPipe's systematic
+      limb / shoulder-width scale bias (as decision 11 found for the sidecar
+      gate), not outliers. Of decision 9's frames it flags only 298; 299-301
+      (direction 31.5 / 29.6 / 31.1 deg vs allowance 31.6 / 32.2 / 35.0 deg, length
+      ratio 0.88-0.91) would be re-gated at 34.9-39.1 deg.
+    - wt_sofie: 19 of 2908 / 2908 / 2966 (0.65 %), all left arm, A11 errors
+      <= 5.1 deg; A11 PASS with or without it.
+    Decision 9's list stays in `clips.json` unchanged.
+
 **In-domain validation of the production path requires a RealSense capture on
 the real rig (hardware step for the user).** See "A on RGB-D" below.
 
@@ -348,7 +427,7 @@ run used.
 | A6 | analytic FK consistency | p50 ≤ 2°, p95 ≤ 5°, every kinematics table | MuJoCo FK of the model named by the run's `retarget.robot.kinematics` (see FK models) of the **raw** analytic command (after output gain, before filter) vs the aligned operator upper-arm (elbow) and forearm (wrist) directions mapped by `operator_to_robot_R`; max of the two; arm-frames with any arm joint within 1e-3 rad of a soft/IK limit excluded (count reported). Filtered-command FK reported too. |
 | A7 | numik IK | residual p95 ≤ 1.0 cm, convergence ≥ 99 % | per solve, `|target − FK|` for elbow and wrist (targets as `RobotModel.solve_arm` built them, incl. the step limiter); "reachable" = solution not at an IK joint limit; converged = `‖[e_elbow; e_wrist]‖ < robot.ik.pos_tol` (the DLS stop rule). Both over reachable solves; all-solve rate also reported. |
 | A8 | smoothness — INFO (decision 4) | filtered `|Δq|` p95 ≤ 0.05 rad/frame (max over arm joints); sent velocity ≤ 3 rad/s | filtered = TeleopStep filter output (consecutive cmd frames); sent = what `SafetyLayer` passed to the (capture) publisher, velocity per joint between consecutive sends on the virtual clock. Context metric: operator segment turn rate (rad/frame). `a8_supplement` = commanded max-joint `|Δq|` p95 vs operator turn-rate p95 (`ratio`, `pipeline_added_p95`). |
-| A8b | pipeline-added jitter (decisions 4, 5) | per joint group ratio ≤ 1.2 per mode; max sent velocity ≤ 3 rad/s | arm group: filtered max-joint `|Δq|` p95 / operator upper-arm + forearm turn-rate p95; wrist group: filtered max-joint `|Δq|` p95 / operator hand-orientation turn-rate p95 (hand frame from hand wrist / index MCP / pinky MCP, pairs without a hand excluded from both); both on the smoothed aligned input of the IK, consecutive cmd frames; missing ratio of a commanded group = FAIL. Also reported: `wrist_at_velocity_cap`. |
+| A8b | pipeline-added jitter (decisions 4, 5, 14) | per joint group ratio ≤ 1.2 per mode (arm: each side); max sent velocity ≤ 3 rad/s | arm group, per side (decision 14): that arm's filtered max-joint `|Δq|` p95 / that arm's operator upper-arm + forearm turn-rate p95 (pooled two-arm ratio = INFO); wrist group: filtered max-joint `|Δq|` p95 / operator hand-orientation turn-rate p95 (hand frame from hand wrist / index MCP / pinky MCP, pairs without a hand excluded from both); both on the smoothed aligned input of the IK, consecutive cmd frames; missing ratio of a commanded group = FAIL. Also reported: `wrist_at_velocity_cap`. |
 | A10 | hand-orientation input (decision 6) | p95 ≤ 0.35 rad/frame at 30 fps (× fps/30) | operator hand frame (hand wrist / index MCP / pinky MCP on the aligned IK input) relative rotation between consecutive cmd frames; max over modes. Not PASS → the A8b wrist group is INVALID. Info: the same rate without sidecar-held hands. |
 | A11 | commanded motion vs operator (decisions 7, 8) | wrist speed ratio p95 ≤ 1.5; lag-tolerant FK forearm error ≤ 30° on every frame | per mode, every cmd frame incl. limit-saturated ones; commanded = the SENT pose at the frame time; forearm error = min over d ∈ [0, 250 ms] vs the operator at t − d; ratio = FK wrist speed (relative to the shoulder) / (best-matching delayed operator wrist speed relative to the shoulder × robot/operator arm length + 0.05 m/s), slew-limited catch-up capped at 1. INFO: zero-lag versions, L1 command lag. |
 | A9 | limit saturation | ≤ 10 % per joint | filtered command within 1e-3 rad of `filter.mechanical_limits × joint_limits_factor`. (Elbow at 0 = a straight arm also counts.) |

@@ -48,8 +48,8 @@ CRITERIA: dict[str, dict[str, Any]] = {
     "A8": {"desc": "INFO (decision 2026-11-29): filtered |dq| per frame p95 (rad) and max sent "
                    "velocity (rad/s) -- measures clip content, not gated",
            "max_dq_p95": 0.05, "max_velocity": 3.0},
-    "A8b": {"desc": "pipeline-added jitter per joint group vs its own driver (arm joints / "
-                    "operator upper-arm+forearm turn rate; wrist joints / operator hand-orientation "
+    "A8b": {"desc": "pipeline-added jitter per joint group vs its own driver (arm joints per side / "
+                    "that arm's operator upper-arm+forearm turn rate; wrist joints / operator hand-orientation "
                     "turn rate), commanded max-joint |dq| p95 / driver p95, per mode; and max "
                     "sent velocity (rad/s)",
             "max_ratio": 1.2, "max_velocity": 3.0},
@@ -133,6 +133,25 @@ def group_ratio(dq: Mapping[str, Sequence[float]], driver: Sequence[float]) -> d
     return {"per_joint_p95": per, "cmd_dq_p95_max_joint": cmd, "operator_rate_p95": op,
             "n_driver": len(driver),
             "ratio": None if cmd is None or not op else cmd / op}
+
+
+def group_ratio_per_side(dq: Mapping[str, Sequence[float]],
+                         driver: Mapping[str, Sequence[float]]) -> dict[str, Any]:
+    """A8b arm group per arm (decision 14, 2026-11-30): each side's max-joint
+    ``|dq|`` p95 (``l_*`` / ``r_*`` joints) over THAT side's driver p95.
+    ``ratio`` = max over the sides that have both joint deltas and driver
+    samples (a side without data is excluded; no side -> None = FAIL). A side
+    whose driver p95 is 0 while it has data is inf (or 0 if its joints did not
+    move either), never an exclusion. ``per_joint_p95`` = union over sides."""
+    per_side: dict[str, dict[str, Any]] = {}
+    for side in ("left", "right"):
+        g = group_ratio({j: v for j, v in dq.items() if j.startswith(side[0] + "_")}, driver.get(side, ()))
+        if g["ratio"] is None and g["cmd_dq_p95_max_joint"] is not None and g["operator_rate_p95"] is not None:
+            g["ratio"] = math.inf if g["cmd_dq_p95_max_joint"] > 0 else 0.0
+        per_side[side] = g
+    ratios = [g["ratio"] for g in per_side.values() if g["ratio"] is not None]
+    return {"per_side": per_side, "ratio": max(ratios) if ratios else None,
+            "per_joint_p95": {j: v for g in per_side.values() for j, v in g["per_joint_p95"].items()}}
 
 
 def shoulder_frac(kp2d: Sequence[Mapping[str, Sequence[float]] | None], widths: Sequence[float]) -> float | None:
@@ -472,7 +491,8 @@ def evaluate_gate(m: Mapping[str, Any], blocked: Mapping[str, str] | None = None
       a4_swaps, a5_cv{upper_arm, forearm, shoulder_width} (max over sides),
       a6{p50, p95}, a7{residual_p95_m, convergence}, a8{mode: {dq_p95,
       max_velocity}} (INFO), a8b{mode: {groups: {arm: ratio, wrist: ratio}, max_velocity}}
-      (a group absent from a mode -- numik has no wrist joints -- is not gated),
+      (a group absent from a mode -- numik has no wrist joints -- is not gated;
+      arm = max over the per-side ratios, decision 14; other keys are reported only),
       a9{mode: max_fraction}, a10{p95_rad_per_frame, fps}, shoulder_frac
       (operating-domain check), a11{mode: {ratio_p95, forearm_err_max_deg}}.
       While A10 is not PASS, the wrist group of A8b
