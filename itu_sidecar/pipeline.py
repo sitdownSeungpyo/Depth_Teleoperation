@@ -14,7 +14,10 @@ from the body's ``wrist_image_xy``), all inside the sidecar. RGB in, no depth:
 Backends are built by ``app.main._build_body_backend`` / ``_build_hand_backend``
 from the same config keys as Python live (``tracker.realsense.*``), so the
 optional fallbacks are the same too (e.g. HMR2 module not importable -> MediaPipe);
-HELLO reports the backend actually built. Everything heavy (app.main, tracker,
+HELLO reports the backend actually built. Every 2D detection passes a temporal
+left/right label guard (``tracker.lr_guard``) before lift / adapters / hands; the
+hand backend gets a per-side forearm length (px) as crop-size hint when it
+supports one (``accepts_hand_scale``). Everything heavy (app.main, tracker,
 numpy, mediapipe, rtmlib, torch) is imported lazily: ``import itu_sidecar`` and
 the fake engine work without ML deps.
 """
@@ -22,6 +25,7 @@ the fake engine work without ML deps.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any
 
@@ -87,6 +91,7 @@ class PipelineEngine:
         device: str = "cpu",
         body_backend: str | None = None,
         hand_backend: str | None = None,
+        lr_guard: bool = True,
     ) -> None:
         self.body = body
         self.hand = hand
@@ -96,6 +101,15 @@ class PipelineEngine:
         self.device = device
         self._last_ts_ms = -1
         self.hand_failures = 0
+        # Temporal L/R label guard on the 2D detection (tracker/lr_guard.py),
+        # before any lift: a swapped frame is relabelled, an untrustworthy one
+        # becomes no_body. HMR2 (camera3d_model) has no Raw2D -> not guarded.
+        from tracker.lr_guard import LRConsistencyGuard
+
+        self.lr_guard = (
+            LRConsistencyGuard(min_score=float(getattr(body, "_min_visibility", 0.5)))
+            if lr_guard else None
+        )
 
     def load(self) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -123,26 +137,58 @@ class PipelineEngine:
         self._last_ts_ms = ts
         return ts
 
-    def _infer_body(self, rgb: Any, ts: int) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    def _detect_2d(self, rgb: Any, ts: int) -> Any:
+        raw = self.body.detect_2d(rgb, ts)
+        return raw if self.lr_guard is None else self.lr_guard.apply(raw)
+
+    def _infer_body(self, rgb: Any, ts: int) -> tuple[dict[str, Any] | None, dict[str, Any], Any]:
+        """(body payload, wrist_image_xy, Raw2D or None)."""
         if self.body_kind == "pixel2d":
-            raw = self.body.detect_2d(rgb, ts)
-            return (None, {}) if raw is None else (adapters.body_pixel2d(raw), raw.wrist_image_xy)
+            raw = self._detect_2d(rgb, ts)
+            return (None, {}, None) if raw is None else (adapters.body_pixel2d(raw), raw.wrist_image_xy, raw)
         if self.body_kind == "world3d_hip":
-            raw = self.body.detect_2d(rgb, ts)
+            raw = self._detect_2d(rgb, ts)
             if raw is None:
-                return None, {}
+                return None, {}, None
             det = self.body.lift(raw, None)
         else:
+            raw = None
             det = self.body.detect(rgb, ts, None)
             if det is None:
-                return None, {}
-        return adapters.body_3d(det, self.body_kind), det.wrist_image_xy
+                return None, {}, None
+        return adapters.body_3d(det, self.body_kind), det.wrist_image_xy, raw
 
-    def _infer_hands(self, rgb: Any, ts: int, wrist_image_xy: dict[str, Any]) -> list[dict[str, Any]]:
+    def _hand_scale_px(self, raw: Any) -> dict[str, float]:
+        """Per side forearm length (px) from the 2D detection; 0.6 x shoulder
+        width when the elbow or wrist is below min_visibility."""
+        if raw is None:
+            return {}
+        min_s = float(getattr(self.body, "_min_visibility", 0.5))
+        kp, sc = raw.keypoints_px, raw.score
+
+        def ok(n: str) -> bool:
+            return n in kp and sc.get(n, 0.0) >= min_s and all(math.isfinite(x) for x in kp[n])
+
+        out: dict[str, float] = {}
+        sw = (math.dist(kp["left_shoulder"], kp["right_shoulder"])
+              if ok("left_shoulder") and ok("right_shoulder") else None)
+        for s in ("left", "right"):
+            if ok(f"{s}_elbow") and ok(f"{s}_wrist"):
+                out[s] = math.dist(kp[f"{s}_elbow"], kp[f"{s}_wrist"])
+            elif sw:
+                out[s] = 0.6 * sw
+        return out
+
+    def _infer_hands(
+        self, rgb: Any, ts: int, wrist_image_xy: dict[str, Any], raw: Any = None
+    ) -> list[dict[str, Any]]:
         if self.hand is None or not wrist_image_xy:
             return []
         try:
-            dets = self.hand.detect(rgb, ts, wrist_image_xy)
+            if getattr(self.hand, "accepts_hand_scale", False):
+                dets = self.hand.detect(rgb, ts, wrist_image_xy, hand_scale_px=self._hand_scale_px(raw))
+            else:
+                dets = self.hand.detect(rgb, ts, wrist_image_xy)
         except Exception as e:  # noqa: BLE001 - Python live also drops the hands only
             self.hand_failures += 1
             log.debug("hand backend detect failed: %s", e)
@@ -155,8 +201,8 @@ class PipelineEngine:
         try:
             rgb = frame_to_rgb(fh, frame.pixels)
             ts = self._timestamp_ms(fh.capture_ns)
-            body, wrists = self._infer_body(rgb, ts)
-            hands = [] if body is None else self._infer_hands(rgb, ts, wrists)
+            body, wrists, raw = self._infer_body(rgb, ts)
+            hands = [] if body is None else self._infer_hands(rgb, ts, wrists, raw)
         except Exception as e:  # noqa: BLE001 - one bad frame is status "error" (§4.8)
             log.warning("inference failed on frame %d: %s", fh.frame_id, e)
             return adapters.result(

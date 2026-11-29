@@ -1,0 +1,51 @@
+# Evaluation config: config/ubp.yaml + overrides that make the robot command
+# geometrically comparable with the operator pose (FK consistency, A6/A9).
+# Production keeps its own values; run with --config config/ubp.yaml to see them.
+include:
+  - ../../config/ubp.yaml
+
+tracker:
+  realsense:
+    body_backend: mediapipe       # --backend overrides
+    use_world_landmarks: true     # MediaPipe -> world3d_hip (sidecar kind)
+    rtmpose_device: cpu           # no CUDA assumed
+    hmr2_device: cpu
+
+retarget:
+  # production: r/l_elbow 3.0 (operator elbow flex amplified 3x) -> the commanded
+  # elbow is intentionally NOT the operator's elbow; neutral gains for evaluation.
+  output_gain:
+    r_shoulder_pitch: 1.0
+    l_shoulder_pitch: 1.0
+    r_shoulder_roll: 1.0
+    l_shoulder_roll: 1.0
+    r_shoulder_yaw: 1.0
+    l_shoulder_yaw: 1.0
+    r_elbow: 1.0
+    l_elbow: 1.0
+    r_wrist_yaw: 1.0
+    l_wrist_yaw: 1.0
+    r_wrist_pitch: 1.0
+    l_wrist_pitch: 1.0
+  # production: auto-captured from the first calibration_frames (operator's
+  # natural pose -> robot zero). A public clip has no calibration pose, so the
+  # offsets would be whatever the signer did in the first second; zero them.
+  rest_offsets:
+    r_shoulder_pitch: 0.0
+    l_shoulder_pitch: 0.0
+    r_shoulder_roll: 0.0
+    l_shoulder_roll: 0.0
+    r_shoulder_yaw: 0.0
+    l_shoulder_yaw: 0.0
+    r_elbow: 0.0
+    l_elbow: 0.0
+    r_wrist_yaw: 0.0
+    l_wrist_yaw: 0.0
+    r_wrist_pitch: 0.0
+    l_wrist_pitch: 0.0
+    torso_yaw: 0.0
+    neck_yaw: 0.0
+    head_pitch: 0.0
+
+publisher:
+  type: mock
