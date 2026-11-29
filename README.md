@@ -160,10 +160,15 @@ tracker:
 
 ## Running
 
+`app/main.py` enforces a deadman rule: hardware publishers (`dynamixel`, `udp`)
+must pass `--deadman` with no override, while simulator publishers (`mock`,
+`mujoco`, `pybullet`) need either `--deadman` or the explicit
+`--allow-no-deadman`.
+
 ### Simulation (MuJoCo, recommended)
 
 ```powershell
-.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher mujoco
+.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher mujoco --allow-no-deadman
 ```
 
 Calibration instructions are printed to the console (drop both arms naturally,
@@ -187,11 +192,20 @@ confidence + whether the hand was detected.
 
 `--deadman`: commands flow only while `space` is held; `esc` triggers E-stop.
 
+- **Bench validation:** the Dynamixel publisher refuses teleop until
+  `joint_directions.validated` is `true` in `config/publisher.yaml`. Until then,
+  check each joint's direction in jog mode: `--dxl-jog JOINT` moves only `JOINT`
+  (within ±0.2 rad, at most 0.3 rad/s), and `--dxl-jog-scripted` (used with
+  `--dxl-jog`) drives `JOINT` with a fixed sine instead of the tracked pose.
+- **Torque on exit:** `on_exit: hold` is the default, so torque stays on after the
+  program exits and the robot holds its last pose. Power the robot down with the
+  hardware E-stop / power switch, with the arms supported.
+
 ### Mock JSONL replay (no camera)
 
 ```powershell
 python -m tests.generate_fixtures                # once
-python -m app.main --config .\config\default.yaml --tracker mock --publisher mock `
+python -m app.main --config .\config\default.yaml --tracker mock --publisher mock --allow-no-deadman `
                   --replay .\tests\fixtures\arm_circle.jsonl --duration 5
 ```
 
