@@ -39,7 +39,7 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 class SpySafety : public SafetyCalls {
  public:
-  void update(const JointCommand& c, double conf) override {
+  void update(const JointCommand& c, double conf, std::optional<bool>) override {
     calls.push_back("update");
     updates.push_back(c);
     confs.push_back(conf);

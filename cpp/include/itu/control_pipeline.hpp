@@ -47,7 +47,10 @@ namespace itu {
 class SafetyCalls {
  public:
   virtual ~SafetyCalls() = default;
-  virtual void update(const JointCommand& command, double mean_confidence) = 0;
+  // deadman_sample: SafetyLayer::update (the pipeline's per-frame sample, or
+  // nullopt).
+  virtual void update(const JointCommand& command, double mean_confidence,
+                      std::optional<bool> deadman_sample) = 0;
   virtual void note_alive() = 0;
   virtual void trigger_estop(const std::string& reason) = 0;
   // Interruption check (TeleopStep._resync_after_interruption). Defaults: never
@@ -57,14 +60,16 @@ class SafetyCalls {
   virtual bool deadman_held() { return true; }
   virtual void latch_hold(const std::string& /*reason*/) {}
   virtual std::optional<std::string> hold_latched() const { return std::nullopt; }
-  virtual bool hold_pending() { return false; }
+  virtual bool hold_pending(bool /*deadman_sample*/) { return false; }
   virtual JointMap initial_reference_pose() { return {}; }
 };
 
 class SafetyLayerCalls final : public SafetyCalls {
  public:
   explicit SafetyLayerCalls(SafetyLayer& s) : s_(s) {}
-  void update(const JointCommand& c, double conf) override { s_.update(c, conf); }
+  void update(const JointCommand& c, double conf, std::optional<bool> deadman) override {
+    s_.update(c, conf, deadman);
+  }
   void note_alive() override { s_.note_alive(); }
   void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }
   SafetyLayer::DebugState debug_state() const override { return s_.debug_state(); }
@@ -72,7 +77,7 @@ class SafetyLayerCalls final : public SafetyCalls {
   bool deadman_held() override { return s_.deadman_held(); }
   void latch_hold(const std::string& reason) override { s_.latch_hold(reason); }
   std::optional<std::string> hold_latched() const override { return s_.hold_latched(); }
-  bool hold_pending() override { return s_.hold_pending(); }
+  bool hold_pending(bool deadman) override { return s_.hold_pending(deadman); }
   JointMap initial_reference_pose() override { return s_.initial_reference_pose(); }
 
  private:
@@ -206,10 +211,11 @@ class ControlPipeline {
   void remember_filtered(const JointCommand& cmd);
   // TeleopStep._remember_raw / _resync_after_interruption.
   void remember_raw(const JointMap& raw);
-  void resync_after_interruption(double now);
+  // Returns this frame's single deadman sample (passed to its update()).
+  bool resync_after_interruption(double now);
   void init_retarget_limits();
   StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
-                         StepResult res);
+                         StepResult res, bool deadman);
 
   ControlPipelineConfig cfg_;
   std::unique_ptr<SafetyLayerCalls> owned_calls_;

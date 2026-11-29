@@ -263,6 +263,7 @@ for each item in merged(frames, events) in time order (event before frame on equ
     # (B) then the item itself, at its own time:
     vclock.t = t_item
     if event:  ScriptedHotkey.apply(event); if reset press edge: safety.reset_estop()
+               if estop press: safety.trigger_estop("estop hotkey")   # as AppRunner (re-review #6)
     if gap:    # no item; ticks inside [t, t+duration] are handled by (A) of the next item
                pass
     if frame:  vclock.t = t_item + proc_delay

@@ -8,7 +8,8 @@
 //       vclock = next_tick; safety.watchdog_tick(); step.on_source_timeout(vclock)
 //       next_tick += cycle_dt
 //     vclock = item.t                             # (B) the item itself
-//     event: hotkey.apply(e); reset press edge -> safety.reset_estop()
+//     event: hotkey.apply(e); reset press edge -> safety.reset_estop();
+//            estop press -> safety.trigger_estop("estop hotkey") (as AppRunner)
 //     gap:   nothing (its silence is covered by (A) of the next item)
 //     frame: vclock = item.t + proc_delay; step.on_frame(frame @ item.t, now=vclock)
 //            safety.watchdog_tick()               # mirrors app/main.py:465
@@ -73,7 +74,8 @@ class LockstepDriver {
   using ItemDone = std::function<void(std::size_t index, const ReplayItem& item)>;
   using Trace = std::function<void(const LockstepCall& call)>;
 
-  // hotkey may be null: events are then traced but have no effect (no reset).
+  // hotkey may be null: events are then traced; no reset, but an estop press
+  // still latches (as AppRunner::apply_event).
   // Throws std::invalid_argument on a bad cycle_dt / proc_delay.
   LockstepDriver(VirtualClock& clock, SafetyLayer& safety, LockstepStep& step,
                  ScriptedHotkey* hotkey, LockstepConfig config);

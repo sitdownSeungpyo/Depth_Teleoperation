@@ -252,6 +252,8 @@ def test_operator_estop_hold_reset_refused_then_reset_and_resume() -> None:
     assert all(r["sent"] == [] for r in by_t(0.0, 0.5))  # before the deadman press
     assert any(r["sent"] for r in by_t(1.2, 3.0))
     assert not any(r["estopped"] for r in by_t(0.0, 5.0))
+    # the scripted estop press latches at its own event (re-review #6 item 4)
+    assert next(r for r in recs if abs(r["t"] - 5.01) < 1e-9 and r["stage"] == "event")["estopped"]
     assert all(r["estopped"] for r in by_t(5.05, 7.0))   # reset at 6.01 refused (held)
     assert not any(r["estopped"] for r in by_t(7.02, 9.0))  # reset at 7.01 accepted
     # while estopped / released, output holds the last sent pose

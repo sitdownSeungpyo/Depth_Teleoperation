@@ -981,3 +981,38 @@ TEST(Safety, Rr5HoldBranchSendsNothingWhenNothingWasEverSent) {
   EXPECT_TRUE(pub.sent().empty());
   EXPECT_TRUE(s.sent_pose().empty());
 }
+
+// hw-safety re-review #6 item 2 (Python test_hw_safety_rr6): update() with the
+// pipeline's deadman sample commands only if that sample AND its own read say
+// held; a press only update() saw neither commands nor clears a HOLD.
+TEST(Safety, Rr6UpdateHonoursThePipelineDeadmanSample) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.max_output_acceleration_rad_s2 = 30.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  s.update(cmd({{"a", 0.0}}), 1.0);
+  t = 1.0 / 30.0;
+  s.update(cmd({{"a", 1.0}}, t), 1.0, false);  // sample: released
+  EXPECT_EQ(pub.sent().back().at("a"), 0.0);
+  hot.release("space");
+  t = 2.0 / 30.0;
+  s.update(cmd({{"a", 1.0}}, t), 1.0, true);  // own read: released
+  EXPECT_EQ(pub.sent().back().at("a"), 0.0);
+  s.latch_hold("source lost");
+  s.update(cmd({{"a", 1.0}}, t), 1.0);  // released: release seen
+  hot.press("space");
+  EXPECT_TRUE(s.hold_pending(false));
+  EXPECT_FALSE(s.hold_pending(true));
+  EXPECT_FALSE(s.hold_pending());
+  t = 3.0 / 30.0;
+  s.update(cmd({{"a", 1.0}}, t), 1.0, false);
+  EXPECT_TRUE(s.hold_latched());
+  EXPECT_EQ(pub.sent().back().at("a"), 0.0);
+  t = 4.0 / 30.0;
+  s.update(cmd({{"a", 1.0}}, t), 1.0, true);
+  EXPECT_FALSE(s.hold_latched());
+  EXPECT_GT(pub.sent().back().at("a"), 0.0);
+}

@@ -464,6 +464,11 @@ def lockstep_schedule(
             if hotkey is not None and hotkey.apply(item.key, item.pressed):
                 result = bool(safety.reset_estop())
                 emit({"call": "reset_estop", "t": clock.t, "i": i, "result": result})
+            if item.key == "estop" and item.pressed:
+                # Latched at the press itself, as live AppRunner::apply_event does
+                # (re-review #6 item 4): a reset edge before the next safety
+                # sample cannot drop it.
+                safety.trigger_estop("estop hotkey")
         elif item.kind == "frame":
             clock.t = t_item + proc_delay
             step.on_frame(item, clock.t)

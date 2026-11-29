@@ -36,7 +36,8 @@ class SpySafety:
     def note_alive(self) -> None:
         self.calls.append(("note_alive",))
 
-    def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
+    def update(self, command: JointCommand, mean_confidence: float = 1.0,
+               deadman: bool | None = None) -> None:
         self.calls.append(("update", command.timestamp, dict(command.positions), mean_confidence))
 
     def trigger_estop(self, reason: str = "manual") -> None:
@@ -54,7 +55,7 @@ class SpySafety:
     def hold_latched(self) -> str | None:
         return None
 
-    def hold_pending(self) -> bool:
+    def hold_pending(self, deadman: bool | None = None) -> bool:
         return False
 
     def initial_reference_pose(self) -> dict[str, float]:
@@ -180,8 +181,9 @@ def test_main_run_stalling_tracker_ramps_then_estops_at_3s(
     lock = threading.Lock()
 
     class RecordingSafety(SafetyLayer):
-        def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
-            super().update(command, mean_confidence)
+        def update(self, command: JointCommand, mean_confidence: float = 1.0,
+                   deadman: bool | None = None) -> None:
+            super().update(command, mean_confidence, deadman)
             with lock:
                 updates.append((time.perf_counter(), mean_confidence, self.debug_state()["ramping"]))
 

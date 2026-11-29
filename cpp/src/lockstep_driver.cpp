@@ -55,6 +55,10 @@ void LockstepDriver::run(const std::vector<ReplayItem>& items, const ItemDone& o
           rc.result = safety_.reset_estop();
           emit(rc);
         }
+        // Latched at the press itself, as live AppRunner::apply_event does
+        // (re-review #6 item 4): a reset edge before the next safety sample
+        // cannot drop it.
+        if (item.event.key == "estop" && item.event.pressed) safety_.trigger_estop("estop hotkey");
         break;
       }
       case ReplayItem::Kind::Gap:

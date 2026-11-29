@@ -425,28 +425,31 @@ class TeleopStep:
                 for j in [k for k in self._last_raw if k.startswith(f"{p}_")]:
                     del self._last_raw[j]
 
-    def _resync_after_interruption(self, now: float) -> None:
+    def _resync_after_interruption(self, now: float) -> bool:
         """After source loss (D8), a D8 ramp, an E-stop reset, a deadman press
         or an operator-HOLD clear: restart the filter from the pose actually
         SENT and take the decomposition's continuity reference from it too
         (sent / output_gain), so output resumes from where the robot was
         commanded to be — on ITS shoulder branch (hw-safety re-review #4 F1: a
         canonical restart switched branch at the press, hand 0.5-0.7 m off,
-        158-198 deg of joint travel). Canonical only when nothing was sent."""
+        158-198 deg of joint travel). Canonical only when nothing was sent.
+
+        Returns this frame's single deadman sample: the same reading decides
+        "paused" here (hold_pending too) and is passed to this frame's
+        safety.update(), so a press landing between the two cannot command
+        toward a target that was not reseeded (hw-safety re-review #6 item 2)."""
         st = self._safety.debug_state()
+        held = bool(self._safety.deadman_held())
         # Not commanding: E-stopped, deadman released (the filter keeps tracking
         # while the robot holds) or the operator HOLD still blocking -> resync
         # on the first commanding frame (the deadman press edge / reset). The
         # HOLD-clearing press already counts (hold_pending() False there):
         # update() clears the latch later in this frame (re-review #5 item 2).
-        paused = (
-            st["estopped"] or not self._safety.deadman_held()
-            or self._safety.hold_pending()
-        )
+        paused = st["estopped"] or not held or self._safety.hold_pending(held)
         if paused or st["ramping"]:
             self._resync = True
         if not self._resync or paused:
-            return
+            return held
         sent = self._safety.sent_pose()
         if sent:
             # Reference time one cycle back: this frame's step is a normal
@@ -460,6 +463,7 @@ class TeleopStep:
             if g != 0.0:
                 self._last_raw[j] = v / g
         self._resync = False
+        return held
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
         """D8 hold pose = per-joint UNION of every filtered command so far (latest
@@ -543,7 +547,7 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
-        self._resync_after_interruption(now)
+        deadman = self._resync_after_interruption(now)
         if not self._seeded and self._last_filtered is None:
             # Hardware (require_reference) with pose feedback: the filter starts
             # from where the robot is, so the first command does not step from
@@ -554,7 +558,7 @@ class TeleopStep:
                 self.ik_seed.update(pose)
             self._seeded = True
         if self._rm is not None:
-            return self._numik_frame(frame, aligned, now, mean_conf)
+            return self._numik_frame(frame, aligned, now, mean_conf, deadman)
 
         calibration_done: Calibration | None = None
         if self.calibration is None:
@@ -631,7 +635,7 @@ class TeleopStep:
             )
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        safety.update(cmd, mean_confidence=mean_conf)
+        safety.update(cmd, mean_confidence=mean_conf, deadman=deadman)
         self._remember_filtered(cmd)
         self._last_usable_t = now
         return StepResult(
@@ -654,7 +658,8 @@ class TeleopStep:
         mujoco.mj_forward(rm.model, rm.data)
 
     def _numik_frame(
-        self, frame: SkeletonFrame, aligned: AlignedFrame, now: float, mean_conf: float
+        self, frame: SkeletonFrame, aligned: AlignedFrame, now: float, mean_conf: float,
+        deadman: bool,
     ) -> StepResult:
         safety = self._safety
         kp = aligned.keypoints
@@ -703,7 +708,7 @@ class TeleopStep:
             return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        safety.update(cmd, mean_confidence=mean_conf)
+        safety.update(cmd, mean_confidence=mean_conf, deadman=deadman)
         self._remember_filtered(cmd)
         self._last_usable_t = now
         self.ik_seed.update(cmd.positions)  # next frame warm-starts from the filtered pose

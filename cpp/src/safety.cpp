@@ -181,10 +181,11 @@ std::optional<std::string> SafetyLayer::hold_latched() const {
   return hold_latched_;
 }
 
-bool SafetyLayer::hold_pending() {
+bool SafetyLayer::hold_pending(std::optional<bool> deadman_sample) {
   std::lock_guard<std::mutex> lk(mtx_);
   if (!hold_latched_) return false;
-  return !(hold_release_seen_ && deadman_held_locked());
+  const bool held = deadman_sample.has_value() ? *deadman_sample : deadman_held_locked();
+  return !(hold_release_seen_ && held);
 }
 
 JointMap SafetyLayer::initial_reference_pose() {
@@ -444,7 +445,8 @@ void SafetyLayer::log_nonfinite_locked(double now) {
   }
 }
 
-void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
+void SafetyLayer::update(const JointCommand& command, double mean_confidence,
+                         std::optional<bool> deadman_sample) {
   check_estop_key();  // may latch (takes mtx_ itself) — must run before we lock
   std::lock_guard<std::mutex> lk(mtx_);
   const double now = clock_();
@@ -456,7 +458,7 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence) {
   }
   last_update_ = now;
   armed_ = true;
-  const bool held = deadman_held_locked();
+  const bool held = deadman_held_locked() && deadman_sample.value_or(true);
   if (hold_latched_) {
     if (!held) {
       hold_release_seen_ = true;

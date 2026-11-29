@@ -33,7 +33,7 @@ YAML::Node default_cfg() { return load_config(kRepo + "/config/default.yaml"); }
 
 class SpySafety : public SafetyCalls {
  public:
-  void update(const JointCommand& c, double conf) override {
+  void update(const JointCommand& c, double conf, std::optional<bool>) override {
     calls.push_back("update");
     updates.push_back(c);
     confs.push_back(conf);
@@ -46,7 +46,7 @@ class SpySafety : public SafetyCalls {
   JointMap sent_pose() const override { return sent; }
   void latch_hold(const std::string& reason) override { holds.push_back(reason); }
   std::optional<std::string> hold_latched() const override { return hold; }
-  bool hold_pending() override { return pending; }
+  bool hold_pending(bool) override { return pending; }
   std::vector<std::string> holds;
   std::optional<std::string> hold;  // HOLD latch as reported
   bool pending = false;             // hold_pending() as reported
@@ -481,8 +481,9 @@ TEST(ReplayRunner, OperatorFixtureEstopHoldResetRefusedResetSlew) {
   // estop press at 5.01 latches; the reset at 6.01 (deadman held) is refused;
   // deadman released at 6.51; the reset at 7.01 clears.
   EXPECT_FALSE(at_t(rs, 3.51, "event").estopped);
-  // The estop KEY is read inside safety.update(): it latches on the next frame.
-  EXPECT_FALSE(at_t(rs, 5.01, "event").estopped);
+  // The scripted estop press latches at the event itself, as live
+  // AppRunner::apply_event (re-review #6 item 4; before: on the next frame).
+  EXPECT_TRUE(at_t(rs, 5.01, "event").estopped);
   EXPECT_TRUE(rs[static_cast<std::size_t>(&at_t(rs, 5.01, "event") - rs.data()) + 1].estopped);
   EXPECT_TRUE(at_t(rs, 6.01, "event").estopped);
   EXPECT_TRUE(at_t(rs, 6.51, "event").estopped);
@@ -663,6 +664,104 @@ TEST(ControlPipeline, Rr5HoldClearingPressResyncsOnThatFrame) {
             cap + 1e-9);
 }
 
+// Re-review #6 item 2: a deadman whose press lands right after the NEXT read
+// of it (between the pipeline's resync read and update()'s own read).
+class FlipHotkey : public HotkeyBackend {
+ public:
+  bool is_pressed(const std::string& k) override {
+    if (k != "space") return false;
+    const bool v = deadman;
+    if (flip) {
+      flip = false;
+      deadman = true;
+    }
+    return v;
+  }
+  void start() override {}
+  void stop() override {}
+  bool deadman = true;
+  bool flip = false;
+};
+
+class NullPublisher : public Publisher {
+ public:
+  void start() override {}
+  void stop() override {}
+  void set_target(const JointCommand&) override {}
+};
+
+struct RealSafetyRig {
+  explicit RealSafetyRig(const std::string& fixture)
+      : yaml(default_cfg()),
+        scfg([this] {
+          SafetyConfig c = build_safety_config(yaml, 1.0 / 60.0, true, "mock");
+          c.watchdog_thread = false;
+          return c;
+        }()),
+        safety(&pub, scfg, &hk, [this] { return t; }),
+        pipe(yaml, safety, kCycle) {
+    for (const auto& it : load_replay(kRepo + "/tests/fixtures/" + fixture).items)
+      if (it.kind == ReplayItem::Kind::Frame) frames.push_back(it.frame.frame);
+    safety.start();
+    pipe.start(0.0);
+  }
+  ~RealSafetyRig() { safety.stop(); }
+  StepResult frame(std::size_t i) {
+    t = static_cast<double>(i) * kCycle;
+    SkeletonFrame f = frames.at(i);
+    f.timestamp = t;
+    return pipe.on_frame(f, t, std::nullopt);
+  }
+  static constexpr double kCycle = 1.0 / 30.0;
+  double t = 0.0;
+  YAML::Node yaml;
+  NullPublisher pub;
+  FlipHotkey hk;
+  SafetyConfig scfg;
+  SafetyLayer safety;
+  ControlPipeline pipe;
+  std::vector<SkeletonFrame> frames;
+};
+
+// arm_circle: the operator keeps moving while the deadman is released, so the
+// filter's target drifts from the held (sent) pose. A press between the two
+// reads must not command toward that unreseeded target on its frame (Python
+// test_hw_safety_rr6 item 2).
+TEST(ControlPipeline, Rr6PressBetweenTheTwoDeadmanReadsDoesNotCommandUnreseeded) {
+  LogCapture logs;
+  RealSafetyRig rig("arm_circle.jsonl");
+  std::vector<JointMap> sent_after;
+  for (std::size_t i = 0; i < 75; ++i) {
+    if (i >= 50 && i < 60) rig.hk.deadman = false;
+    if (i == 60) rig.hk.flip = true;  // pipeline reads released, update() would read pressed
+    const StepResult r = rig.frame(i);
+    if (i >= 40) ASSERT_EQ(r.stage, Stage::Cmd) << i;
+    sent_after.push_back(rig.safety.sent_pose());
+  }
+  EXPECT_EQ(sent_after[60], sent_after[59]);  // before: stepped toward the unreseeded target
+  bool moved = false;
+  for (const auto& [j, v] : sent_after[60])
+    if (std::abs(sent_after[61].at(j) - v) > 1e-6) moved = true;
+  EXPECT_TRUE(moved);
+}
+
+// HOLD variant (tpose): the HOLD-clearing press between the two reads clears
+// the HOLD one frame later, on the frame that also resyncs.
+TEST(ControlPipeline, Rr6HoldClearingPressBetweenTheTwoReadsWaitsAFrame) {
+  LogCapture logs;
+  RealSafetyRig rig("tpose.jsonl");
+  std::optional<std::size_t> cleared_at;
+  for (std::size_t i = 0; i < 70; ++i) {
+    if (i == 40) rig.safety.latch_hold("source lost");
+    if (i >= 45 && i < 50) rig.hk.deadman = false;
+    if (i == 50) rig.hk.flip = true;
+    rig.frame(i);
+    if (!cleared_at && i >= 40 && !rig.safety.hold_latched()) cleared_at = i;
+  }
+  ASSERT_TRUE(cleared_at);
+  EXPECT_EQ(*cleared_at, 51u);  // before: cleared by update() on the flip frame (50)
+}
+
 // Re-review #5 condition 4: the bench low-speed profile loads in C++ too
 // (include of ubp.yaml) and passes the hardware safety-config builder.
 TEST(ControlPipelineConfig, Rr5BenchFirstTeleopProfile) {
@@ -675,8 +774,10 @@ TEST(ControlPipelineConfig, Rr5BenchFirstTeleopProfile) {
   ASSERT_TRUE(sc.max_output_acceleration_rad_s2);
   EXPECT_EQ(*sc.max_output_acceleration_rad_s2, 30.0);
   const auto [timeout, estop] = source_loss_limits(cfg, sc.cycle_dt_s);
-  (void)timeout;
-  EXPECT_LT(sc.loss_grace_period_s + sc.ramp_to_safe_s, estop);
+  // The D8 ramp ends before E-stop("source lost"): conf-0 updates start at
+  // source_timeout_s, the ramp on the first update past the grace (up to one
+  // cycle later), then ramp_to_safe_s (re-review #6 item 5).
+  EXPECT_LT(timeout + sc.loss_grace_period_s + sc.cycle_dt_s + sc.ramp_to_safe_s, estop);
   EXPECT_EQ(cfg["publisher"]["dynamixel"]["profile_velocity"].as<int>(), 50);
   const SafetyConfig base =
       build_safety_config(load_config(kRepo + "/config/ubp.yaml"), loop_dt, true, "dynamixel");

@@ -130,10 +130,18 @@ class SafetyLayer {
   // As reset_estop(), but also refuses (returns false, logs a warning) when the
   // reset was pressed (press_t, this layer's clock) before the current latch:
   // an older press cannot be the operator's answer to this E-stop. Check and
-  // clear under one lock. C++-only (AppRunner, human reset key).
+  // clear under one lock (Python reset_estop_pressed_at; AppRunner, human reset
+  // key).
   bool reset_estop_pressed_at(double press_t);
 
-  void update(const JointCommand& command, double mean_confidence = 1.0);
+  // deadman_sample: the caller's deadman sample of this frame (the pipeline's
+  // resync decision used it). The deadman then counts as held only if that
+  // sample AND this call's own read say so: a press landing between the two
+  // reads neither commands nor clears a HOLD on a frame the pipeline judged
+  // paused (it resyncs on the next one), and a release in between is still
+  // honoured now (re-review #6 item 2). nullopt = this call's read only.
+  void update(const JointCommand& command, double mean_confidence = 1.0,
+              std::optional<bool> deadman_sample = std::nullopt);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
   // publisher fault. Called by the watchdog thread; public for tests. Both
   // watchdog_tick() and note_alive() also sample the E-stop key, as update()
@@ -164,8 +172,10 @@ class SafetyLayer {
   // True while the HOLD would still block tracking on the next update():
   // latched, and no deadman release seen by update() yet or the deadman not held
   // now. False on the press that clears it, so the pipeline resyncs on THAT
-  // frame (Python hold_pending; re-review #5 item 2).
-  bool hold_pending();
+  // frame (Python hold_pending; re-review #5 item 2). deadman_sample: the
+  // caller's deadman sample of this frame, also passed to update() (re-review
+  // #6 item 2); nullopt = read it now.
+  bool hold_pending(std::optional<bool> deadman_sample = std::nullopt);
   // Finite pose feedback when require_reference, else {} (filter start seed).
   JointMap initial_reference_pose();
 

@@ -289,16 +289,33 @@ def _build_safety(
 
 def _poll_reset_key(safety: SafetyLayer, hotkey: Any, reset_key: str, was_pressed: bool) -> bool:
     """Operator E-stop reset: on a press edge of ``reset_key`` while E-stopped,
-    call reset_estop() (which refuses while the deadman is held) and log the
-    outcome. Returns the current pressed state for the next call."""
+    reset the latch and log the outcome. Returns the current pressed state for
+    the next call.
+
+    With a timestamped backend (PynputHotkey.take_press_time) the edge is the
+    listener's press edge, consumed on EVERY call (also when not E-stopped), so
+    a tap during the loop's wait is not lost; reset_estop_pressed_at() refuses
+    it while the deadman is held and when it was pressed before the current
+    latch, e.g. R, then an ESC tap or a stall latched by the watchdog thread
+    while the loop waited (hw-safety re-review #6 item 1; C++
+    AppRunner::poll_human). A level-only backend: level edge, reset_estop()."""
     if hotkey is None:
         return False
     pressed = bool(hotkey.is_pressed(reset_key))
-    if pressed and not was_pressed and safety.estopped:
-        if safety.reset_estop():
+    take = getattr(hotkey, "take_press_time", None)
+    if callable(take):
+        press_t = take(reset_key)
+        edge = press_t is not None
+    else:
+        press_t, edge = None, pressed and not was_pressed
+    if edge and safety.estopped:
+        ok = safety.reset_estop() if press_t is None else safety.reset_estop_pressed_at(press_t)
+        if ok:
             log.warning("E-stop reset by operator (%s); press the deadman to resume", reset_key)
-        else:
+        elif safety.deadman_held():
             log.warning("E-stop reset refused (%s): release the deadman, then retry", reset_key)
+        else:
+            log.warning("E-stop reset refused (%s): press it again", reset_key)
     return pressed
 
 

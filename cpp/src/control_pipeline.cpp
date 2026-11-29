@@ -382,15 +382,20 @@ void ControlPipeline::remember_raw(const JointMap& raw) {
   }
 }
 
-void ControlPipeline::resync_after_interruption(double now) {
+bool ControlPipeline::resync_after_interruption(double now) {
   const SafetyLayer::DebugState st = safety_->debug_state();
+  // One deadman sample per frame: the same reading decides "paused" here
+  // (hold_pending too) and goes to this frame's update(), so a press landing
+  // between the two cannot command toward a target that was not reseeded
+  // (re-review #6 item 2; Python _resync_after_interruption).
+  const bool held = safety_->deadman_held();
   // Not commanding (E-stopped, deadman released, operator HOLD still blocking)
   // -> resync on the first commanding frame (Python _resync_after_interruption).
   // The HOLD-clearing press already counts (hold_pending() false): update()
   // clears the latch later in this frame (re-review #5 item 2).
-  const bool paused = st.estopped || !safety_->deadman_held() || safety_->hold_pending();
+  const bool paused = st.estopped || !held || safety_->hold_pending(held);
   if (paused || st.ramping) resync_ = true;
-  if (!resync_ || paused) return;
+  if (!resync_ || paused) return held;
   const JointMap sent = safety_->sent_pose();
   if (!sent.empty()) {
     filter_.reseed(sent, now - cfg_.cycle_dt);  // one normal cycle step from the sent pose
@@ -405,6 +410,7 @@ void ControlPipeline::resync_after_interruption(double now) {
     if (g != 0.0) last_raw_[j] = v / g;
   }
   resync_ = false;
+  return held;
 }
 
 void ControlPipeline::on_operator_reacquired() {
@@ -476,7 +482,7 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   resync_ = true;           // resume from the sent pose, canonical decomposition
   if (lost_for >= cfg_.hold_after_loss_s)
     safety_->latch_hold("source lost");  // HOLD until a deadman release -> press
-  safety_->update(c, 0.0);  // grace, then ramp to safe_pose
+  safety_->update(c, 0.0, std::nullopt);  // grace, then ramp to safe_pose
   if (lost_for >= cfg_.source_estop_s) safety_->trigger_estop("source lost");
   return res;
 }
@@ -510,7 +516,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
-  resync_after_interruption(now);
+  const bool deadman = resync_after_interruption(now);
   if (!seeded_ && !last_filtered_) {
     // Hardware (require_reference) with pose feedback: start from the robot pose.
     const JointMap pose = safety_->initial_reference_pose();
@@ -520,7 +526,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     }
     seeded_ = true;
   }
-  if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res));
+  if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res), deadman);
 
   if (!calibration_) {
     collector_.push(aligned);
@@ -612,7 +618,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   }
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
-  safety_->update(cmd, res.mean_confidence);
+  safety_->update(cmd, res.mean_confidence, deadman);
   remember_filtered(cmd);
   last_usable_t_ = now;
   res.stage = StepResult::Stage::Cmd;
@@ -674,7 +680,7 @@ void check_numik_publisher(const YAML::Node& cfg, const std::string& publisher_k
 
 // Mode N (mirror of TeleopStep._numik_frame).
 StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned,
-                                        double now, StepResult res) {
+                                        double now, StepResult res, bool deadman) {
   struct ArmPoints {
     const char* side;
     Eigen::Vector3d sh, el, wr;
@@ -734,7 +740,7 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
   }
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
-  safety_->update(cmd, res.mean_confidence);
+  safety_->update(cmd, res.mean_confidence, deadman);
   remember_filtered(cmd);
   last_usable_t_ = now;
   for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // next frame warm-starts here

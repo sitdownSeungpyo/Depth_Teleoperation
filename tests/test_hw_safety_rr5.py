@@ -246,7 +246,11 @@ def test_cond4_bench_first_teleop_profile_loads_and_validates() -> None:
     scfg = build_safety_config(bench, loop_dt, True, "dynamixel")
     assert scfg.max_output_velocity_rad_s == 1.0 and scfg.require_reference
     assert scfg.max_output_acceleration_rad_s2 == 30.0
-    _timeout, estop = source_loss_limits(bench, scfg.cycle_dt_s)
-    assert s["loss_grace_period_s"] + s["ramp_to_safe_s"] < estop
+    timeout, estop = source_loss_limits(bench, scfg.cycle_dt_s)
+    # The D8 ramp must END before E-stop("source lost"): conf-0 updates start at
+    # source_timeout_s, the ramp starts on the first update strictly past the
+    # grace (up to one cycle later), then runs ramp_to_safe_s (re-review #6 item 5).
+    ramp_end = timeout + s["loss_grace_period_s"] + scfg.cycle_dt_s + s["ramp_to_safe_s"]
+    assert ramp_end < estop
     pub = app_main._build_publisher(bench, "dynamixel")  # constructs only (no port opened)
     assert pub._profile_velocity == p["profile_velocity"]

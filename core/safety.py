@@ -32,7 +32,9 @@ class HotkeyBackend(Protocol):
     """Level backend. Optionally also ``consume_press(key) -> bool``: True once
     per press edge of ``key`` since the last call, so a tap shorter than the
     safety layer's sampling interval is not lost (PynputHotkey has it; a
-    level-only backend is sampled on every update / note_alive / watchdog_tick)."""
+    level-only backend is sampled on every update / note_alive / watchdog_tick),
+    and ``set_clock(clock)``: SafetyLayer hands it its own clock so press
+    timestamps and the E-stop latch time share one time base."""
 
     def is_pressed(self, key: str) -> bool: ...
     def start(self) -> None: ...
@@ -45,14 +47,22 @@ class PynputHotkey:
     Level (``is_pressed``) plus a press-edge latch (``consume_press``): a key
     pressed and released between two samples of the safety layer (an ESC tap)
     is still seen once (hw-safety re-review #5 item 1; C++ Win32HotkeyBackend
-    keeps its estop edge "unread" the same way)."""
+    keeps its estop edge "unread" the same way). Each edge carries the clock
+    time of the listener's press event (``take_press_time``): the reset key's
+    edge must not clear an E-stop that latched after it (re-review #6 item 1).
+    ``clock`` is replaced by the SafetyLayer's own (``set_clock``)."""
 
-    def __init__(self, keys: list[str]) -> None:
+    def __init__(self, keys: list[str], clock: Callable[[], float] = time.perf_counter) -> None:
         self._wanted = {k.lower() for k in keys}
         self._held: set[str] = set()
-        self._pressed: set[str] = set()  # press edges not consumed yet
+        self._pressed: dict[str, float] = {}  # press edges not consumed yet -> press time
+        self._clock = clock
         self._lock = threading.Lock()
         self._listener: Any = None
+
+    def set_clock(self, clock: Callable[[], float]) -> None:
+        """Time base of the press timestamps (SafetyLayer passes its clock)."""
+        self._clock = clock
 
     def _normalise(self, key: Any) -> str | None:
         try:
@@ -70,7 +80,7 @@ class PynputHotkey:
         if name is not None and name in self._wanted:
             with self._lock:
                 if name not in self._held:  # OS key repeat is not a new edge
-                    self._pressed.add(name)
+                    self._pressed[name] = self._clock()  # latest press edge wins
                 self._held.add(name)
 
     def _on_release(self, key: Any) -> None:
@@ -85,12 +95,13 @@ class PynputHotkey:
 
     def consume_press(self, key: str) -> bool:
         """True once per press edge of ``key`` since the last call."""
-        k = key.lower()
+        return self.take_press_time(key) is not None
+
+    def take_press_time(self, key: str) -> float | None:
+        """Clock time of the latest press edge of ``key`` not consumed yet (then
+        consumed); None when there is none."""
         with self._lock:
-            if k in self._pressed:
-                self._pressed.discard(k)
-                return True
-            return False
+            return self._pressed.pop(key.lower(), None)
 
     def start(self) -> None:
         with self._lock:
@@ -199,8 +210,14 @@ class SafetyLayer:
         self._cfg = config
         self._hotkey = hotkey
         self._clock = clock
+        # One time base for hotkey press edges and the E-stop latch time (C++
+        # AppRunner gives the hotkey and SafetyLayer the same clock).
+        set_clock = getattr(hotkey, "set_clock", None)
+        if callable(set_clock):
+            set_clock(clock)
         self._lock = threading.Lock()
         self._estopped = False
+        self._estop_time: float | None = None  # clock time of the current latch
         self._last_update = clock()
         # The stall check is armed by the first liveness refresh (update() /
         # note_alive()) after start(): before that nothing has been commanded,
@@ -319,16 +336,19 @@ class SafetyLayer:
         with self._lock:
             return self._hold_latched
 
-    def hold_pending(self) -> bool:
+    def hold_pending(self, deadman: bool | None = None) -> bool:
         """True while the operator HOLD would still block tracking on the next
         update(): latched, and either no deadman release seen by update() yet or
-        the deadman not held now. False on the press that clears it, so the
+        the deadman not held. False on the press that clears it, so the
         pipeline resyncs on THAT frame, before update() clears the latch
-        (hw-safety re-review #5 item 2). Read-only."""
+        (hw-safety re-review #5 item 2). ``deadman``: the caller's deadman
+        sample of this frame (the same one it passes to update(); re-review #6
+        item 2), None = read it now. Read-only."""
         with self._lock:
             if self._hold_latched is None:
                 return False
-            return not (self._hold_release_seen and self._deadman_held())
+            held = self._deadman_held() if deadman is None else deadman
+            return not (self._hold_release_seen and held)
 
     def initial_reference_pose(self) -> dict[str, float]:
         """Finite pose feedback when ``require_reference`` (hardware), else {}:
@@ -368,6 +388,8 @@ class SafetyLayer:
         with self._lock:
             was_estopped = self._estopped
             self._estopped = True
+            if not was_estopped:
+                self._estop_time = self._clock()
         if was_estopped:
             return
         log.warning("E-STOP triggered (%s)", reason)
@@ -385,15 +407,35 @@ class SafetyLayer:
         release it and press it again. Output then resumes through the slew
         limiter starting from the held pose (no jump).
         """
+        return self._reset_estop(None)
+
+    def reset_estop_pressed_at(self, press_t: float) -> bool:
+        """As reset_estop(), but also refused when the reset key was pressed
+        (``press_t``, this layer's clock) before the current latch: an older
+        press (e.g. R pressed, then an ESC tap or a watchdog latch while the
+        main loop waited) cannot be the operator's answer to this E-stop
+        (re-review #6 item 1; C++ reset_estop_pressed_at). Check and clear
+        under one lock."""
+        return self._reset_estop(press_t)
+
+    def _reset_estop(self, press_t: float | None) -> bool:
         with self._lock:
             if not self._estopped:
                 return True
-            if self._deadman_held():
-                log.warning("E-stop reset refused: release the deadman first")
-                return False
-            self._estopped = False
-            self._loss = _LossState()
-            self._last_update = self._clock()
+            if press_t is not None and self._estop_time is not None and press_t < self._estop_time:
+                refused = ("E-stop reset refused: the reset was pressed before this E-stop "
+                           "latched (press it again)")
+            elif self._deadman_held():
+                refused = "E-stop reset refused: release the deadman first"
+            else:
+                refused = ""
+                self._estopped = False
+                self._estop_time = None
+                self._loss = _LossState()
+                self._last_update = self._clock()
+        if refused:
+            log.warning(refused)
+            return False
         log.warning("E-stop reset")
         return True
 
@@ -578,8 +620,17 @@ class SafetyLayer:
             self._nonfinite_logged_at = now
 
     # ------------------------------------------------------------------ main path
-    def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
-        """Forward a (possibly safety-adjusted) command to the wrapped publisher."""
+    def update(
+        self, command: JointCommand, mean_confidence: float = 1.0, deadman: bool | None = None
+    ) -> None:
+        """Forward a (possibly safety-adjusted) command to the wrapped publisher.
+
+        ``deadman``: the caller's deadman sample of this frame (TeleopStep's
+        resync decision used it). The deadman then counts as held only if that
+        sample AND this call's own read say so: a press landing between the two
+        reads neither commands nor clears a HOLD on a frame the pipeline judged
+        paused (it resyncs on the next one), and a release in between is still
+        honoured now (re-review #6 item 2). None = this call's read only."""
         self._check_estop_key()
         with self._lock:
             now = self._clock()
@@ -590,7 +641,7 @@ class SafetyLayer:
                 return
             self._last_update = now
             self._armed = True
-            held = self._deadman_held()
+            held = self._deadman_held() and (deadman is None or deadman)
             if self._hold_latched is not None:
                 if not held:
                     self._hold_release_seen = True

@@ -52,7 +52,8 @@ class SpySafety:
     def note_alive(self) -> None:
         self.calls.append(("note_alive",))
 
-    def update(self, command: JointCommand, mean_confidence: float = 1.0) -> None:
+    def update(self, command: JointCommand, mean_confidence: float = 1.0,
+               deadman: bool | None = None) -> None:
         self.calls.append(("update", dict(command.positions)))
 
     def trigger_estop(self, reason: str = "manual") -> None:
@@ -70,7 +71,7 @@ class SpySafety:
     def hold_latched(self) -> str | None:
         return None
 
-    def hold_pending(self) -> bool:
+    def hold_pending(self, deadman: bool | None = None) -> bool:
         return False
 
     def initial_reference_pose(self) -> dict[str, float]:

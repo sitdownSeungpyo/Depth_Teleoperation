@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace itu;
@@ -359,4 +360,77 @@ TEST(ScriptedHotkey, Rr5EstopTapBetweenSamplesLatchesOnce) {
   clock.t = 0.1;
   safety.watchdog_tick();
   EXPECT_TRUE(safety.estopped());
+}
+
+// hw-safety re-review #6 item 3 (Python test_hw_safety_rr6 item 3): an estop
+// held across several samples, released, then reset does not re-latch — the
+// edge is read even while the key is held (a lazily read edge would fire here).
+TEST(ScriptedHotkey, Rr6EstopHeldAcrossSamplesDoesNotRelatchAfterReset) {
+  ScriptedHotkey hk("space", "esc");
+  VirtualClock clock{0.0};
+  CapturePublisher pub([&] { return clock.t; });
+  SafetyConfig sc;
+  sc.watchdog_thread = false;
+  SafetyLayer safety(&pub, sc, &hk, [&] { return clock.t; });
+  safety.start();
+  hk.apply({"deadman", true, 0.0});
+  JointCommand c;
+  c.positions = {{"j", 0.0}};
+  safety.update(c, 1.0);
+  hk.apply({"estop", true, 0.0});
+  for (int k = 1; k < 5; ++k) {  // held across samples of every kind
+    clock.t = k / 30.0;
+    safety.watchdog_tick();
+    safety.note_alive();
+    safety.update(c, 1.0);
+    EXPECT_TRUE(safety.estopped());
+  }
+  hk.apply({"estop", false, clock.t});
+  hk.apply({"deadman", false, clock.t});
+  EXPECT_TRUE(safety.reset_estop());
+  hk.apply({"deadman", true, clock.t});
+  for (int k = 5; k < 10; ++k) {
+    clock.t = k / 30.0;
+    safety.watchdog_tick();
+    safety.update(c, 1.0);
+  }
+  EXPECT_FALSE(safety.estopped());
+}
+
+// Re-review #6 item 4: the lockstep driver latches on a scripted estop press
+// itself (as live AppRunner::apply_event). An estop tap answered by a reset
+// press inside one cycle (no safety sample between): deadman held -> the reset
+// is refused and the press stays latched (before: the reset dropped the unread
+// edge and nothing ever latched); released -> the reset answers it.
+TEST(LockstepDriver, Rr6ScriptedEstopPressLatchesImmediately) {
+  for (const bool deadman_held : {true, false}) {
+    VirtualClock vclock;
+    CapturePublisher pub(vclock.fn());
+    ScriptedHotkey hotkey;
+    hotkey.apply({"deadman", deadman_held, 0.0});
+    SafetyConfig cfg;
+    cfg.watchdog_thread = false;
+    SafetyLayer safety(&pub, cfg, &hotkey, vclock.fn());
+    safety.start();
+    NullStep step;
+    LockstepDriver drv(vclock, safety, step, &hotkey, {1.0 / 30.0, 0.0});
+    std::vector<bool> resets;
+    drv.set_trace([&](const LockstepCall& c) {
+      if (c.kind == LockstepCall::Kind::ResetEstop) resets.push_back(c.result);
+    });
+    std::vector<ReplayItem> items;
+    for (const auto& [t, key, pressed] : std::vector<std::tuple<double, std::string, bool>>{
+             {0.010, "estop", true}, {0.011, "estop", false}, {0.012, "reset", true}}) {
+      ReplayItem it;
+      it.kind = ReplayItem::Kind::Event;
+      it.raw_t = it.t = t;
+      it.event = {key, pressed, t};
+      items.push_back(it);
+    }
+    drv.run(items);
+    EXPECT_EQ(resets, std::vector<bool>{!deadman_held}) << deadman_held;
+    EXPECT_EQ(safety.estopped(), deadman_held);
+    safety.watchdog_tick();
+    EXPECT_EQ(safety.estopped(), deadman_held);  // no stale edge re-latches later
+  }
 }
