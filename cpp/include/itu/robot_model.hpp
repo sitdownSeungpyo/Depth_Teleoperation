@@ -88,6 +88,8 @@ class RobotModel final : public ArmIkSolver {
   };
 
   Eigen::Vector3d limit_step(const std::string& key, const Eigen::Vector3d& target);
+  Eigen::Vector3d limit_step_on_sphere(const std::string& key, const Eigen::Vector3d& center,
+                                       double radius, const Eigen::Vector3d& direction);
   void build_arms(const RobotConfig& cfg);  // ctor helper; may throw
 
   mjModel* model_ = nullptr;

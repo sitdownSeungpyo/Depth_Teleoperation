@@ -189,10 +189,41 @@ std::optional<JointMap> RobotModel::solve_arm(const std::string& side,
   data_->qpos[eadr] = std::clamp(flex, elo, ehi);
 
   const Eigen::Vector3d shoulder = arm.ik.body_pos(data_, "shoulder");
-  const Eigen::Vector3d elbow_target = limit_step(side + "_elbow", shoulder + arm.upper_len * (*du));
+  const Eigen::Vector3d elbow_target =
+      limit_step_on_sphere(side + "_elbow", shoulder, arm.upper_len, *du);
   const Eigen::Vector3d wrist_target =
-      limit_step(side + "_wrist", elbow_target + arm.lower_len * (*df));
+      limit_step_on_sphere(side + "_wrist", elbow_target, arm.lower_len, *df);
   return arm.ik.solve(data_, elbow_target, wrist_target);
+}
+
+// core/robot_model.py RobotModel._limit_step_on_sphere: same step bound as
+// limit_step, but the clamped target stays at the link length from `center`
+// (direction turned from the last target's toward `direction`), so the elbow /
+// wrist target pair stays reachable. Chord clamp when no point of the sphere
+// is within a step of the last target.
+Eigen::Vector3d RobotModel::limit_step_on_sphere(const std::string& key,
+                                                 const Eigen::Vector3d& center, double radius,
+                                                 const Eigen::Vector3d& direction) {
+  Eigen::Vector3d target = center + radius * direction;
+  const double step = max_target_step_;
+  auto it = last_targets_.find(key);
+  if (step > 0.0 && it != last_targets_.end() && (target - it->second).norm() > step) {
+    const Eigen::Vector3d off = it->second - center;
+    const auto u = unit(off);
+    if (u) {
+      const double d = off.norm();
+      // |center + radius*v - last| <= step  <=>  angle(v, u) <= acos(cos_max)
+      const double cos_max = (radius * radius + d * d - step * step) / (2.0 * radius * d);
+      const auto w = unit(direction - direction.dot(*u) * (*u));
+      if (cos_max < 1.0 && w) {
+        const double th = std::acos(std::max(cos_max, -1.0));
+        target = center + radius * (std::cos(th) * (*u) + std::sin(th) * (*w));
+        it->second = target;
+        return target;
+      }
+    }
+  }
+  return limit_step(key, target);
 }
 
 Eigen::Vector3d RobotModel::limit_step(const std::string& key, const Eigen::Vector3d& target_in) {

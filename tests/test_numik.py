@@ -137,6 +137,76 @@ def test_target_jump_limiter_clamps_endpoint_step() -> None:
     np.testing.assert_allclose(rm_off._limit_step("k", jumped.copy()), jumped, atol=1e-12)
 
 
+def test_target_jump_limiter_keeps_link_lengths_and_step_bound() -> None:
+    """Fast motion through solve_arm: every elbow/wrist target moves at most
+    max_target_step_m per frame AND stays at the robot's link lengths
+    (|et - shoulder| = upper, |wt - et| = lower), so the clamped pair is
+    reachable. The old chord clamp left |wt - et| < lower (infeasible pair:
+    the solve stalled 1-16 mm off on nsl_anthem fast frames)."""
+    step = 0.08
+    cfg = _cfg()
+    cfg["ik"] = {**cfg["ik"], "max_target_step_m": step}
+    rm = RobotModel(cfg)
+    rng = np.random.default_rng(7)
+
+    def rand_dir() -> np.ndarray:
+        v = rng.normal(size=3)
+        return v / np.linalg.norm(v)
+
+    for side in ("right", "left"):
+        arm = rm.arms[side]
+        seen: list[tuple[np.ndarray, np.ndarray]] = []
+        orig = arm.ik.solve
+
+        def rec(data, et, wt, _o=orig):  # noqa: ANN001, ANN202
+            seen.append((et.copy(), wt.copy()))
+            return _o(data, et, wt)
+
+        arm.ik.solve = rec
+        u, f = rand_dir(), rand_dir()
+        for k in range(200):
+            if k % 3 == 0:  # jump: both targets clamped
+                u, f = rand_dir(), rand_dir()
+            else:  # small drift of the last direction
+                u = u + 0.05 * rand_dir(); u /= np.linalg.norm(u)
+                f = f + 0.05 * rand_dir(); f /= np.linalg.norm(f)
+            assert rm.solve_arm(side, np.zeros(3), UPPER_OP * u, UPPER_OP * u + LOWER_OP * f) is not None
+        assert len(seen) == 200
+        sh = arm.ik.body_pos(rm.data, "shoulder")
+        for k, (et, wt) in enumerate(seen):
+            assert abs(float(np.linalg.norm(et - sh)) - arm.upper_len) < 1e-9
+            assert abs(float(np.linalg.norm(wt - et)) - arm.lower_len) < 1e-9
+            if k:
+                assert float(np.linalg.norm(et - seen[k - 1][0])) <= step + 1e-9
+                assert float(np.linalg.norm(wt - seen[k - 1][1])) <= step + 1e-9
+
+
+def test_sphere_limiter_unclamped_and_fallback() -> None:
+    """Within the step the raw target is returned unchanged; a last target off
+    the sphere by more than a step falls back to the chord clamp (bound kept)."""
+    cfg = _cfg()
+    cfg["ik"] = {**cfg["ik"], "max_target_step_m": 0.05}
+    rm = RobotModel(cfg)
+    c, r = np.zeros(3), 0.25
+    d0 = np.array([1.0, 0.0, 0.0])
+    np.testing.assert_allclose(rm._limit_step_on_sphere("k", c, r, d0), c + r * d0, atol=1e-12)
+    d1 = _rot(d0, [0, 0, 1], 0.1)  # chord 0.025 < 0.05: unclamped
+    np.testing.assert_allclose(rm._limit_step_on_sphere("k", c, r, d1), c + r * d1, atol=1e-12)
+    d2 = _rot(d0, [0, 0, 1], 1.5)  # far: turned to exactly one step, on the sphere
+    out = rm._limit_step_on_sphere("k", c, r, d2)
+    assert abs(float(np.linalg.norm(out - c)) - r) < 1e-12
+    assert abs(float(np.linalg.norm(out - (c + r * d1))) - 0.05) < 1e-12
+    assert abs(out[2]) < 1e-12 and out[1] > (c + r * d1)[1]  # turned toward d2 in the xy plane
+    # Sphere moved 0.2 m away from the last target: no point of it within a
+    # step -> chord clamp of the raw target, still <= 0.05 from the last one.
+    last = out.copy()
+    c2 = c + np.array([-0.2, 0.0, 0.0])
+    out2 = rm._limit_step_on_sphere("k", c2, r, d0)
+    assert float(np.linalg.norm(out2 - last)) <= 0.05 + 1e-12
+    raw = c2 + r * d0
+    np.testing.assert_allclose(out2, last + (raw - last) * (0.05 / np.linalg.norm(raw - last)), atol=1e-12)
+
+
 def test_config_in_repo_loads_joint_limits() -> None:
     """The shipped config (split files, merged via include) feeds robot.joint_limits
     from joint_limit.yaml into the robot section, and RobotModel picks it up."""

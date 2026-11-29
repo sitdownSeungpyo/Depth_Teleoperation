@@ -63,7 +63,8 @@ class RobotModel:
         # Task-space target jump limiter: cap how far each arm's elbow/wrist IK
         # TARGET may move per frame, so an abnormal pose-estimate jump can't
         # teleport the endpoint — it gets clamped toward the last good target and
-        # a genuine fast reach slews over a few frames. 0 disables. (Redundancy /
+        # a genuine fast reach slews over a few frames. 0 disables. The clamped
+        # target keeps the robot's link length (_limit_step_on_sphere). (Redundancy /
         # "nearest of multiple IK solutions" is already handled by warm-starting
         # the DLS from the previous qpos, so this guards the INPUT, not the solver.)
         self._max_target_step = float(ik_cfg.get("max_target_step_m", 0.0))
@@ -138,13 +139,47 @@ class RobotModel:
         elo, ehi = float(arm.ik.lo[-1]), float(arm.ik.hi[-1])
         self.data.qpos[eadr] = float(np.clip(flex, elo, ehi))
         shoulder = arm.ik.body_pos(self.data, "shoulder")
-        elbow_target = self._limit_step(
-            f"{side}_elbow", shoulder + arm.upper_len * du
+        elbow_target = self._limit_step_on_sphere(
+            f"{side}_elbow", shoulder, arm.upper_len, du
         )
-        wrist_target = self._limit_step(
-            f"{side}_wrist", elbow_target + arm.lower_len * df
+        wrist_target = self._limit_step_on_sphere(
+            f"{side}_wrist", elbow_target, arm.lower_len, df
         )
         return arm.ik.solve(self.data, elbow_target, wrist_target)
+
+    def _limit_step_on_sphere(
+        self,
+        key: str,
+        center: NDArray[np.float64],
+        radius: float,
+        direction: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
+        """Step-limit the target ``center + radius * direction`` (a link end).
+
+        Same bound as :meth:`_limit_step` (|target - last| <= max_target_step),
+        but the clamped target stays on the sphere |target - center| = radius
+        (the robot's link length): the direction is turned from the last
+        target's toward ``direction`` until the step bound is met. Clamping the
+        point along the chord instead left it inside the sphere (forearm target
+        0.21 m for a 0.24 m link on fast motion), a pair the robot cannot reach.
+        Falls back to the chord clamp when no point of the sphere is within the
+        step (last target off this sphere by more than a step)."""
+        target = center + radius * direction
+        last = self._last_targets.get(key)
+        step = self._max_target_step
+        if step > 0.0 and last is not None and float(np.linalg.norm(target - last)) > step:
+            u = _unit(last - center)
+            if u is not None:
+                d = float(np.linalg.norm(last - center))
+                # |center + radius*v - last| <= step  <=>  angle(v, u) <= acos(cos_max)
+                cos_max = (radius * radius + d * d - step * step) / (2.0 * radius * d)
+                w = _unit(direction - float(direction @ u) * u)
+                if cos_max < 1.0 and w is not None:
+                    th = float(np.arccos(max(cos_max, -1.0)))
+                    target = center + radius * (np.cos(th) * u + np.sin(th) * w)
+                    self._last_targets[key] = target
+                    return target
+        return self._limit_step(key, target)
 
     def _limit_step(
         self, key: str, target: NDArray[np.float64]
