@@ -213,12 +213,22 @@ class HamerHandBackend(HandBackend):
             detections.append(HandDetection(side=side, landmarks=landmarks, confidence=1.0))
         return detections
 
-    # HaMeR's ImageNet normalization constants (×255 because preprocessing
-    # divides only later, see hamer/datasets/vitdet_dataset.py for source).
-    # Hardcoded so we don't need to import vitdet_dataset, which transitively
-    # pulls in webdataset etc.
+    # HaMeR's ImageNet normalization constants in 0..255 pixel units (×255:
+    # hamer/datasets/vitdet_dataset.py normalizes the raw 0..255 crop with
+    # them). Hardcoded so we don't need to import vitdet_dataset, which
+    # transitively pulls in webdataset etc.
     _DEFAULT_MEAN = 255.0 * np.array([0.485, 0.456, 0.406], dtype=np.float32)
     _DEFAULT_STD = 255.0 * np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    @classmethod
+    def _normalize_crop(cls, resized: NDArray[np.uint8]) -> NDArray[np.float32]:
+        """HxWx3 uint8 crop -> 3xHxW float32, (x - 255*mean) / (255*std).
+
+        The crop stays in 0..255: the constants are already x255, so dividing
+        by 255 first (as this did before) normalized twice and fed the model
+        values around -2 for every pixel."""
+        arr = resized.transpose(2, 0, 1).astype(np.float32)
+        return (arr - cls._DEFAULT_MEAN.reshape(3, 1, 1)) / cls._DEFAULT_STD.reshape(3, 1, 1)
 
     def _forward(self, crops: list[NDArray[np.uint8]], right_flag: list[bool]) -> dict[str, Any]:
         """Run HaMeR forward on a batch of pre-cropped square hand images.
@@ -228,8 +238,6 @@ class HamerHandBackend(HandBackend):
         """
         torch = self._torch
         target = self._model_cfg.MODEL.IMAGE_SIZE
-        mean = self._DEFAULT_MEAN.reshape(3, 1, 1)
-        std = self._DEFAULT_STD.reshape(3, 1, 1)
         tensors: list[Any] = []
         for img in crops:
             # Resize via OpenCV if available; fall back to numpy stride trick.
@@ -239,9 +247,7 @@ class HamerHandBackend(HandBackend):
                 resized = cv2.resize(img, (target, target), interpolation=cv2.INTER_LINEAR)
             except ImportError:
                 resized = self._naive_resize(img, target)
-            arr = resized.transpose(2, 0, 1).astype(np.float32) / 255.0
-            arr = (arr - mean) / std
-            tensors.append(torch.from_numpy(arr))
+            tensors.append(torch.from_numpy(self._normalize_crop(resized)))
         batch = {
             "img": torch.stack(tensors).to(self._device),
             "right": torch.tensor(right_flag, dtype=torch.bool, device=self._device),

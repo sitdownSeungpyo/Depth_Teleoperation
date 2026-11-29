@@ -1,5 +1,6 @@
-// Kinematic Retargeter — analytic IK (Yi 2012 Eq.1-3) + hand-based wrist/shoulder
-// yaw + auto rest-pose calibration. Mirrors core/retarget.py.
+// Kinematic Retargeter — exact closed-form joint decomposition per robot model
+// (joint-axis tables for ubp / upperbody_sim) + auto rest-pose calibration
+// (elbow / wrist pitch only). Mirrors core/retarget.py.
 #pragma once
 
 #include "itu/aligner.hpp"
@@ -29,7 +30,12 @@ struct RobotGeometry {
   double upper_arm_length;
   double lower_arm_length;
   std::array<double, 3> shoulder_offset;
+  // Joint-axis table (core/retarget.py KINEMATICS): "ubp" | "upperbody_sim".
+  std::string kinematics = "ubp";
 };
+
+// Throws std::invalid_argument for an unknown kinematics table name.
+void check_kinematics(const std::string& name);
 
 struct Calibration {
   double operator_arm_length = 0.0;
@@ -39,11 +45,14 @@ struct Calibration {
   static Calibration from_tpose_frames(const std::vector<AlignedFrame>& frames);
 };
 
-// Map one operator arm onto robot joint angles (radians).
+// Map one operator arm onto the model's arm joints (radians), exactly: FK of
+// the result reproduces the upper-arm / forearm (and palm-across) directions in
+// the torso frame. decouple_pitch_elbow is accepted and ignored (config compat).
 JointMap retarget_arm(const AlignedFrame& aligned, Side side, const RobotGeometry& robot,
                       const Calibration& calibration, bool decouple_pitch_elbow = false);
 
-// Both arms + torso yaw / head pitch, with per-joint passthrough defaults.
+// Both arms + torso yaw / head pitch (model sign x forward lean), with
+// per-joint passthrough defaults.
 JointMap retarget_full_upper_body(const AlignedFrame& aligned, const RobotGeometry& robot,
                                   const Calibration& calibration,
                                   bool decouple_pitch_elbow = false);
@@ -56,7 +65,9 @@ class CalibrationCollector {
   explicit CalibrationCollector(int target_frames = 30) : target_(target_frames) {}
   void push(const AlignedFrame& frame);
   bool ready() const { return static_cast<int>(buf_.size()) >= target_; }
-  // robot present -> also compute per-joint circular-mean rest_offsets.
+  // robot present -> also compute circular-mean rest_offsets for the
+  // well-conditioned elbow / wrist-pitch joints (>= half the frames, circular
+  // std <= 0.15 rad).
   Calibration finalise(const std::optional<RobotGeometry>& robot = std::nullopt,
                        bool decouple_pitch_elbow = false);
 

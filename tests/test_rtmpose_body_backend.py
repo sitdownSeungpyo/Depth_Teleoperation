@@ -55,14 +55,16 @@ def _rgb() -> np.ndarray:
 
 
 def test_coco17_mapping_and_deprojection() -> None:
-    kp = _full_keypoints()
+    kp = _full_keypoints() + 0.37  # sub-pixel: rounding would be visible
     scores = np.ones(17, dtype=np.float64)
     be = _make_backend(kp, scores)
 
     det = be.detect(_rgb(), timestamp_ms=0, depth_image=_depth_image())
     assert det is not None
 
-    # Each forwarded joint deprojects to (px, py, 1.5) via the identity deprojector.
+    # Each forwarded joint deprojects to (u, v, 1.5) via the identity deprojector:
+    # the SUB-PIXEL keypoint (depth is sampled at the rounded pixel). Was the
+    # rounded pixel before — a 0.5 px lateral quantisation (~2 mm at 2 m).
     expected_idx = {
         "head": 0,
         "left_shoulder": 5,
@@ -76,7 +78,7 @@ def test_coco17_mapping_and_deprojection() -> None:
     }
     for name, idx in expected_idx.items():
         assert name in det.keypoints, name
-        px, py = float(round(kp[idx, 0])), float(round(kp[idx, 1]))
+        px, py = float(kp[idx, 0]), float(kp[idx, 1])
         assert np.allclose(det.keypoints[name], [px, py, 1.5]), name
         assert det.confidence[name] == 1.0
 

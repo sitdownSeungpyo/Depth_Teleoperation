@@ -8,11 +8,13 @@
 //               banker's rounding) outside the image -> [0,0,0] / conf 0; else
 //               depth = RobustDepthLifter (or, lift disabled, the legacy
 //               median_depth_3x3 * depth_scale within (0, depth_max_m]) ->
-//               deproject(px, py, depth) / conf = score; then
+//               deproject(u, v, depth) — the sub-pixel keypoint, depth sampled
+//               at the rounded pixel — / conf = score; then
 //               TemporalMedianFilter -> SegmentConsistencyGate ->
 //               BoneLengthStabilizer (each when enabled). With everything
-//               disabled this is exactly MediaPipeBodyBackend's non-world path
-//               (tracker/body_backend.py: 3x3 median, no temporal filters).
+//               disabled this is MediaPipeBodyBackend's non-world path
+//               (tracker/body_backend.py: 3x3 median, no temporal filters)
+//               except that body_backend.py still deprojects the rounded pixel.
 //   World3DHip  MediaPipe world landmarks: copied (the sidecar's lift already
 //               applied the visibility gating).
 //   Camera3DModel  HMR2: copied; its neck is a model joint and is kept.
@@ -65,6 +67,10 @@ struct PinholeIntrinsics {
 
 // Undistorted pinhole, the rs2_deproject_pixel_to_point formula for
 // RS2_DISTORTION_NONE in double precision: ((px-cx)/fx*d, (py-cy)/fy*d, d).
+// KNOWN DIVERGENCE: lens distortion is ignored, so for a stream whose
+// intrinsics carry a distortion model this differs from Python's
+// rs2_deproject_pixel_to_point; the device layer must inject the real
+// deprojector (this one is for tests / undistorted streams).
 Deprojector pinhole_deprojector(const PinholeIntrinsics& k);
 
 struct AssemblerConfig {

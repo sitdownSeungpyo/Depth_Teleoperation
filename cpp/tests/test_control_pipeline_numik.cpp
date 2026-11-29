@@ -8,6 +8,7 @@
 #include "itu/config.hpp"
 #include "itu/control_pipeline.hpp"
 #include "itu/lockstep_driver.hpp"
+#include "itu/replay_runner.hpp"
 #include "itu/replay_source.hpp"
 #ifdef ITU_HAVE_NUMIK
 #include "itu/robot_model.hpp"
@@ -388,10 +389,11 @@ TEST(RobotModelSeed, RobotConfigFromYamlAndSetSeed) {
   const YAML::Node cfg = load_config(kRepo + "/config/ubp.yaml");
   const RobotConfig rc = ubp_robot(cfg);
   EXPECT_EQ(rc.arms.size(), 2u);
-  EXPECT_EQ(rc.ik.max_iters, 16);
+  EXPECT_EQ(rc.ik.max_iters, 32);  // was 16; raised with pos_tol 2 mm -> 0.5 mm
   EXPECT_DOUBLE_EQ(rc.ik.max_target_step_m, 0.08);
   EXPECT_DOUBLE_EQ(rc.operator_to_robot_R(1, 2), -1.0);
-  EXPECT_EQ(rc.joint_limits.at("r_elbow"), std::make_pair(0.0, 2.79));
+  // joint-limit policy: IK limit = filter soft limit 2.79 x 0.9 (was 2.79).
+  EXPECT_EQ(rc.joint_limits.at("r_elbow"), std::make_pair(0.0, 2.79 * 0.9));
   RobotModel rm(rc);
   ASSERT_TRUE(rm.has_arm("right") && rm.has_arm("left") && !rm.has_arm("middle"));
   rm.set_seed({{"r_elbow", 0.3}, {"l_shoulder_pitch", -0.2}, {"not_a_joint", 9.0}});
@@ -439,3 +441,29 @@ TEST(RobotModelSeed, PipelineWarmStartsFromLastFilteredOnRealModel) {
   }
 }
 #endif
+
+// Mode N publisher guard: config/ubp.yaml pairs the upperbody_sim IK model with
+// ubp publishers (pybullet ubp.urdf, mujoco ubp.xml, dynamixel = UBP joints).
+// Mode N joint values must never reach a robot other than the IK model.
+TEST(NumikPublisherGuard, RefusesPublisherWhoseRobotIsNotTheIkModel) {
+  const YAML::Node cfg = load_config(kRepo + "/config/ubp.yaml");
+  EXPECT_FALSE(publisher_model_name(cfg, "mock").has_value());
+  EXPECT_EQ(*publisher_model_name(cfg, "pybullet"), "ubp");
+  EXPECT_EQ(*publisher_model_name(cfg, "mujoco"), "ubp");
+  EXPECT_EQ(*publisher_model_name(cfg, "dynamixel"), "ubp");
+  EXPECT_NO_THROW(check_numik_publisher(cfg, "mock"));
+  for (const char* kind : {"pybullet", "mujoco", "dynamixel", "udp"})
+    EXPECT_THROW(check_numik_publisher(cfg, kind), std::runtime_error) << kind;
+
+  YAML::Node sim = YAML::Clone(cfg);
+  sim["publisher"]["mujoco"]["model_path"] = "./models/upperbody_sim.xml";
+  EXPECT_NO_THROW(check_numik_publisher(sim, "mujoco"));  // IK model == publisher model
+
+  // run_lockstep_replay enforces it whenever an IK solver is given.
+  RobotModel rm(ubp_robot(cfg));
+  ReplayData data;
+  ReplayRunOptions opt;
+  opt.ik_solver = &rm;
+  opt.publisher_kind = "dynamixel";
+  EXPECT_THROW(run_lockstep_replay(cfg, data, opt), std::runtime_error);
+}

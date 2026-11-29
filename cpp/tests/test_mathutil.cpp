@@ -36,6 +36,10 @@ TEST(MathUtil, WrapPi) {
   EXPECT_NEAR(mathutil::wrap_pi(3.5), 3.5 - 2 * 3.14159265358979323846, 1e-12);
   EXPECT_NEAR(mathutil::wrap_pi(-3.5), -3.5 + 2 * 3.14159265358979323846, 1e-12);
   EXPECT_NEAR(mathutil::wrap_pi(0.0), 0.0, 1e-12);
+  // Half-open (-pi, pi]: both ends map to +pi (audit #9).
+  EXPECT_EQ(mathutil::wrap_pi(3.14159265358979323846), 3.14159265358979323846);
+  EXPECT_EQ(mathutil::wrap_pi(-3.14159265358979323846), 3.14159265358979323846);
+  EXPECT_EQ(mathutil::wrap_from(0.25, -3.14159265358979323846), 0.25);
 }
 
 TEST(MathUtil, ClosestRotationIsOrthonormal) {

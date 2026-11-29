@@ -211,7 +211,9 @@ void SkeletonAssembler::lift_pixel2d(const KeypointFrame& kf,
       reject();
       continue;
     }
-    kp[name] = deproject_(static_cast<double>(px), static_cast<double>(py), *depth_m);
+    // Depth sampled at the rounded pixel, ray through the sub-pixel keypoint
+    // (as RTMPoseBodyBackend.lift).
+    kp[name] = deproject_(uv.x(), uv.y(), *depth_m);
     conf[name] = score;
   }
   if (tmedian_) kp = (*tmedian_)(kp);

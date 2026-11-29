@@ -219,8 +219,18 @@ def gen_aligner() -> list:
 
 
 def gen_retarget() -> list:
+    cases = []
+    for kin in ("ubp", "upperbody_sim"):
+        for c in _gen_retarget(kin):
+            c["kinematics"] = kin
+            c["name"] = f"{kin}:{c['name']}"
+            cases.append(c)
+    return cases
+
+
+def _gen_retarget(kinematics: str) -> list:
     robot = RobotGeometry(upper_arm_length=0.25, lower_arm_length=0.25,
-                          shoulder_offset=(0.0, 0.0, 0.0))
+                          shoulder_offset=(0.0, 0.0, 0.0), kinematics=kinematics)
     grav = np.array([0.0, -1.0, 0.0], dtype=np.float64)
     cal = Calibration(operator_arm_length=0.50)
     cases = []
@@ -346,22 +356,35 @@ def gen_calibration() -> dict:
     def fr(a) -> dict:
         return {"keypoints": {k: _v(v) for k, v in a.keypoints.items()}, "rpy": list(a.rpy)}
 
-    results = []
-    for decouple in (False, True):
-        col = CalibrationCollector(target_frames=target)
-        for f in frames:
-            col.push(f)
-        cal = col.finalise(robot=robot, decouple_pitch_elbow=decouple)
-        after = []
-        for f in frames[-4:]:
-            out = retarget_full_upper_body(f, robot, cal, decouple_pitch_elbow=decouple)
-            after.append({j: float(v) for j, v in out.items()})
-        results.append({
-            "decouple": decouple,
-            "operator_arm_length": float(cal.operator_arm_length),
-            "rest_offsets": {k: float(v) for k, v in cal.rest_offsets.items()},
-            "retarget_last4": after,
-        })
+    def with_robot(seq: list) -> list:
+        results = []
+        for decouple in (False, True):
+            col = CalibrationCollector(target_frames=target)
+            for f in seq:
+                col.push(f)
+            cal = col.finalise(robot=robot, decouple_pitch_elbow=decouple)
+            after = []
+            for f in seq[-4:]:
+                out = retarget_full_upper_body(f, robot, cal, decouple_pitch_elbow=decouple)
+                after.append({j: float(v) for j, v in out.items()})
+            results.append({
+                "decouple": decouple,
+                "operator_arm_length": float(cal.operator_arm_length),
+                "rest_offsets": {k: float(v) for k, v in cal.rest_offsets.items()},
+                "retarget_last4": after,
+            })
+        return results
+
+    results = with_robot(frames)  # mixed poses: elbow/wrist spread too large -> no offsets
+    # Arms hanging (calibration pose) + 6 mm noise: elbow / wrist-pitch offsets
+    # are well-conditioned and captured; shoulder joints never are.
+    rest = []
+    for i in range(target):
+        base = _hand_pose("hang_hands")
+        kp = {k: v + rng.normal(0.0, 0.006, 3) for k, v in base.keypoints.items()}
+        rest.append(align_to_torso(SkeletonFrame(timestamp=0.0, keypoints=kp,
+                                                 confidence=base.confidence), gravity_up=grav))
+    rest_results = with_robot(rest)
     col = CalibrationCollector(target_frames=target)
     for f in frames:
         col.push(f)
@@ -373,6 +396,8 @@ def gen_calibration() -> dict:
         "no_robot": {"operator_arm_length": float(no_robot.operator_arm_length),
                      "rest_offsets": {k: float(v) for k, v in no_robot.rest_offsets.items()}},
         "with_robot": results,
+        "rest_frames": [fr(f) for f in rest],
+        "rest_with_robot": rest_results,
         "arm_length": [{"keypoints": {k: _v(v) for k, v in f.keypoints.items()},
                         "expected": float(estimate_arm_length(f.keypoints))}
                        for f in frames[:3]],
@@ -390,10 +415,13 @@ def gen_numik() -> dict:
     rc["model_path"] = str((ROOT / rc["model_path"]).resolve())  # absolutize for both sides
     rm = RobotModel(rc)
 
-    # Operator points in the torso frame (+x right, +y up, +z fwd). Right side is
-    # -x, left is +x. Magnitudes are irrelevant (solve_arm uses directions + the
+    # Operator points in the torso frame T (+x right, +y up, +z fwd). Only the
+    # directions matter (the shoulder offsets are arbitrary; solve_arm uses the
     # robot's own link lengths), but the sequence matters (warm-start).
     poses = [
+        ("right", [-0.18, 0.0, 0.0], [-0.18, -0.26, 0.0], [-0.18, -0.52, 0.0]),   # hang
+        # straight backward from the hang: the q = 0 stall (stall nudge)
+        ("right", [-0.18, 0.0, 0.0], [-0.18, 0.0, -0.26], [-0.18, 0.0, -0.52]),
         ("right", [-0.18, 0.0, 0.0], [-0.18, -0.26, 0.0], [-0.18, -0.52, 0.0]),   # hang
         ("right", [-0.18, 0.0, 0.0], [-0.18, 0.0, 0.26], [-0.18, 0.0, 0.52]),     # reach fwd
         ("right", [-0.18, 0.0, 0.0], [-0.18, -0.26, 0.0], [-0.18, -0.26, 0.26]),  # bent
@@ -404,10 +432,13 @@ def gen_numik() -> dict:
     calls = []
     for side, sh, el, wr in poses:
         sol = rm.solve_arm(side, np.array(sh), np.array(el), np.array(wr))
-        calls.append({
+        call = {
             "side": side, "shoulder": sh, "elbow": el, "wrist": wr,
             "expected": (None if sol is None else {k: float(v) for k, v in sol.items()}),
-        })
+        }
+        if sol is not None:
+            call["status"] = rm.arms[side].ik.last_status
+        calls.append(call)
 
     ik = rc.get("ik", {})
     return {

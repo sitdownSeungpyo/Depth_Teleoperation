@@ -121,3 +121,28 @@ TEST(Config, MapIncludeThrows) {
   write_file(dir / "main.yaml", "include:\n  x: a.yaml\n");
   EXPECT_THROW(load_config(dir / "main.yaml"), std::runtime_error);
 }
+
+// One source of truth for joint limits (core/config.py apply_joint_limit_policy):
+// IK limits = filter soft limits (mechanical x factor) ∩ IK-only tightening.
+TEST(Config, JointLimitPolicyMakesIkMatchFilterSoftLimits) {
+  const fs::path dir = make_tmp_dir("jl_policy");
+  write_file(dir / "main.yaml",
+             "robot:\n  joint_limits:\n    r_elbow_joint: [0.0, 2.79]\n    r_shoulder_yaw: [-1.57, 1.57]\n"
+             "filter:\n  joint_limits_factor: 0.9\n  mechanical_limits:\n"
+             "    r_elbow: [0.0, 2.79]\n    r_shoulder_yaw: [-3.14, 3.14]\n    r_wrist_pitch: [-1.57, 1.57]\n");
+  const YAML::Node cfg = load_config(dir / "main.yaml");
+  const YAML::Node jl = cfg["robot"]["joint_limits"];
+  EXPECT_EQ(jl["r_elbow"][1].as<double>(), 2.79 * 0.9);  // exact double round trip
+  EXPECT_EQ(jl["r_elbow"][0].as<double>(), 0.0);
+  EXPECT_EQ(jl["r_shoulder_yaw"][0].as<double>(), -1.57);  // IK-only tightening kept
+  EXPECT_EQ(jl["r_wrist_pitch"][1].as<double>(), 1.57 * 0.9);
+  EXPECT_FALSE(jl["r_elbow_joint"].IsDefined());  // canonical names
+
+  write_file(dir / "bad.yaml",
+             "robot:\n  joint_limits:\n    r_elbow: [2.6, 2.7]\n"
+             "filter:\n  joint_limits_factor: 0.9\n  mechanical_limits:\n    r_elbow: [0.0, 2.79]\n");
+  EXPECT_THROW(load_config(dir / "bad.yaml"), std::runtime_error);
+
+  write_file(dir / "norobot.yaml", "filter:\n  mechanical_limits:\n    r_elbow: [0.0, 2.79]\n");
+  EXPECT_FALSE(load_config(dir / "norobot.yaml")["robot"].IsDefined());
+}

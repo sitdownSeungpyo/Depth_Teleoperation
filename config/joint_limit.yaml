@@ -8,6 +8,14 @@
 #   filter.mechanical_limits → 출력 필터/리미터(core/filter.py)가 명령 각도를
 #                             clamp + 속도 제한(soft_min/max = 값 × joint_limits_factor).
 # 두 블록은 각각 robot.yaml / filter.yaml 섹션에 deep-merge 되어 들어감.
+#
+# ★ 단일 기준 (core/config.py apply_joint_limit_policy, C++ load_config 동일):
+#   로드 시 robot.joint_limits := filter.mechanical_limits × joint_limits_factor
+#   (= 필터 soft limit) ∩ 아래 robot.joint_limits (IK 전용으로 더 좁히는 값만 의미).
+#   → IK 는 필터가 clamp 할 각도를 내지 않는다 (이전: IK elbow 0~2.79 vs 필터
+#     0~2.51 불일치로 elbow 가 필터에서 잘림). joint_limits_factor(0.9) 가 의도된
+#     안전 여유이며 IK 도 같은 여유를 지킨다. 아래 IK 값이 soft limit 보다 넓으면
+#     soft limit 이 이김; 두 범위가 겹치지 않으면 로드 에러.
 # ============================================================================
 
 # ---- 수치 IK 한계 (어깨3 + 팔꿈치, IK가 구동하는 관절만) ----

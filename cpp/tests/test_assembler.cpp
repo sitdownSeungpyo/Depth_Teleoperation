@@ -218,7 +218,9 @@ TEST(Assembler, Pixel2DRejectsWithoutDepthOrDeprojectorAndChecksSize) {
   a.set_deprojector(pinhole_deprojector({100.0, 100.0, 2.0, 1.5}), 0.001);
   f = a.assemble(kf, d);
   EXPECT_EQ(f.confidence.at("head"), 0.9);
-  EXPECT_TRUE(f.keypoints.at("head").isApprox(Eigen::Vector3d(-0.01, -0.005, 1.0), 1e-15));
+  // Sub-pixel deprojection: the ray goes through (1.2, 1.0), depth is sampled at
+  // the rounded pixel (was (-0.01, ...) from the rounded u = 1).
+  EXPECT_TRUE(f.keypoints.at("head").isApprox(Eigen::Vector3d(-0.008, -0.005, 1.0), 1e-15));
   EXPECT_EQ(f.confidence.at("left_wrist"), 0.0);  // NaN pixel: rejected, never cast
   f = a.assemble(kf, std::nullopt);
   EXPECT_EQ(f.confidence.at("head"), 0.0);

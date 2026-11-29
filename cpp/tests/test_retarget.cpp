@@ -18,6 +18,7 @@ TEST(Retarget, FullUpperBodyGolden) {
 
     RobotGeometry robot{c["robot"]["upper"].get<double>(), c["robot"]["lower"].get<double>(),
                         {0.0, 0.0, 0.0}};
+    if (c.contains("kinematics")) robot.kinematics = c["kinematics"].get<std::string>();
     Calibration cal;
     cal.operator_arm_length = c["calibration"]["operator_arm_length"].get<double>();
     for (auto it = c["calibration"]["rest_offsets"].begin();
@@ -45,6 +46,12 @@ TEST(Retarget, MissingArmKeypointThrows) {
   Calibration cal;
   cal.operator_arm_length = 0.5;
   EXPECT_THROW(retarget_arm(aligned, Side::Right, robot, cal), SingularConfigurationError);
+}
+
+TEST(Retarget, UnknownKinematicsThrows) {
+  EXPECT_NO_THROW(check_kinematics("ubp"));
+  EXPECT_NO_THROW(check_kinematics("upperbody_sim"));
+  EXPECT_THROW(check_kinematics("nope"), std::invalid_argument);
 }
 
 namespace {
@@ -86,20 +93,30 @@ TEST(Retarget, CalibrationCollectorGolden) {
                 data["no_robot"]["operator_arm_length"].get<double>(), 1e-9);
     EXPECT_TRUE(cal.rest_offsets.empty());
   }
-  for (const auto& r : data["with_robot"]) {
-    const bool decouple = r["decouple"].get<bool>();
-    const std::string ctx = decouple ? "decoupled" : "coupled";
-    CalibrationCollector col(target);
-    for (const auto& f : frames) col.push(f);
-    Calibration cal = col.finalise(robot, decouple);
-    EXPECT_NEAR(cal.operator_arm_length, r["operator_arm_length"].get<double>(), 1e-9) << ctx;
-    expect_joints(cal.rest_offsets, r["rest_offsets"], ctx + " rest_offsets");
-    const auto& after = r["retarget_last4"];
-    for (std::size_t i = 0; i < after.size(); ++i) {
-      const auto& f = frames[frames.size() - after.size() + i];
-      expect_joints(retarget_full_upper_body(f, robot, cal, decouple), after[i],
-                    ctx + " retarget[" + std::to_string(i) + "]");
+  auto check = [&](const std::vector<AlignedFrame>& seq, const golden::json& with_robot,
+                   const std::string& tag) {
+    for (const auto& r : with_robot) {
+      const bool decouple = r["decouple"].get<bool>();
+      const std::string ctx = tag + (decouple ? " decoupled" : " coupled");
+      CalibrationCollector col(target);
+      for (const auto& f : seq) col.push(f);
+      Calibration cal = col.finalise(robot, decouple);
+      EXPECT_NEAR(cal.operator_arm_length, r["operator_arm_length"].get<double>(), 1e-9) << ctx;
+      expect_joints(cal.rest_offsets, r["rest_offsets"], ctx + " rest_offsets");
+      const auto& after = r["retarget_last4"];
+      for (std::size_t i = 0; i < after.size(); ++i) {
+        const auto& f = seq[seq.size() - after.size() + i];
+        expect_joints(retarget_full_upper_body(f, robot, cal, decouple), after[i],
+                      ctx + " retarget[" + std::to_string(i) + "]");
+      }
     }
+  };
+  check(frames, data["with_robot"], "mixed");
+  if (data.contains("rest_frames")) {
+    std::vector<AlignedFrame> rest;
+    for (const auto& f : data["rest_frames"]) rest.push_back(aligned_from_json(f));
+    ASSERT_FALSE(data["rest_with_robot"][0]["rest_offsets"].empty());  // positive path covered
+    check(rest, data["rest_with_robot"], "rest");
   }
 }
 

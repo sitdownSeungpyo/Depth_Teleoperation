@@ -10,30 +10,37 @@
 #include "itu/log.hpp"
 #include "itu/replay_runner.hpp"
 #include "itu/replay_source.hpp"
+#ifdef ITU_HAVE_NUMIK
+#include "itu/robot_model.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 int main(int argc, char** argv) {
-  std::string config, replay;
+  std::string config, replay, mode = "analytic";
   std::size_t frames = 10000;
   for (int k = 1; k < argc; ++k) {
     const std::string a = argv[k];
     if (a == "--config" && k + 1 < argc) config = argv[++k];
     else if (a == "--replay" && k + 1 < argc) replay = argv[++k];
     else if (a == "--frames" && k + 1 < argc) frames = std::stoul(argv[++k]);
+    else if (a == "--mode" && k + 1 < argc) mode = argv[++k];
     else {
-      std::cerr << "usage: itu_bench_pipeline --config CFG --replay REPLAY.jsonl [--frames N]\n";
+      std::cerr << "usage: itu_bench_pipeline --config CFG --replay REPLAY.jsonl [--frames N]"
+                   " [--mode analytic|numik]\n";
       return 2;
     }
   }
   if (config.empty() || replay.empty() || frames == 0) {
-    std::cerr << "usage: itu_bench_pipeline --config CFG --replay REPLAY.jsonl [--frames N]\n";
+    std::cerr << "usage: itu_bench_pipeline --config CFG --replay REPLAY.jsonl [--frames N]"
+                 " [--mode analytic|numik]\n";
     return 2;
   }
   itu::set_log_sink([](itu::LogLevel, std::string_view) {});  // no I/O in the timed loop
@@ -57,6 +64,17 @@ int main(int argc, char** argv) {
     step_s.reserve(frames);
     itu::ReplayRunOptions opt;
     opt.frame_step_seconds = &step_s;
+#ifdef ITU_HAVE_NUMIK
+    std::unique_ptr<itu::RobotModel> robot;
+    if (mode == "numik") {
+      robot = std::make_unique<itu::RobotModel>(itu::robot_config_from_yaml(cfg["robot"]));
+      opt.ik_solver = robot.get();
+    }
+#endif
+    if (mode != "analytic" && opt.ik_solver == nullptr) {
+      std::cerr << "error: --mode " << mode << " needs a build with ITU_BUILD_NUMIK\n";
+      return 2;
+    }
     const auto records = itu::run_lockstep_replay(cfg, data, opt);
     std::size_t cmd = 0;
     for (const auto& r : records) cmd += r.stage == "cmd";
@@ -71,8 +89,8 @@ int main(int argc, char** argv) {
     double sum = 0.0;
     for (double x : s) sum += x;
     std::printf(
-        "frames=%zu cmd=%zu  on_frame us: p50=%.1f p95=%.1f p99=%.1f max=%.1f (frame %td) mean=%.1f\n",
-        s.size(), cmd, pct(0.50), pct(0.95), pct(0.99), s.back() * 1e6, max_it - step_s.begin(),
+        "mode=%s frames=%zu cmd=%zu  on_frame us: p50=%.1f p95=%.1f p99=%.1f max=%.1f (frame %td) mean=%.1f\n",
+        mode.c_str(), s.size(), cmd, pct(0.50), pct(0.95), pct(0.99), s.back() * 1e6, max_it - step_s.begin(),
         sum / static_cast<double>(s.size()) * 1e6);
     return 0;
   } catch (const std::exception& e) {

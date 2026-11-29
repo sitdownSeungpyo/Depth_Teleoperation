@@ -13,7 +13,15 @@ namespace itu {
 // recursively; scalars and sequences replace. The including file's own keys are
 // merged on top last, so it can override included values. An empty file is an
 // empty map; a file whose root is a scalar or sequence throws std::runtime_error.
+// The merged config then goes through apply_joint_limit_policy.
 YAML::Node load_config(const std::filesystem::path& path);
+
+// One source of truth for joint limits (core/config.py apply_joint_limit_policy):
+// with a `robot` section and filter.mechanical_limits, robot.joint_limits :=
+// mechanical_limits x filter.joint_limits_factor (the filter's soft limits),
+// intersected with any IK-only tightening already in robot.joint_limits
+// (canonical joint names). Disjoint ranges throw std::runtime_error.
+void apply_joint_limit_policy(YAML::Node& cfg);
 
 // Deep-merge `override` onto `base` (returns a new node). Exposed for tests.
 YAML::Node deep_merge(const YAML::Node& base, const YAML::Node& override);

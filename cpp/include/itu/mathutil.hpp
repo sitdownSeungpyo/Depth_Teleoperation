@@ -39,7 +39,10 @@ std::optional<Eigen::Vector3d> safe_normalize(const Eigen::Vector3d& v,
 // arccos(clip(x, -1, 1)). Matches _safe_arccos.
 double safe_arccos(double x);
 
-// Wrap a scalar angle into (-π, π]. Matches _wrap_pi.
+// Wrap a scalar angle into (-π, π] (π -> π, -π -> π). Matches _wrap_pi.
 double wrap_pi(double angle);
+
+// Wrap into (lo, lo + 2π]; identical to wrap_pi for lo = -π. Matches _wrap_from.
+double wrap_from(double angle, double lo);
 
 }  // namespace itu::mathutil

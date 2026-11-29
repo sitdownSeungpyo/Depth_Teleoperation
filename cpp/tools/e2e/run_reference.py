@@ -124,7 +124,7 @@ def run_reference(
     vclock = replay_io.VirtualClock(0.0)
     pub = replay_io.CapturePublisher(fb)
     safety = SafetyLayer(publisher=pub, config=safety_cfg, hotkey=hotkey, clock=vclock.now)
-    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt, mode=mode)
+    step = TeleopStep(cfg, safety, cycle_dt=cycle_dt, mode=mode, publisher_kind=publisher_kind)
     gravity_cfg_v = cfg.get("tracker", {}).get("realsense", {}).get("gravity_up")
     gravity_cfg = np.asarray(gravity_cfg_v, dtype=np.float64) if gravity_cfg_v else None
     adapter = _StepAdapter(
@@ -200,6 +200,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     except replay_io.ReplayError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:  # config error, e.g. Mode N IK model != publisher robot
+        print(f"error: config: {exc}", file=sys.stderr)
         return 2
     data = render(records)
     args.out.parent.mkdir(parents=True, exist_ok=True)

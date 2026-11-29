@@ -42,6 +42,7 @@ from core.retarget import (
     CalibrationCollector,
     RobotGeometry,
     SingularConfigurationError,
+    kinematics_name_for_model,
     retarget_full_upper_body,
 )
 
@@ -223,6 +224,8 @@ def main() -> int:
         upper_arm_length=float(robot_cfg["upper_arm_length"]),
         lower_arm_length=float(robot_cfg["lower_arm_length"]),
         shoulder_offset=tuple(robot_cfg["shoulder_offset"]),
+        # joint-axis table of the rendered model (falls back to the config table)
+        kinematics=kinematics_name_for_model(args.model, str(robot_cfg.get("kinematics", "ubp"))),
     )
     fallback = float(cfg["retarget"]["fixed_arm_length"])
     collector = CalibrationCollector(target_frames=int(cfg["retarget"].get("calibration_frames", 30)))

@@ -32,14 +32,57 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
-def load_config(path: str | Path) -> dict[str, Any]:
-    """Load a YAML config, resolving and deep-merging any ``include:`` files."""
-    path = Path(path)
+def _load_merged(path: Path) -> dict[str, Any]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
         return raw
     includes = raw.pop("include", None) or []
     merged: dict[str, Any] = {}
     for inc in includes:
-        merged = _deep_merge(merged, load_config(path.parent / inc))
+        merged = _deep_merge(merged, _load_merged(path.parent / inc))
     return _deep_merge(merged, raw)
+
+
+def _canonical(joint: str) -> str:
+    return joint[:-6] if joint.endswith("_joint") else joint
+
+
+def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
+    """One source of truth for joint limits (config/joint_limit.yaml).
+
+    ``filter.mechanical_limits`` x ``filter.joint_limits_factor`` are the soft
+    limits the output filter clamps every command to. When the config has a
+    ``robot`` section, the numerical IK's ``robot.joint_limits`` become those
+    same soft limits, intersected with any IK-only tightening already listed
+    there (e.g. shoulder_yaw ±1.57) — so the IK never returns an angle the
+    filter would clamp (before: IK elbow 0..2.79 vs filter 0..2.51). Keys are
+    canonical joint names. An empty intersection raises ValueError. Applied by
+    :func:`load_config` to the fully merged config (mirrored by C++ load_config).
+    """
+    robot = cfg.get("robot")
+    filt = cfg.get("filter")
+    if not isinstance(robot, dict) or not isinstance(filt, dict):
+        return cfg
+    mech = filt.get("mechanical_limits") or {}
+    if not mech:
+        return cfg
+    factor = float(filt.get("joint_limits_factor", 1.0))
+    ik = {_canonical(str(k)): (float(v[0]), float(v[1]))
+          for k, v in (robot.get("joint_limits") or {}).items()}
+    out: dict[str, list[float]] = {k: [lo, hi] for k, (lo, hi) in ik.items()}
+    for joint, (lo, hi) in mech.items():
+        soft = (float(lo) * factor, float(hi) * factor)
+        if joint in ik:
+            soft = (max(ik[joint][0], soft[0]), min(ik[joint][1], soft[1]))
+        if soft[0] > soft[1]:
+            raise ValueError(f"joint limits for {joint!r}: IK and filter ranges do not overlap")
+        out[str(joint)] = [soft[0], soft[1]]
+    robot["joint_limits"] = out
+    return cfg
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    """Load a YAML config, resolving and deep-merging any ``include:`` files,
+    then applying :func:`apply_joint_limit_policy`."""
+    cfg = _load_merged(Path(path))
+    return apply_joint_limit_policy(cfg) if isinstance(cfg, dict) else cfg

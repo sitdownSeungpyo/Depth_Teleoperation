@@ -36,6 +36,13 @@ class Hmr2UnavailableError(RuntimeError):
 
 # SMPL 24 joint index → our canonical body keypoint name. The other 13 SMPL
 # joints (spine, knees, feet, hands) we don't use upstream.
+#
+# UNVERIFIED ORDERING (open item): these indices assume pred_keypoints_3d
+# starts with the 24 SMPL joints. 4D-Humans may instead emit its 44-joint
+# OpenPose-25 + extra ordering there, in which case 15..21 are NOT head /
+# shoulders / elbows / wrists. third_party/4D-Humans is not in this checkout, so
+# the mapping has not been checked against the source; start() logs a warning
+# and nobody should rely on this backend until it is.
 SMPL_JOINT_TO_NAME: dict[int, str] = {
     1: "left_hip",
     2: "right_hip",
@@ -139,6 +146,11 @@ class Hmr2BodyBackend(BodyBackend):
         self._model = model
         self._model_cfg = model_cfg
         self._torch = torch
+        log.warning(
+            "HMR2 joint ordering is UNVERIFIED: SMPL_JOINT_TO_NAME assumes the first "
+            "24 pred_keypoints_3d rows are SMPL joints (4D-Humans may emit "
+            "OpenPose-25 order) — check arm keypoints before use."
+        )
         log.info("HMR2 ready.")
 
     def stop(self) -> None:

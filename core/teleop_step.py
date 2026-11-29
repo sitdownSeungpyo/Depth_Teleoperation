@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -40,6 +41,7 @@ from core.retarget import (
     CalibrationCollector,
     RobotGeometry,
     SingularConfigurationError,
+    kinematics_for,
     retarget_full_upper_body,
 )
 from core.safety import SafetyConfig, SafetyLayer
@@ -138,6 +140,39 @@ def build_safety_config(
     )
 
 
+def publisher_model_name(cfg: dict[str, Any], publisher_kind: str) -> str | None:
+    """Robot model (file stem / kinematics table name) a publisher drives, or
+    None for ``mock`` (drives nothing). mujoco / pybullet: their model file;
+    any other kind is hardware (dynamixel, udp, ...): the declared joint
+    convention ``retarget.robot.kinematics`` (default ``ubp``)."""
+    if publisher_kind == "mock":
+        return None
+    p_cfg = cfg.get("publisher", {}) or {}
+    if publisher_kind == "mujoco":
+        return Path(str((p_cfg.get("mujoco") or {}).get("model_path", "./models/ubp.xml"))).stem
+    if publisher_kind == "pybullet":
+        return Path(str((p_cfg.get("pybullet") or {}).get("urdf_path", "./models/ubp.urdf"))).stem
+    return str(((cfg.get("retarget") or {}).get("robot") or {}).get("kinematics", "ubp"))
+
+
+def check_numik_publisher(cfg: dict[str, Any], publisher_kind: str) -> None:
+    """Mode N emits joint values in the convention of ``robot.model_path``. Refuse
+    (ValueError) a publisher that drives a different model — e.g. config/ubp.yaml
+    pairs the upperbody_sim IK model with a ubp publisher: sending upperbody_sim
+    pitch/roll/yaw values to UBP joints of the same name would move the real
+    arms in different directions."""
+    target = publisher_model_name(cfg, publisher_kind)
+    if target is None:
+        return
+    ik_model = Path(str(cfg["robot"]["model_path"])).stem
+    if ik_model != target:
+        raise ValueError(
+            f"Mode N IK model {ik_model!r} (robot.model_path) does not match the "
+            f"{publisher_kind!r} publisher's robot {target!r}; refusing to send its joint "
+            "values (point robot.model_path at the publisher's model)"
+        )
+
+
 Stage = Literal[
     "align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost", "nan_hold",
     "no_arms",
@@ -184,11 +219,13 @@ class TeleopStep:
     ``align_err``, ``nan_hold`` (a non-finite shoulder/elbow/wrist keypoint of
     either arm, checked BEFORE the solver so MuJoCo never sees NaN, or a
     non-finite IK result), ``no_arms`` (torso aligned but no arm solvable:
-    keypoint missing / all-zero or a degenerate direction — NOT usable, so a
+    keypoint missing / all-zero / confidence 0 or a degenerate direction — NOT usable, so a
     sustained arm occlusion ramps and E-stops through D8) and ``cmd``. The DLS IK never fails on
     finite input: on non-convergence it returns its last iterate clamped to the
     joint limits (core/numik.py), which is forwarded like any other result.
     ``robot_model`` (tests) replaces the one built from ``cfg["robot"]``.
+    ``publisher_kind``: Mode N refuses (ValueError) a publisher whose robot is
+    not the IK model (:func:`check_numik_publisher`); ``mock`` drives nothing.
     """
 
     def __init__(
@@ -198,9 +235,12 @@ class TeleopStep:
         cycle_dt: float | None = None,
         mode: Literal["analytic", "numik"] = "analytic",
         robot_model: Any = None,
+        publisher_kind: str = "mock",
     ) -> None:
         if mode not in ("analytic", "numik"):
             raise ValueError(f"mode must be 'analytic' or 'numik', got {mode!r}")
+        if mode == "numik":
+            check_numik_publisher(cfg, publisher_kind)
         self.mode = mode
         self._cfg = cfg
         self._safety = safety
@@ -238,7 +278,9 @@ class TeleopStep:
             upper_arm_length=float(robot_cfg["upper_arm_length"]),
             lower_arm_length=float(robot_cfg["lower_arm_length"]),
             shoulder_offset=tuple(robot_cfg["shoulder_offset"]),
+            kinematics=str(robot_cfg.get("kinematics", "ubp")),
         )
+        kinematics_for(self._robot.kinematics)  # unknown table -> ValueError at startup
         self._fallback_arm_length = float(cfg["retarget"]["fixed_arm_length"])
         self.target_calib_frames = int(cfg["retarget"].get("calibration_frames", 30))
         self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
@@ -445,8 +487,12 @@ class TeleopStep:
             if not all(bool(np.all(np.isfinite(v))) for v in vs):
                 finite = False
                 continue
-            # app/sim_teleop.py::_valid: an all-zero keypoint is "missing".
-            if any(float(np.linalg.norm(v)) < 1e-6 for v in vs):
+            # app/sim_teleop.py::_valid: an all-zero keypoint is "missing"; so is
+            # a rejected one (confidence 0), whatever coordinates it carries.
+            if any(float(np.linalg.norm(v)) < 1e-6 for v in vs) or any(
+                frame.confidence.get(f"{side}_{n}", 1.0) <= 0.0
+                for n in ("shoulder", "elbow", "wrist")
+            ):
                 continue
             arms.append((side, vs[0], vs[1], vs[2]))
 

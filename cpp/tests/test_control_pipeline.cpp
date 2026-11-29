@@ -376,7 +376,8 @@ TEST(ControlPipelineConfig, FromYamlMirrorsTeleopStepBuilders) {
   const ControlPipelineConfig u = ControlPipelineConfig::from_yaml(ubp);
   EXPECT_EQ(u.keypoint_smoother.min_cutoff, 1.5);
   EXPECT_EQ(u.keypoint_smoother.beta, 0.03);
-  EXPECT_EQ(u.output_gain.at("r_elbow"), 3.0);
+  EXPECT_EQ(u.output_gain.at("r_elbow"), 1.0);  // was 3.0 (HMR2-only compensation, retired)
+  EXPECT_EQ(u.robot.kinematics, "ubp");
   EXPECT_EQ(u.limiter.velocity_violation_factor, 50.0);
   ASSERT_TRUE(config_gravity_up(ubp));
   EXPECT_EQ(*config_gravity_up(ubp), Eigen::Vector3d(0.0, -1.0, 0.0));

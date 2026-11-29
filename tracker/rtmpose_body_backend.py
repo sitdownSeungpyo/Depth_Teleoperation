@@ -308,7 +308,10 @@ class RTMPoseBodyBackend(BodyBackend):
                 keypoints[name] = np.zeros(3, dtype=np.float64)
                 confidence[name] = 0.0
                 continue
-            xyz = self._deproject(float(px), float(py), depth_m)
+            # Depth is sampled at the rounded pixel (window around it), but the
+            # ray goes through the sub-pixel keypoint: rounding (fx, fy) would
+            # quantise the lateral position by up to 0.5 px (~2 mm at 2 m).
+            xyz = self._deproject(float(fx), float(fy), depth_m)
             keypoints[name] = np.asarray(xyz, dtype=np.float64)
             confidence[name] = score
 

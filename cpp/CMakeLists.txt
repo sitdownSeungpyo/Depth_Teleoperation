@@ -115,6 +115,11 @@ if(ITU_BUILD_APPS)
   endif()
   add_executable(itu_bench_pipeline apps/itu_bench_pipeline.cpp)
   target_link_libraries(itu_bench_pipeline PRIVATE itu_app)
+  if(ITU_BUILD_NUMIK)
+    # --mode numik: Mode N cost (robot.ik.pos_tol / max_iters).
+    target_link_libraries(itu_bench_pipeline PRIVATE itu_numik)
+    target_compile_definitions(itu_bench_pipeline PRIVATE ITU_HAVE_NUMIK=1)
+  endif()
 
   # IPC v1 wire codec (§4.3-§4.5); nlohmann::json is part of its public API.
   add_library(itu_ipc src/ipc_protocol.cpp)

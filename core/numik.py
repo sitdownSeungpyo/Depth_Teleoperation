@@ -91,6 +91,26 @@ class ArmPositionIK:
         self.max_iters = max_iters
         self.pos_tol = pos_tol
         self.step_clip = step_clip
+        # Outcome of the last solve(): "converged" (|e| < pos_tol), "stationary"
+        # (closest reachable under the joint limits; target out of reach) or
+        # "max_iters" (budget exhausted while still moving); and the number of
+        # DLS iterations it took. Diagnostics only (not used by the control path).
+        self.last_status = "converged"
+        self.last_iters = 0
+
+    # Stall escape (see solve): a projected elbow-task gradient |J_eᵀ e_e| below
+    # STALL_GRAD (m²/rad) while |e_e| > pos_tol is a stationary point of the
+    # upper arm away from its target.
+    STALL_GRAD = 1e-6
+    STALL_NUDGE = 0.1  # rad, applied to every IK joint, at most once per solve
+    # Max |Δq| (rad) of an iteration below which the solve has stopped moving:
+    # last_status "stationary" = the closest reachable pose under the limits.
+    STATIONARY_STEP = 1e-5
+
+    def _stalled(self, grad: NDArray[np.float64], q: NDArray[np.float64]) -> bool:
+        """|Jᵀe| ~ 0 after dropping components that push into an active limit."""
+        g = np.where(((q <= self.lo) & (grad < 0.0)) | ((q >= self.hi) & (grad > 0.0)), 0.0, grad)
+        return float(np.linalg.norm(g)) < self.STALL_GRAD
 
     def body_pos(self, data: Any, which: str) -> NDArray[np.float64]:
         bid = {"shoulder": self.sb, "elbow": self.eb, "wrist": self.wb}[which]
@@ -112,25 +132,56 @@ class ArmPositionIK:
         nv = self.model.nv
         jp = np.zeros((3, nv))
         I6 = np.eye(6)
+        nudged = False
+        status = "max_iters"
+        iters = 0
         for _ in range(self.max_iters):
             mj.mj_forward(self.model, data)
             pe = data.xpos[self.eb]
             pw = data.xpos[self.wb]
             err = np.concatenate([elbow_target - pe, wrist_target - pw])
             if float(np.linalg.norm(err)) < self.pos_tol:
+                status = "converged"
                 break
+            iters += 1
             mj.mj_jacBody(self.model, data, jp, None, self.eb)
             je = jp[:, self.dof].copy()
             mj.mj_jacBody(self.model, data, jp, None, self.wb)
             jw = jp[:, self.dof].copy()
             jac = np.vstack([je, jw])  # 6 x n
+            q_now = data.qpos[self.qadr].copy()
+            if (
+                not nudged
+                and float(np.linalg.norm(err[:3])) > self.pos_tol
+                and self._stalled(je.T @ err[:3], q_now)
+            ):
+                # The upper arm is stuck at a stationary point that is not its
+                # target, e.g. hanging at q = 0 with a straight forward/back
+                # target: the rotation axis that would swing it does not exist
+                # there (J_elbowᵀ e_elbow = 0; the full gradient may only bend
+                # the forearm into a local minimum). DLS cannot leave it; step
+                # every joint by +STALL_NUDGE (clamped to its limits) once per
+                # solve. Deterministic (no RNG), so replays stay reproducible.
+                # Only the elbow task is tested: a target merely out of reach
+                # (e.g. elbow past its limit) leaves the elbow point reachable,
+                # so a constrained optimum is not nudged (no added jitter).
+                nudged = True
+                data.qpos[self.qadr] = np.clip(q_now + self.STALL_NUDGE, self.lo, self.hi)
+                continue
             # dq = Jᵀ (J Jᵀ + λ²I)⁻¹ e
             dq = jac.T @ np.linalg.solve(jac @ jac.T + (self.damping ** 2) * I6, err)
             dq = np.clip(dq, -self.step_clip, self.step_clip)
-            q = np.clip(data.qpos[self.qadr] + dq, self.lo, self.hi)
+            q = np.clip(q_now + dq, self.lo, self.hi)
             data.qpos[self.qadr] = q
+            if float(np.max(np.abs(q - q_now))) < self.STATIONARY_STEP:
+                # No joint moves any more: the closest reachable configuration
+                # under the joint limits (target out of reach) -> stop.
+                status = "stationary"
+                break
         # Final command clamp — guarantee the returned/applied angles are within
         # [lo, hi] even if the loop converged before an update this call.
         data.qpos[self.qadr] = np.clip(data.qpos[self.qadr], self.lo, self.hi)
         mj.mj_forward(self.model, data)
+        self.last_status = status
+        self.last_iters = iters
         return {n: float(data.qpos[a]) for n, a in zip(self.joint_names, self.qadr)}

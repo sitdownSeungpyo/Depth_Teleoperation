@@ -4,6 +4,7 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -86,6 +87,9 @@ JointMap ArmPositionIK::solve(mjData* data, const Eigen::Vector3d& elbow_target,
   std::vector<mjtNum> jp(static_cast<std::size_t>(3) * nv);
   const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
 
+  bool nudged = false;
+  std::string status = "max_iters";
+  int iters = 0;
   for (int iter = 0; iter < max_iters_; ++iter) {
     mj_forward(model_, data);
     const Eigen::Vector3d pe(data->xpos[3 * eb_ + 0], data->xpos[3 * eb_ + 1],
@@ -95,7 +99,11 @@ JointMap ArmPositionIK::solve(mjData* data, const Eigen::Vector3d& elbow_target,
     Eigen::Matrix<double, 6, 1> err;
     err.head<3>() = elbow_target - pe;
     err.tail<3>() = wrist_target - pw;
-    if (err.norm() < pos_tol_) break;
+    if (err.norm() < pos_tol_) {
+      status = "converged";
+      break;
+    }
+    ++iters;
 
     Eigen::MatrixXd jac(6, n);
     mj_jacBody(model_, data, jp.data(), nullptr, eb_);
@@ -105,14 +113,37 @@ JointMap ArmPositionIK::solve(mjData* data, const Eigen::Vector3d& elbow_target,
     for (int r = 0; r < 3; ++r)
       for (int k = 0; k < n; ++k) jac(3 + r, k) = jp[static_cast<std::size_t>(r) * nv + dof_[k]];
 
+    Eigen::VectorXd q_now(n);
+    for (int k = 0; k < n; ++k) q_now[k] = data->qpos[qadr_[k]];
+    if (!nudged && err.head<3>().norm() > pos_tol_) {
+      // Projected elbow-task gradient (components pushing into an active limit
+      // dropped). ~0 away from the target = upper arm stuck (e.g. hanging at
+      // q = 0, straight forward/back target): nudge every joint once.
+      Eigen::VectorXd g = jac.topRows<3>().transpose() * err.head<3>();
+      for (int k = 0; k < n; ++k)
+        if ((q_now[k] <= lo_[k] && g[k] < 0.0) || (q_now[k] >= hi_[k] && g[k] > 0.0)) g[k] = 0.0;
+      if (g.norm() < kStallGrad) {
+        nudged = true;
+        for (int k = 0; k < n; ++k)
+          data->qpos[qadr_[k]] = std::clamp(q_now[k] + kStallNudge, lo_[k], hi_[k]);
+        continue;
+      }
+    }
+
     // dq = Jᵀ (J Jᵀ + λ²I)⁻¹ e
     const Eigen::Matrix<double, 6, 6> a = jac * jac.transpose() + (damping_ * damping_) * I6;
     const Eigen::Matrix<double, 6, 1> y = a.partialPivLu().solve(err);
     Eigen::VectorXd dq = jac.transpose() * y;
+    double max_step = 0.0;
     for (int k = 0; k < n; ++k) {
       const double d = std::clamp(dq[k], -step_clip_, step_clip_);
-      const double q = std::clamp(data->qpos[qadr_[k]] + d, lo_[k], hi_[k]);
+      const double q = std::clamp(q_now[k] + d, lo_[k], hi_[k]);
       data->qpos[qadr_[k]] = q;
+      max_step = std::max(max_step, std::abs(q - q_now[k]));
+    }
+    if (max_step < kStationaryStep) {
+      status = "stationary";  // closest reachable under the joint limits
+      break;
     }
   }
   // Final command clamp — guarantee returned/applied angles are within [lo, hi].
@@ -120,6 +151,8 @@ JointMap ArmPositionIK::solve(mjData* data, const Eigen::Vector3d& elbow_target,
     data->qpos[qadr_[k]] = std::clamp(data->qpos[qadr_[k]], lo_[k], hi_[k]);
   mj_forward(model_, data);
 
+  last_status_ = status;
+  last_iters_ = iters;
   JointMap out;
   for (int k = 0; k < n; ++k) out[joint_names_[k]] = data->qpos[qadr_[k]];
   return out;

@@ -115,14 +115,16 @@ def main() -> int:
     else:
         from core.retarget import (
             Calibration, CalibrationCollector, RobotGeometry,
-            SingularConfigurationError, retarget_full_upper_body,
+            SingularConfigurationError, kinematics_name_for_model, retarget_full_upper_body,
         )
         model_path = args.model or Path(cfg["robot"]["model_path"])
         model = mujoco.MjModel.from_xml_path(str(model_path))
         data = mujoco.MjData(model)
         rc = cfg["retarget"]["robot"]
         ageo = RobotGeometry(float(rc["upper_arm_length"]), float(rc["lower_arm_length"]),
-                             tuple(rc["shoulder_offset"]))
+                             tuple(rc["shoulder_offset"]),
+                             kinematics=kinematics_name_for_model(
+                                 model_path, str(rc.get("kinematics", "ubp"))))
         decouple = bool(cfg["retarget"].get("decouple_pitch_elbow", False))
         gain = dict(cfg["retarget"].get("output_gain", {}))
         collector = CalibrationCollector(target_frames=int(cfg["retarget"].get("calibration_frames", 30)))
@@ -133,7 +135,7 @@ def main() -> int:
             jn = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
             if jn:
                 qadr[jn[:-6] if jn.endswith("_joint") else jn] = int(model.jnt_qposadr[j])
-        print(f"IK=analytic  model={Path(model_path).name}", flush=True)
+        print(f"IK=analytic  model={Path(model_path).name}  kinematics={ageo.kinematics}", flush=True)
 
     backend = (cfg["tracker"]["realsense"].get("body_backend") or "mediapipe").lower()
     print(f"body_backend={backend}  loading camera + model ...", flush=True)

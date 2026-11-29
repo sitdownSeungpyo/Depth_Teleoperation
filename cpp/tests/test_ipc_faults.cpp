@@ -851,8 +851,9 @@ TEST_F(IpcFaults, Pixel2DWithDepthIsLiftedAndAssembled) {
   for (const auto& f : frames) {
     ASSERT_FALSE(f.no_body);
     const auto& kp = f.frame.keypoints;
-    // head (4.0, 0.6) -> pixel (4, 1) -> ((4-3.5)/10*1.5, (1-2.5)/10*1.5, 1.5)
-    EXPECT_TRUE(kp.at("head").isApprox(Eigen::Vector3d(0.075, -0.225, 1.5), 1e-12));
+    // head (4.0, 0.6): depth sampled at pixel (4, 1), ray through the sub-pixel
+    // (4.0, 0.6) -> ((4-3.5)/10*1.5, (0.6-2.5)/10*1.5, 1.5)
+    EXPECT_TRUE(kp.at("head").isApprox(Eigen::Vector3d(0.075, -0.285, 1.5), 1e-12));
     EXPECT_EQ(f.frame.confidence.at("head"), 0.9);
     ASSERT_EQ(kp.count("neck"), 1u);
     ASSERT_EQ(kp.count("torso"), 1u);

@@ -86,10 +86,14 @@ double safe_arccos(double x) {
 }
 
 double wrap_pi(double angle) {
-  // Python: (angle + pi) % (2pi) - pi, with non-negative modulo for positive divisor.
-  double m = std::fmod(angle + kPi, 2.0 * kPi);
-  if (m < 0.0) m += 2.0 * kPi;
-  return m - kPi;
+  // Python _wrap_pi: IEEE remainder -> [-pi, pi], then -pi -> pi.
+  const double r = std::remainder(angle, 2.0 * kPi);
+  return r <= -kPi ? r + 2.0 * kPi : r;
+}
+
+double wrap_from(double angle, double lo) {
+  const double c = lo + kPi;
+  return wrap_pi(angle - c) + c;
 }
 
 }  // namespace itu::mathutil

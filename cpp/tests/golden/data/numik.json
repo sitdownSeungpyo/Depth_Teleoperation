@@ -20,19 +20,19 @@
     ],
     "ik": {
       "damping": 0.08,
-      "max_iters": 16,
-      "pos_tol": 0.002,
+      "max_iters": 32,
+      "pos_tol": 0.0005,
       "step_clip": 0.35,
       "max_target_step_m": 0.08
     },
     "joint_limits": {
       "r_shoulder_pitch": [
-        -3.14,
-        3.14
+        -2.826,
+        2.826
       ],
       "r_shoulder_roll": [
-        -3.14,
-        3.14
+        -2.826,
+        2.826
       ],
       "r_shoulder_yaw": [
         -1.57,
@@ -40,15 +40,15 @@
       ],
       "r_elbow": [
         0.0,
-        2.79
+        2.511
       ],
       "l_shoulder_pitch": [
-        -3.14,
-        3.14
+        -2.826,
+        2.826
       ],
       "l_shoulder_roll": [
-        -3.14,
-        3.14
+        -2.826,
+        2.826
       ],
       "l_shoulder_yaw": [
         -1.57,
@@ -56,7 +56,31 @@
       ],
       "l_elbow": [
         0.0,
-        2.79
+        2.511
+      ],
+      "r_wrist_yaw": [
+        -2.826,
+        2.826
+      ],
+      "r_wrist_pitch": [
+        -1.413,
+        1.413
+      ],
+      "l_wrist_yaw": [
+        -2.826,
+        2.826
+      ],
+      "l_wrist_pitch": [
+        -1.413,
+        1.413
+      ],
+      "neck_yaw": [
+        -1.413,
+        1.413
+      ],
+      "head_pitch": [
+        -0.9,
+        0.9
       ]
     },
     "arms": {
@@ -117,7 +141,58 @@
         "r_shoulder_roll_joint": 0.0,
         "r_shoulder_yaw_joint": 0.0,
         "r_elbow_joint": 0.0
-      }
+      },
+      "status": "converged"
+    },
+    {
+      "side": "right",
+      "shoulder": [
+        -0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        -0.18,
+        0.0,
+        -0.26
+      ],
+      "wrist": [
+        -0.18,
+        0.0,
+        -0.52
+      ],
+      "expected": {
+        "r_shoulder_pitch_joint": -1.6339738079038557,
+        "r_shoulder_roll_joint": 0.1577667072676612,
+        "r_shoulder_yaw_joint": 0.22020702621638708,
+        "r_elbow_joint": 0.033383958675156186
+      },
+      "status": "max_iters"
+    },
+    {
+      "side": "right",
+      "shoulder": [
+        -0.18,
+        0.0,
+        0.0
+      ],
+      "elbow": [
+        -0.18,
+        -0.26,
+        0.0
+      ],
+      "wrist": [
+        -0.18,
+        -0.52,
+        0.0
+      ],
+      "expected": {
+        "r_shoulder_pitch_joint": -1.6367466984035561,
+        "r_shoulder_roll_joint": 9.445318562540175e-05,
+        "r_shoulder_yaw_joint": 0.22021085986264743,
+        "r_elbow_joint": 0.00025330945400483347
+      },
+      "status": "converged"
     },
     {
       "side": "right",
@@ -137,11 +212,12 @@
         0.52
       ],
       "expected": {
-        "r_shoulder_pitch_joint": 0.0,
-        "r_shoulder_roll_joint": 0.0,
-        "r_shoulder_yaw_joint": 0.0,
-        "r_elbow_joint": 0.2991451590177746
-      }
+        "r_shoulder_pitch_joint": -1.64121421477762,
+        "r_shoulder_roll_joint": -0.15735904885842011,
+        "r_shoulder_yaw_joint": 0.22021085986264777,
+        "r_elbow_joint": 0.0
+      },
+      "status": "stationary"
     },
     {
       "side": "right",
@@ -161,11 +237,12 @@
         0.26
       ],
       "expected": {
-        "r_shoulder_pitch_joint": 0.0,
-        "r_shoulder_roll_joint": 0.0,
-        "r_shoulder_yaw_joint": 0.0,
-        "r_elbow_joint": 0.7282774339621523
-      }
+        "r_shoulder_pitch_joint": -1.5066155719742784,
+        "r_shoulder_roll_joint": 0.13810900007238724,
+        "r_shoulder_yaw_joint": 1.5263684100396508,
+        "r_elbow_joint": 0.9934562951343564
+      },
+      "status": "max_iters"
     },
     {
       "side": "left",
@@ -189,7 +266,8 @@
         "l_shoulder_roll_joint": 0.0,
         "l_shoulder_yaw_joint": 0.0,
         "l_elbow_joint": 0.0
-      }
+      },
+      "status": "converged"
     },
     {
       "side": "left",
@@ -209,11 +287,12 @@
         0.52
       ],
       "expected": {
-        "l_shoulder_pitch_joint": 0.0,
-        "l_shoulder_roll_joint": 0.0,
-        "l_shoulder_yaw_joint": 0.0,
-        "l_elbow_joint": 0.29914515901777455
-      }
+        "l_shoulder_pitch_joint": 1.5006447901806559,
+        "l_shoulder_roll_joint": 0.3503743805971579,
+        "l_shoulder_yaw_joint": -1.5169085997281218,
+        "l_elbow_joint": 0.5101599659966636
+      },
+      "status": "max_iters"
     },
     {
       "side": "left",
@@ -233,11 +312,12 @@
         0.26
       ],
       "expected": {
-        "l_shoulder_pitch_joint": 0.0,
-        "l_shoulder_roll_joint": 0.0,
-        "l_shoulder_yaw_joint": 0.0,
-        "l_elbow_joint": 0.728277433962152
-      }
+        "l_shoulder_pitch_joint": 1.896167941610744,
+        "l_shoulder_roll_joint": 0.07243985816562315,
+        "l_shoulder_yaw_joint": -1.0888254487929017,
+        "l_elbow_joint": 0.0
+      },
+      "status": "stationary"
     }
   ]
 }

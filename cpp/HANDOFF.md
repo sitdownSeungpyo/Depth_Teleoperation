@@ -348,7 +348,7 @@ they land (the assembler runs on the IPC rx thread).
   | `--allow-no-deadman` | NON-sim publishers only: let commands flow without a deadman. Bench only; loud warning |
   | `--allow-scripted-operator` | NON-sim publishers only: apply the replay's / `--deadman-script`'s deadman + reset events. Bench only; loud warning |
   | `--hotkey scripted\|win32` | default scripted. `win32`: human keyboard (§8.10; Windows only); deadman required and satisfied for every publisher |
-  | `--hotkey-any-window` | with `--hotkey win32`: deadman/reset count in any window (default: only while the console is foreground; estop always) |
+  | `--hotkey-any-window` | sim publishers only, with `--hotkey win32`: deadman/reset count in whatever normal window has the focus (default: only while the console is foreground; estop counts regardless of our focus, not on the secure desktop) |
   | `--log-level L` | (both modes) DEBUG / INFO / WARNING / ERROR |
 
   Deadman rule: replay with deadman/estop/reset events or `--deadman-script` → deadman
@@ -721,22 +721,74 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   `std::invalid_argument` in the AppRunner constructor -> `itu_replay` exit 2
   (ctest `app.hotkey_unknown_key_exit2`, `app.hotkey_duplicate_key_exit2`; configs in
   `tests/configs/`; they fail before any key is read).
-- Semantics: **deadman = level** (held while down); it counts only after it was seen
-  released once since start (a key held or stuck at start must be re-pressed; C++-only,
-  Python has no arming). **estop = press edge** -> `trigger_estop("estop hotkey")` at
+- Semantics: **deadman = level** (held while down and focused); it counts only after a
+  physical release was seen **while focused**, and any loss of focus disarms it (a key
+  held or stuck at start, held while unfocused, or held across a focus change must be
+  released and pressed again in focus; C++-only, Python has no arming). **estop = press edge** -> `trigger_estop("estop hotkey")` at
   once from the poll thread; the level is also visible to `SafetyLayer::update`
   (`check_estop_key`) and an unread edge is kept, so a tap shorter than a control cycle
-  is not lost. **reset = press edge** (not when held at start) -> on the control thread,
-  every wake-up: `reset_estop()` (a human may clear ANY latch, fault latches included,
+  is not lost. **reset = a raw key transition released -> pressed seen while focused**
+  (prev tracked on the raw key: held at start, or focus regained with it held, is not
+  an edge), stamped with two times: `pressed_at` (the poll that saw it pressed) and
+  `released_at` (the previous poll, the last time it was seen released) -> on the
+  control thread, every wake-up: the edge is discarded (Warn, "press it again") when
+  `pressed_at` is older than 2 control cycles, or when `released_at` is older than the
+  current latch — so an estop + reset in the same poll, or any latch landing inside
+  the poll window that saw the press, refuses the reset (`SafetyLayer::reset_estop_pressed_at(t)`, C++-only: the
+  latch-time check and the clear happen under one lock; `estop_latched_at()` exposes
+  the latch time); otherwise the reset goes ahead like `reset_estop()` (a human may clear ANY latch, fault latches included,
   unlike scripted resets on non-sim publishers; refused while the deadman is held) and
   `request_respawn()` when the source is Lost (same rule as the sim scripted reset,
   §4.13). Log lines as in `app/main.py` (`E-stop reset by operator (r); press the
   deadman to resume` / `E-stop reset refused (r): release the deadman, then retry`).
 - Focus: deadman and reset count only while `GetForegroundWindow()` is this console
-  (`GetConsoleWindow()`, or its root owner / owner window, which is how a Windows
-  Terminal tab is expected to look): alt-tab drops the deadman. **The estop key counts
-  in any window** (fail-safe direction). `--hotkey-any-window` makes deadman/reset
-  global. A Warn is logged on each loss of focus.
+  (`GetConsoleWindow()`, or its root owner / owner window): alt-tab drops the deadman.
+  **The estop key counts regardless of our focus**, i.e. also while another normal
+  window on the same desktop has it. It does **not** count on the secure desktop (UAC
+  prompt, Ctrl+Alt+Del, lock screen) or, by UIPI, while an elevated window is in the
+  foreground and this process is not elevated: `GetAsyncKeyState` then reads every
+  key as up, so the estop is missed — but the deadman reads released too (fail-closed,
+  SafetyLayer holds). `--hotkey-any-window` (sim only) makes deadman/reset count in
+  whatever normal window has the focus. A Warn is logged on each loss of focus.
+- Non-sim publishers (hardware-safety gate; each refusal is `std::invalid_argument` in
+  the AppRunner constructor -> `itu_replay` exit 2, before any key is read):
+  - The console must be a **classic conhost window** (`win32_console_is_conhost()`:
+    `GetConsoleWindow()` non-null, `IsWindowVisible`, no `GW_OWNER`, top-level
+    (`GetAncestor(GA_PARENT) == GetDesktopWindow()`), class `ConsoleWindowClass`), and
+    the focus check is exact: `GetForegroundWindow() == GetConsoleWindow()` (no
+    owner / root-owner match, which sim keeps). Windows Terminal / VS Code / ssh run a ConPTY pseudo console
+    whose window is a hidden stand-in, and a terminal's tabs/panes share one top-level
+    window, so "our console has the focus" cannot be established. Start it in conhost:
+    `conhost.exe build\ninja-release\itu_replay.exe --realtime ...` (or set the Windows
+    default terminal to "Windows Console Host"). Sim publishers keep the old behaviour.
+  - `--hotkey-any-window` is refused.
+  - `safety.hotkey_stale_s` must be <= min(0.25 s, cycle_dt × watchdog_factor)
+    (0.133 s with default.yaml; default 0.1 s).
+  - A Remote Desktop session (`GetSystemMetrics(SM_REMOTESESSION) != 0`) is refused at
+    start, and re-checked on **every poll** (`Win32HotkeyConfig::remote_session`): an
+    RDP session that starts later -> permanent fault `E-stop("hotkey error: remote
+    session")` (a throwing check is a fault too). `WTSRegisterSessionNotification`
+    would add event-driven detection; not done (needs a message window).
+  - Both environment checks are injectable (`AppConfig::hotkey_console_is_conhost` /
+    `hotkey_remote_session`), but on Windows the REAL checks always run and a hook can
+    only ADD a refusal (`nonsim_hotkey_env_refusal`: remote = real || hook, conhost =
+    real && hook). Tests that need acceptance (`NonSimAcceptsAConhostConsole`, the
+    0.12 s case of `NonSimCapsTheStaleTimeout`,
+    `Win32SatisfiesTheNonSimDeadmanRequirement`) GTEST_SKIP unless the real checks
+    pass — under ctest they normally skip.
+  - **No remote-control tools on the robot PC** (TeamViewer, AnyDesk, VNC, RDP
+    shadowing, Chrome Remote Desktop): they inject input that `GetAsyncKeyState` cannot
+    tell from a physical key, and only a Remote Desktop session is detected.
+  - Not detectable: input injected by software (`SendInput`, AutoHotkey, remote-control
+    tools) looks exactly like a physical key to `GetAsyncKeyState`. A `WH_KEYBOARD_LL`
+    hook (which sees `LLKHF_INJECTED`) is the future option if that matters.
+- Clock: AppRunner passes its own clock to SafetyLayer (one source for the loop, the
+  hotkey stamps and the latch time). `SafetyLayer::reset_estop*` now logs refusals
+  after releasing its mutex.
+- Shutdown note: `SafetyLayer::stop()` stops the publisher before the hotkey, so an
+  estop key edge in that window calls `Publisher::on_estop()` concurrently with or after
+  `publisher.stop()`; drivers must tolerate that (documented on `Publisher::on_estop`;
+  the only override today, CapturePublisher, does).
 - Fail-closed: a throwing key-state / focus function -> permanent fault: deadman reads
   released, estop pressed, `trigger_estop("hotkey error: <what>")`, the poll thread
   ends (restart the app; the dead thread cannot deliver a reset edge). No completed poll
@@ -756,8 +808,8 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   calls `human_hotkey()->poll_once()`) are refused for non-sim publishers, like
   `manual_step`. Off Windows without a fake -> `std::invalid_argument`.
 - `itu_replay --realtime [--source replay|ipc] --hotkey win32 [--hotkey-any-window]`
-  (default `--hotkey scripted` = the §8.5 rules). Off Windows `--hotkey win32` is a
-  usage error (exit 2). Summary lines gain `hotkey=scripted|win32`.
+  (default `--hotkey scripted` = the §8.5 rules; `--hotkey-any-window` sim only). Off
+  Windows `--hotkey win32` is a usage error (exit 2). Summary lines gain `hotkey=scripted|win32`.
 - Tests (`tests/test_win32_hotkey.cpp`, fake keys only): `Win32HotkeyKeys.*` (mapping,
   unknown names, duplicate / overlapping keys, poll_hz / stale_s range),
   `Win32Hotkey.*` (deadman level + arming, estop edge once + tap not lost, estop held at
@@ -771,12 +823,21 @@ Design: `docs/APP_LOOP_AND_IPC.md` §4 (+ §4.13 for what P5.2 pinned down).
   keys refused for udp, Win32 satisfies the udp deadman requirement (construction
   only), bad key names -> invalid_argument), `AppRunnerHumanThreaded.*` (estop key from
   the poll thread < 0.1 s, ordered shutdown joins it, destructor without stop, failed
-  start stops it).
+  start stops it), gate fixes `Win32HotkeyGate.*` (deadman held across focus regain /
+  unfocused at start -> not held until re-pressed; focus regain with reset held is not
+  an edge; edge stamped with the poll time), `AppRunnerHumanGate.*` (stale reset edge
+  and an edge older than the latch are discarded; non-sim: conhost accepted, non-conhost
+  / any-window / stale_s above the cap / remote session refused, sim unaffected),
+  `SafetyLatchTime.*`; ctest `app.hotkey_nonsim_stale_exit2`,
+  `app.hotkey_nonsim_any_window_exit2` (udp to 127.0.0.1, refused before the console
+  check).
 - Not verified: the real `GetAsyncKeyState` / foreground path with a person at the
-  keyboard (no test touches the desktop); in particular the Windows Terminal owner
-  check is unverified. Bench check before use: `itu_replay --realtime --publisher mock
+  keyboard (no test touches the desktop); the conhost detection (`ConsoleWindowClass`,
+  visible, unowned) and the claim that a ConPTY window fails it are from memory of
+  Windows behaviour, not measured here. Bench check before use: `itu_replay --realtime --publisher mock
   --hotkey win32 --loop --config config\default.yaml --replay
   tests\fixtures\arm_circle.jsonl --log-level WARNING`, then hold space / tap esc /
   release / tap r and watch the log; repeat in conhost and in Windows Terminal, and with
-  the window unfocused. **Robot use requires hw-safety-reviewer + bench -> canary; the
+  the window unfocused; then confirm `--publisher udp --udp-host 127.0.0.1 --hotkey
+  win32` is accepted in conhost and refused (exit 2) in Windows Terminal and over RDP. **Robot use requires hw-safety-reviewer + bench -> canary; the
   software E-stop is not a hardware E-stop (D10).**

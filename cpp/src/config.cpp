@@ -1,5 +1,7 @@
 #include "itu/config.hpp"
 
+#include <algorithm>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -44,7 +46,8 @@ YAML::Node deep_merge(const YAML::Node& base_in, const YAML::Node& override_in) 
   return out;
 }
 
-YAML::Node load_config(const fs::path& path) {
+namespace {
+YAML::Node load_merged(const fs::path& path) {
   YAML::Node raw = empty_as_map(YAML::LoadFile(path.string()));
   // Python returns a non-dict root as-is, and an includer then fails merging it
   // (AttributeError on .items()). Fail loudly here for both cases instead of
@@ -82,9 +85,74 @@ YAML::Node load_config(const fs::path& path) {
 
   YAML::Node merged(YAML::NodeType::Map);
   for (const auto& inc : includes) {
-    merged = deep_merge(merged, load_config(path.parent_path() / inc));
+    merged = deep_merge(merged, load_merged(path.parent_path() / inc));
   }
   return deep_merge(merged, raw_no_inc);
+}
+
+std::string canonical_joint(const std::string& j) {
+  const std::string suffix = "_joint";
+  if (j.size() > suffix.size() && j.compare(j.size() - suffix.size(), suffix.size(), suffix) == 0)
+    return j.substr(0, j.size() - suffix.size());
+  return j;
+}
+}  // namespace
+
+void apply_joint_limit_policy(YAML::Node& cfg) {
+  if (!cfg.IsMap()) return;
+  const YAML::Node& ccfg = cfg;  // const operator[]: never inserts a missing key
+  const YAML::Node robot = ccfg["robot"];
+  const YAML::Node filt = ccfg["filter"];
+  if (!robot.IsDefined() || !robot.IsMap() || !filt.IsDefined() || !filt.IsMap()) return;
+  const YAML::Node mech = filt["mechanical_limits"];
+  if (!mech.IsDefined() || !mech.IsMap() || mech.size() == 0) return;
+  const YAML::Node fac = filt["joint_limits_factor"];
+  const double factor = (fac.IsDefined() && !fac.IsNull()) ? fac.as<double>() : 1.0;
+
+  // Insertion-ordered like the Python dict: IK keys first, then filter keys.
+  std::vector<std::string> order;
+  std::map<std::string, std::pair<double, double>> lim;
+  const YAML::Node ik = robot["joint_limits"];
+  std::map<std::string, std::pair<double, double>> ik_lim;
+  if (ik.IsDefined() && ik.IsMap()) {
+    for (const auto& kv : ik) {
+      const std::string name = canonical_joint(kv.first.as<std::string>());
+      if (!kv.second.IsSequence() || kv.second.size() != 2)
+        throw std::runtime_error("config: robot.joint_limits." + name + " must be [lo, hi]");
+      const std::pair<double, double> v{kv.second[0].as<double>(), kv.second[1].as<double>()};
+      if (!lim.count(name)) order.push_back(name);
+      lim[name] = v;
+      ik_lim[name] = v;
+    }
+  }
+  for (const auto& kv : mech) {
+    const std::string name = kv.first.as<std::string>();
+    if (!kv.second.IsSequence() || kv.second.size() != 2)
+      throw std::runtime_error("config: filter.mechanical_limits." + name + " must be [lo, hi]");
+    std::pair<double, double> soft{kv.second[0].as<double>() * factor,
+                                   kv.second[1].as<double>() * factor};
+    if (const auto it = ik_lim.find(name); it != ik_lim.end())
+      soft = {std::max(it->second.first, soft.first), std::min(it->second.second, soft.second)};
+    if (soft.first > soft.second)
+      throw std::runtime_error("config: joint limits for '" + name +
+                               "': IK and filter ranges do not overlap");
+    if (!lim.count(name)) order.push_back(name);
+    lim[name] = soft;
+  }
+  YAML::Node out(YAML::NodeType::Map);
+  for (const auto& name : order) {
+    YAML::Node pair(YAML::NodeType::Sequence);
+    pair.push_back(lim[name].first);
+    pair.push_back(lim[name].second);
+    out[name] = pair;
+  }
+  cfg["robot"]["joint_limits"] = out;
+}
+
+YAML::Node load_config(const fs::path& path) {
+  YAML::Node cfg = load_merged(path);
+  apply_joint_limit_policy(cfg);
+  return cfg;
 }
 
 }  // namespace itu

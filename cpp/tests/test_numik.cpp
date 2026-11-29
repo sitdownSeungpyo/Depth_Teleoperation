@@ -72,6 +72,8 @@ TEST(NumIK, SolveArmSequenceGolden) {
         EXPECT_NEAR((*sol)[it.key()], it.value().get<double>(), kTol)
             << "call " << i << " joint " << it.key();
       }
+      if (call.contains("status"))
+        EXPECT_EQ(rm.arm_ik(side)->last_status(), call["status"].get<std::string>()) << "call " << i;
     }
     ++i;
   }

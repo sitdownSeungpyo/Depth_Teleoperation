@@ -71,6 +71,12 @@ class RobotModel final : public ArmIkSolver {
 
   std::map<std::string, std::pair<double, double>> link_lengths() const;
 
+  // The arm's solver (last_status / last_iters diagnostics); nullptr if absent.
+  const ArmPositionIK* arm_ik(const std::string& side) const {
+    const auto it = arms_.find(side);
+    return it == arms_.end() ? nullptr : &it->second.ik;
+  }
+
   const mjModel* model() const { return model_; }
   mjData* data() { return data_; }
 

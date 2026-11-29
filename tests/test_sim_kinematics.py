@@ -1,9 +1,11 @@
 """Closed-loop kinematic verification of models/upperbody_sim.xml.
 
-operator pose → core.retarget (paper Eq.1-3) → model FK → compare to operator.
-Asserts the model's joint axes realize the paper IK: STRAIGHT-arm wrist direction
-matches exactly (<0.5 deg). Bent arms carry the paper's inherent 3-DOF
-approximation and are only checked to run without NaN.
+operator pose → core.retarget (exact decomposition, kinematics="upperbody_sim")
+→ model FK → compare to operator. STRAIGHT-arm wrist direction must match
+(<0.5 deg); bent arms are checked to run without NaN here and for exactness in
+tests/test_pose_math_regression.py. RobotGeometry now carries the joint-axis
+table: these tests drive upperbody_sim, so they pass kinematics="upperbody_sim"
+(the default table is ubp, the Mode A publisher target).
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ def _bid(m, body):
 @pytest.mark.parametrize("side", ["right", "left"])
 def test_straight_arm_direction_exact(side: str) -> None:
     m, d = _load()
-    robot = RobotGeometry(UPPER, LOWER, (0, 0, 0))
+    robot = RobotGeometry(UPPER, LOWER, (0, 0, 0), kinematics="upperbody_sim")
     calib = Calibration(operator_arm_length=UPPER + LOWER)
     pre = side[0]
     sb = _bid(m, f"{pre}_shoulder_pitch_link")
@@ -96,7 +98,7 @@ def test_rest_pose_arms_down() -> None:
 
 def test_bent_arm_runs_without_nan() -> None:
     m, d = _load()
-    robot = RobotGeometry(UPPER, LOWER, (0, 0, 0))
+    robot = RobotGeometry(UPPER, LOWER, (0, 0, 0), kinematics="upperbody_sim")
     calib = Calibration(operator_arm_length=UPPER + LOWER)
     sh = np.zeros(3)
     u = np.array([0.0, -1.0, 0.0])

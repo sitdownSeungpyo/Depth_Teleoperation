@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <filesystem>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -294,6 +295,9 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
     throw std::runtime_error("config: retarget.robot.shoulder_offset must have 3 elements");
   for (std::size_t i = 0; i < 3; ++i)
     c.robot.shoulder_offset[i] = as_double(so[i], "retarget.robot.shoulder_offset");
+  if (const YAML::Node kin = child(robot, "kinematics"); present(kin))
+    c.robot.kinematics = kin.as<std::string>();
+  check_kinematics(c.robot.kinematics);  // unknown table -> error at startup (Python: ValueError)
   c.fallback_arm_length = get_double(r, "fixed_arm_length", "retarget.fixed_arm_length");
   const YAML::Node cf = child(r, "calibration_frames");
   c.calibration_frames = present(cf) ? cf.as<int>() : 30;
@@ -473,6 +477,45 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   return res;
 }
 
+namespace {
+std::string path_stem(const std::string& p) { return std::filesystem::path(p).stem().string(); }
+
+std::string scalar_or(const YAML::Node& n, const char* a, const char* b, const std::string& dflt) {
+  if (!n.IsDefined() || !n.IsMap()) return dflt;
+  const YAML::Node x = n[a];
+  if (!x.IsDefined() || !x.IsMap()) return dflt;
+  const YAML::Node y = x[b];
+  return (y.IsDefined() && y.IsScalar()) ? y.as<std::string>() : dflt;
+}
+}  // namespace
+
+std::optional<std::string> publisher_model_name(const YAML::Node& cfg_in,
+                                                const std::string& publisher_kind) {
+  if (publisher_kind == "mock") return std::nullopt;
+  const YAML::Node& cfg = cfg_in;
+  if (publisher_kind == "mujoco")
+    return path_stem(scalar_or(cfg["publisher"], "mujoco", "model_path", "./models/ubp.xml"));
+  if (publisher_kind == "pybullet")
+    return path_stem(scalar_or(cfg["publisher"], "pybullet", "urdf_path", "./models/ubp.urdf"));
+  return scalar_or(cfg["retarget"], "robot", "kinematics", "ubp");
+}
+
+void check_numik_publisher(const YAML::Node& cfg_in, const std::string& publisher_kind) {
+  const auto target = publisher_model_name(cfg_in, publisher_kind);
+  if (!target) return;
+  const YAML::Node& cfg = cfg_in;
+  const YAML::Node robot = cfg["robot"];
+  if (!robot.IsDefined() || !robot.IsMap() || !robot["model_path"].IsDefined())
+    throw std::runtime_error("config: missing key robot.model_path");
+  const std::string ik_model = path_stem(robot["model_path"].as<std::string>());
+  if (ik_model != *target)
+    throw std::runtime_error("config: Mode N IK model '" + ik_model +
+                             "' (robot.model_path) does not match the '" + publisher_kind +
+                             "' publisher's robot '" + *target +
+                             "'; refusing to send its joint values (point robot.model_path at "
+                             "the publisher's model)");
+}
+
 // Mode N (mirror of TeleopStep._numik_frame).
 StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned,
                                         double now, StepResult res) {
@@ -494,9 +537,16 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
       finite = false;  // checked BEFORE the solver: MuJoCo never sees NaN
       continue;
     }
-    // app/sim_teleop.py::_valid: an all-zero keypoint is "missing".
+    // app/sim_teleop.py::_valid: an all-zero keypoint is "missing"; so is a
+    // rejected one (confidence 0), whatever coordinates it carries.
     if (sh->second.norm() < 1e-6 || el->second.norm() < 1e-6 || wr->second.norm() < 1e-6)
       continue;
+    bool rejected = false;
+    for (const char* n : {"_shoulder", "_elbow", "_wrist"}) {
+      const auto c = frame.confidence.find(s + n);
+      rejected = rejected || (c != frame.confidence.end() && c->second <= 0.0);
+    }
+    if (rejected) continue;
     arms.push_back({side, sh->second, el->second, wr->second});
   }
 
