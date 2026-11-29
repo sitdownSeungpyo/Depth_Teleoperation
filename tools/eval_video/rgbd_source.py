@@ -9,6 +9,8 @@ Supported layout: the TUM RGB-D benchmark (``rgb.txt`` / ``depth.txt`` with
 
   tum-fr3  fx 535.4 fy 539.2 cx 320.1 cy 247.6, undistorted, depth / 5000 = m
   tum-fr2  fx 520.9 fy 521.0 cx 325.1 cy 249.7 (NOT undistorted), depth / 5000
+  camera.json  read from ``<dir>/camera.json`` (written by capture_realsense.py:
+               the RealSense colour intrinsics and depth scale of that capture)
 
 Untrusted data: images are only decoded with OpenCV; nothing in the directory is
 executed or imported.
@@ -16,6 +18,9 @@ executed or imported.
 
 from __future__ import annotations
 
+import json
+import logging
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +31,8 @@ PRESETS: dict[str, dict[str, float]] = {
     "tum-fr3": {"fx": 535.4, "fy": 539.2, "cx": 320.1, "cy": 247.6, "depth_scale": 1.0 / 5000.0},
     "tum-fr2": {"fx": 520.9, "fy": 521.0, "cx": 325.1, "cy": 249.7, "depth_scale": 1.0 / 5000.0},
 }
+CAMERA_JSON = "camera.json"  # preset name = file name, read from the sequence directory
+log = logging.getLogger(__name__)
 MAX_ASSOC_S = 0.02  # max |t_rgb - t_depth| for a pair (TUM associate.py default)
 
 
@@ -43,10 +50,36 @@ class Intrinsics:
         return ((px - self.cx) / self.fx * depth_m, (py - self.cy) / self.fy * depth_m, depth_m)
 
 
+def camera_json_intrinsics(root: Path | str) -> dict[str, float]:
+    """fx, fy, cx, cy, depth_scale from ``root/camera.json`` (capture_realsense.py)."""
+    path = Path(root) / CAMERA_JSON
+    try:
+        cam = json.loads(path.read_text(encoding="utf-8"))
+        intr = cam["intrinsics"]
+        out = {k: float(intr[k]) for k in ("fx", "fy", "cx", "cy")}
+        out["depth_scale"] = float(cam["depth_scale"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{path}: not a usable camera.json ({type(exc).__name__}: {exc})") from exc
+    bad = [k for k, v in out.items() if not (math.isfinite(v) and v > 0)]
+    if bad:
+        raise ValueError(f"{path}: non-positive / non-finite {bad}")
+    coeffs = intr.get("coeffs") or []
+    if any(abs(float(c)) > 1e-6 for c in coeffs):
+        # the file source deprojects with a pinhole model; production
+        # (rs2_deproject_pixel_to_point) applies the distortion model
+        log.warning("%s: distortion %s %s ignored (pinhole deprojection)", path, intr.get("model"), coeffs)
+    return out
+
+
 def intrinsics_from(preset: str | None = None, fx: float | None = None, fy: float | None = None,
                     cx: float | None = None, cy: float | None = None,
-                    depth_scale: float | None = None) -> Intrinsics:
-    base = dict(PRESETS[preset]) if preset else {}
+                    depth_scale: float | None = None, root: Path | str | None = None) -> Intrinsics:
+    if preset == CAMERA_JSON:
+        if root is None:
+            raise ValueError("preset camera.json needs the sequence directory (root)")
+        base = camera_json_intrinsics(root)
+    else:
+        base = dict(PRESETS[preset]) if preset else {}
     for k, v in (("fx", fx), ("fy", fy), ("cx", cx), ("cy", cy), ("depth_scale", depth_scale)):
         if v is not None:
             base[k] = float(v)

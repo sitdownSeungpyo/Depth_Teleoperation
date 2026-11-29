@@ -195,6 +195,20 @@ Thresholds unchanged; these change what is gated and on which denominator.
     world3d_consistency=False)`, `run_eval --world3d-gate` to measure), and
     decision 9's exclusion list stays: A11 on nsl_anthem does not pass without
     it (`run_eval --ignore-blocked`).
+12. **B4b residual accepted, keypoint smoother kept at 1.5 / 0.03 (2026-11-29).**
+    After the hw-safety F-A..F-F fixes, B4a and B4c PASS; B4b fails only on
+    still poses with 1° keypoint noise (analytic wrist speed p99 0.055–0.077 m/s
+    > 0.05, excursion ~1°, well under the 5° limit). A keypoint smoother of
+    0.2 / 8 passed B4b, but regressed the real clips: nsl_anthem A7 0.977 →
+    0.937, A10 0.31 → 0.45 (FAIL), A11 max forearm error 25 → 52.5°; wt_sofie A7
+    0.998 → 0.971, A10 → 0.67 (FAIL), A11 11 → 30.0° (FAIL). It also failed
+    synth B1_numik (1.11 mm). 0.3 / 4 and 0.5 / 2 did not satisfy both either.
+    The residual B4b is not a hazard (sub-degree jitter of a still pose), so
+    production keeps 1.5 / 0.03 and `filter.max_acceleration_rad_s2: 30`.
+    `tests/test_eval_dynamics.py` gates B4a + B4c strictly and marks B4b
+    `xfail(strict=True)`, so it flips loudly once a per-keypoint-group
+    smoother (arm vs hand / wrist points) passes B4b without regressing the
+    clips.
 
 **In-domain validation of the production path requires a RealSense capture on
 the real rig (hardware step for the user).** See "A on RGB-D" below.
@@ -265,8 +279,9 @@ run used.
 
 ## A on RGB-D (production path)
 
-`--rgbd-dir DIR --rgbd-preset tum-fr3|tum-fr2` (or a `clips.json` entry with
-`rgbd_preset`) feeds an aligned RGB + depth sequence (TUM RGB-D layout,
+`--rgbd-dir DIR --rgbd-preset tum-fr3|tum-fr2|camera.json` (or a `clips.json`
+entry with `rgbd_preset`; `camera.json` = the file a `capture_realsense.py`
+recording carries, used automatically when present) feeds an aligned RGB + depth sequence (TUM RGB-D layout,
 `tools/eval_video/rgbd_source.py`) through the production path: RGB → RTMPose
 `detect_2d` (sidecar pixel2d, schema-validated) → `RTMPoseBodyBackend.lift`
 with the recorded depth frame, the sequence's pinhole intrinsics and depth
@@ -281,8 +296,55 @@ recording with teleop framing was found (2026-11-29: TUM RGB-D, CC BY 4.0 —
 side-on / two-person / moving-camera scenes, all OUT_OF_DOMAIN; Berkeley MHAD
 unreachable; CMU Panoptic non-commercial with unregistered Kinect depth; NTU
 RGB+D needs an agreement). A short recording of one operator facing the camera
-at 1–2 m (rgb + aligned depth + intrinsics, e.g. via `app/record.py` or the
-RealSense viewer) is enough to run this gate in domain.
+at 1–2 m is enough to run this gate in domain.
+
+### Recording procedure (user, on the rig; camera only)
+
+`tools/eval_video/capture_realsense.py` records colour + depth aligned to colour
+(640×480 @ 30 by default) into the TUM layout above plus `camera.json`
+(colour intrinsics, depth scale, serial, firmware, frame/timeout counts, the
+prompts). It only starts, reads and stops the camera streams: no device option
+is set, nothing is reset or flashed, and nothing robot-side is imported. Run it
+with the teleop app / robot **not** running (the camera can be opened by one
+process only). A failed or aborted run leaves no capture directory (exit 2 bad
+arguments / OUT exists, 3 no device, 4 frame timeout / disconnect, 5 disk
+write, 130 aborted); `--keep-partial` keeps the temporary directory for
+inspection.
+
+```powershell
+# 1. camera check (read-only, 3 s)
+python -m app.check_camera
+# 2. record: 35 s after a 5 s countdown, live preview with the current prompt
+#    (ESC aborts, nothing saved); --no-preview for console prompts only
+python tools/eval_video/capture_realsense.py --out capturesig_01
+# 3. gate on the production path (RTMPose + recorded depth; camera.json picked up automatically)
+python tools/eval_video/run_eval.py --rgbd-dir capturesig_01 --backend rtmpose `
+    --hand-model <models>\hand_landmarker.task --out <out>ig_01_rtmpose --gate
+# 4. optional comparison: MediaPipe world landmarks on the same frames
+python tools/eval_video/run_eval.py --rgbd-dir capturesig_01 --backend mediapipe `
+    --pose-model <models>\pose_landmarker_heavy.task --hand-model <models>\hand_landmarker.task `
+    --out <out>ig_01_mediapipe --gate
+```
+
+Setup: one operator, camera at the rig's mounting position, operator 1–2 m
+away, upper body and both hands in view, no one else in view (an optional
+second recording with a bystander walking behind exercises the operator lock,
+decision 10). Keep captures outside the repo or uncommitted (they contain a
+person's images). Prompts (printed before the countdown, announced on the
+console and in the preview at their time):
+
+| Time | Motion |
+|---|---|
+| 0–3 s | Calibration: face the camera 1-2 m away, upper body and both hands in view, arms relaxed hanging at your sides, hold still |
+| 3–7 s | Both arms: slow forward reach to shoulder height and back, twice |
+| 7–11 s | Both arms: slow sideways raise to shoulder height and back down, twice |
+| 11–15 s | Elbows: bring both hands up to your shoulders and back down, twice |
+| 15–19 s | Wrists: forearms pointing forward, turn the palms up and down slowly, three times |
+| 19–23 s | Cross-body: right hand to the left shoulder and back, then left hand to the right shoulder |
+| 23–26 s | Fast: one quick forward reach and back with the right arm, then the left arm |
+| 26–28 s | Arms relaxed at your sides, hold still |
+| 28–31 s | Step fully out of the camera view, wait 2 s, return to the same spot |
+| 31–35 s | Back in position: arms relaxed at your sides, hold still (end) |
 
 ## B. Synthetic ground truth (offline, deterministic: `synth_gt.py`, `tests/test_eval_synthetic_gt.py`)
 

@@ -1166,7 +1166,9 @@ def main(argv: list[str] | None = None) -> int:
                          "measurement only, see itu_sidecar/pipeline.py)")
     ap.add_argument("--ignore-blocked", action="store_true",
                     help="ignore clips.json exclusion lists (measurement only; printed)")
-    ap.add_argument("--rgbd-preset", choices=("tum-fr3", "tum-fr2"), help="intrinsics + depth scale preset")
+    ap.add_argument("--rgbd-preset", choices=("tum-fr3", "tum-fr2", "camera.json"),
+                    help="intrinsics + depth scale preset (camera.json: read from the --rgbd-dir capture; "
+                         "the default when that file exists)")
     ap.add_argument("--rgbd-fx", type=float)
     ap.add_argument("--rgbd-fy", type=float)
     ap.add_argument("--rgbd-cx", type=float)
@@ -1194,12 +1196,14 @@ def main(argv: list[str] | None = None) -> int:
     meta["video"] = str(video)
     meta["config"] = str(args.config)
     preset = args.rgbd_preset or clip.get("rgbd_preset")
+    if preset is None and args.rgbd_dir is not None and (args.rgbd_dir / "camera.json").is_file():
+        preset = "camera.json"  # a capture_realsense.py recording
     rgbd = intr = None
     if preset or args.rgbd_dir is not None:
         from tools.eval_video.rgbd_source import TumRgbdSource, intrinsics_from
 
         intr = intrinsics_from(preset, args.rgbd_fx, args.rgbd_fy, args.rgbd_cx, args.rgbd_cy,
-                               args.rgbd_depth_scale)
+                               args.rgbd_depth_scale, root=video)
         rgbd = TumRgbdSource(video, args.target_fps)
         src_fps = rgbd.source_fps
         args.target_fps = rgbd.target_fps
