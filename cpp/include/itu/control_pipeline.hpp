@@ -50,6 +50,10 @@ class SafetyCalls {
   virtual void update(const JointCommand& command, double mean_confidence) = 0;
   virtual void note_alive() = 0;
   virtual void trigger_estop(const std::string& reason) = 0;
+  // Interruption check (TeleopStep._resync_after_interruption). Defaults: never
+  // E-stopped / ramping, nothing sent (test spies).
+  virtual SafetyLayer::DebugState debug_state() const { return {}; }
+  virtual JointMap sent_pose() const { return {}; }
 };
 
 class SafetyLayerCalls final : public SafetyCalls {
@@ -58,6 +62,8 @@ class SafetyLayerCalls final : public SafetyCalls {
   void update(const JointCommand& c, double conf) override { s_.update(c, conf); }
   void note_alive() override { s_.note_alive(); }
   void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }
+  SafetyLayer::DebugState debug_state() const override { return s_.debug_state(); }
+  JointMap sent_pose() const override { return s_.sent_pose(); }
 
  private:
   SafetyLayer& s_;
@@ -180,6 +186,10 @@ class ControlPipeline {
  private:
   // last_filtered_ = union(last_filtered_, cmd) per joint (D8 hold pose).
   void remember_filtered(const JointCommand& cmd);
+  // TeleopStep._remember_raw / _resync_after_interruption.
+  void remember_raw(const JointMap& raw);
+  void resync_after_interruption(double now);
+  void init_retarget_limits();
   StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
                          StepResult res);
 
@@ -194,6 +204,15 @@ class ControlPipeline {
   std::optional<JointCommand> last_filtered_;
   ArmIkSolver* ik_ = nullptr;
   JointMap ik_seed_;
+  // Continuity reference of the decomposition: union of raw retarget outputs
+  // (retarget units); cleared after an interruption, per arm after
+  // kArmOmitFrames frames without that arm (TeleopStep._last_raw).
+  JointMap last_raw_;
+  int arm_missing_r_ = 0, arm_missing_l_ = 0;
+  bool resync_ = false;
+  // Retarget-unit soft limits (filter soft range / output_gain).
+  std::map<std::string, std::pair<double, double>> retarget_limits_;
+  static constexpr int kArmOmitFrames = 3;  // TeleopStep.ARM_OMIT_FRAMES
 };
 
 }  // namespace itu

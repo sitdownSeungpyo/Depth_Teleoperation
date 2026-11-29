@@ -901,6 +901,25 @@ def gen_filter() -> dict:
                           "velocity_violation_factor": 8.0, "max_dt_s": 0.15},
                          cfg4, frames4))
 
+    # Arm group with the speed-up limit (max_acceleration) and an elbow target
+    # straddling its 0 soft limit by +-1e-16 (hw-safety F-A: the arm must move,
+    # continuously, whichever side of the limit the elbow lands).
+    lim5 = {j: (-2.0, 2.0, 3.0) for j in ("l_shoulder_pitch", "l_shoulder_roll", "l_shoulder_yaw")}
+    lim5["l_elbow"] = (0.0, 2.5, 3.0)
+    cfg5 = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim5.items()},
+                              velocity_violation_factor=50.0, max_dt_s=0.15, max_acceleration=30.0)
+    frames5 = []
+    for i in range(40):
+        t5 = i / 30.0
+        tgt = 0.0 if i < 3 else (1.8 if i < 25 else -0.6)  # step out, then reverse
+        frames5.append((t5, {"l_shoulder_pitch": 0.1 + 0.5 * tgt, "l_shoulder_roll": 0.1,
+                             "l_shoulder_yaw": tgt, "l_elbow": (1e-16 if i % 2 else -1e-16)}))
+    scenarios.append(run("arm_group_accel", (3.0, 0.07, 1.0),
+                         {"limits": {k: list(v) for k, v in lim5.items()},
+                          "velocity_violation_factor": 50.0, "max_dt_s": 0.15,
+                          "max_acceleration": 30.0},
+                         cfg5, frames5))
+
     return {
         "one_euro": one_euro,
         "smoother": {"params": list(sm_params), "frames": sm_frames},

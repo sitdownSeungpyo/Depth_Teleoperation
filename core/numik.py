@@ -102,6 +102,12 @@ class ArmPositionIK:
     # STALL_GRAD (m²/rad) while |e_e| > pos_tol is a stationary point of the
     # upper arm away from its target.
     STALL_GRAD = 1e-6
+    # ... and only when the elbow is really away from its target: |e_e| > STALL_ERR.
+    # Below it (keypoint noise around a hanging arm, ~4 mm at 1 deg) the nudge
+    # kicked every joint by 0.1 rad each frame and the redundant yaw random-
+    # walked (B4b numik hanging: 8.9 / 6.6 deg excursion); 1 cm ~ 2.3 deg of a
+    # 0.25 m upper arm, below the B4a 5 deg lag-tolerant error budget.
+    STALL_ERR = 0.01
     STALL_NUDGE = 0.1  # rad, applied to every IK joint, at most once per solve
     # Max |Δq| (rad) of an iteration below which the solve has stopped moving:
     # last_status "stationary" = the closest reachable pose under the limits.
@@ -156,7 +162,7 @@ class ArmPositionIK:
             q_now = data.qpos[self.qadr].copy()
             if (
                 not nudged
-                and float(np.linalg.norm(err[:3])) > self.pos_tol
+                and float(np.linalg.norm(err[:3])) > max(self.pos_tol, self.STALL_ERR)
                 and not self._shoulder_at_limit(q_now)
                 and self._stalled(je.T @ err[:3], q_now)
             ):

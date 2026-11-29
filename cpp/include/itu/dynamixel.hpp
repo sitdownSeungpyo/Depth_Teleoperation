@@ -37,11 +37,19 @@ struct ServoSpec {
 // applied after the safety layer and before angle_rad_to_dxl_unit; to_model is
 // the inverse for Present Position feedback. Placeholder (identity) values are
 // NOT bench-validated.
+// C++ port status (hw-safety F-C): there is NO C++ Dynamixel SDK driver yet —
+// JointDirection is exercised by tests only. The C++ app's UDP publisher sends
+// MODEL-convention joint values (robot model zero / signs, radians): the
+// receiver (robot-side driver) must apply this direction table, and the
+// Python DynamixelPublisher's startup rules (refuse teleop unless the table is
+// validated, servo-range / mechanical-limit checks, goal := present position
+// before torque enable, faults on torque / write failures) are its reference.
 struct JointDirection {
   double sign = 1.0;
   double zero_offset_rad = 0.0;
-  double min_rad = -3.14159265358979323846;
-  double max_rad = 3.14159265358979323846;
+  // 3.14, not pi: +pi maps to unit 4096, one past the servo range (Python default).
+  double min_rad = -3.14;
+  double max_rad = 3.14;
 
   void validate() const {
     if (!(sign == 1.0 || sign == -1.0))

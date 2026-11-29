@@ -98,6 +98,11 @@ def _build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
             limits=limits,
             velocity_violation_factor=float(f_cfg.get("velocity_violation_factor", 5.0)),
             max_dt_s=float(f_cfg.get("max_dt_s", 0.15)),
+            # POST-FREEZE (hw-safety F-A): arm speed-up limit, as build_filter.
+            max_acceleration=(
+                None if f_cfg.get("max_acceleration_rad_s2") is None
+                else float(f_cfg["max_acceleration_rad_s2"])
+            ),
         ),
     )
 
@@ -265,6 +270,22 @@ def run_scenario(
     safety.start()
     records: list[dict[str, Any]] = []
     last_filtered: JointCommand | None = None
+    # POST-FREEZE (hw-safety F-B), as TeleopStep: continuity reference = union of
+    # the raw retarget outputs (per-arm pruning after 3 missing frames),
+    # limit-aware branch choice, and a resync (canonical decomposition + filter
+    # reseeded from the sent pose) after a D8 ramp / E-stop.
+    from core.teleop_step import cycle_dt_from_cfg
+
+    reseed_dt = cycle_dt_from_cfg(cfg, loop_dt)
+    last_raw: dict[str, float] = {}
+    arm_missing = {"r": 0, "l": 0}
+    resync = False
+    retarget_limits = {}
+    for j, lim in filt.limiter.limits.items():
+        g = float(output_gain.get(j, 1.0))
+        if g != 0.0:
+            retarget_limits[j] = (min(lim.soft_min / g, lim.soft_max / g),
+                                  max(lim.soft_min / g, lim.soft_max / g))
     for i, frame in enumerate(frames):
         clock.t = frame.timestamp
         n_sent_before = len(publisher.sent)
@@ -286,6 +307,16 @@ def run_scenario(
                 safety.note_alive()
                 stage = "align_err"
                 break
+
+            st = safety.debug_state()  # POST-FREEZE resync (see above)
+            if st["estopped"] or st["ramping"]:
+                resync = True
+            if resync and not st["estopped"]:
+                sent_now = safety.sent_pose()
+                if sent_now:
+                    filt.reseed(sent_now, now - reseed_dt)
+                last_raw = {}
+                resync = False
 
             if calibration is None:
                 collector.push(aligned)
@@ -313,20 +344,27 @@ def run_scenario(
                 joint_targets = retarget_full_upper_body(
                     aligned, robot, calibration,
                     decouple_pitch_elbow=decouple_pitch_elbow,
-                    # POST-FREEZE behaviour update (hw-safety F1/F2): the
-                    # decomposition is continuous with the last filtered command
-                    # (output_gain divided out), as TeleopStep._retarget_prev.
-                    prev=None if last_filtered is None else {
-                        j: v / output_gain.get(j, 1.0)
-                        for j, v in last_filtered.positions.items()
-                        if output_gain.get(j, 1.0) != 0.0
-                    },
+                    # POST-FREEZE behaviour update (hw-safety F1/F2/F-B): the
+                    # decomposition is continuous with the previous raw outputs,
+                    # as TeleopStep._retarget_prev, and limit-aware.
+                    prev=dict(last_raw) if last_raw else None,
+                    limits=retarget_limits,
                 )
             except SingularConfigurationError as exc:
                 log.warning("retarget skipped frame: %s", exc)
                 safety.note_alive()
                 stage = "retarget_err"
                 break
+
+            last_raw.update(joint_targets)
+            for p_ in ("r", "l"):
+                if f"{p_}_shoulder_pitch" in joint_targets:
+                    arm_missing[p_] = 0
+                    continue
+                arm_missing[p_] += 1
+                if arm_missing[p_] > 3:
+                    for j in [k for k in last_raw if k.startswith(f"{p_}_")]:
+                        del last_raw[j]
 
             if output_gain:
                 joint_targets = {

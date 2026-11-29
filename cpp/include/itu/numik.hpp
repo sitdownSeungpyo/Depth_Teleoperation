@@ -46,6 +46,7 @@ class ArmPositionIK {
   int last_iters() const { return last_iters_; }
 
   static constexpr double kStallGrad = 1e-6;       // STALL_GRAD
+  static constexpr double kStallErr = 0.01;        // STALL_ERR (m): nudge only when |e_e| > it
   static constexpr double kStallNudge = 0.1;       // STALL_NUDGE (rad)
   static constexpr double kStationaryStep = 1e-5;  // STATIONARY_STEP (rad)
 

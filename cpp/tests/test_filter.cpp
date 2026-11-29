@@ -176,6 +176,7 @@ TEST(Filter, FilterAndLimiterPipelineGolden) {
                                            it.value()[2].get<double>()};
       cfg.velocity_violation_factor = lj["velocity_violation_factor"].get<double>();
       cfg.max_dt_s = lj["max_dt_s"].get<double>();
+      if (lj.contains("max_acceleration")) cfg.max_acceleration = lj["max_acceleration"].get<double>();
     }
     FilterAndLimiter fl(OneEuroParams{oe[0].get<double>(), oe[1].get<double>(),
                                       oe[2].get<double>()},
@@ -199,4 +200,43 @@ TEST(Filter, FilterAndLimiterPipelineGolden) {
       }
     }
   }
+}
+
+// hw-safety F-A: the coordinated limiter is continuous at a joint limit (elbow
+// target +-1e-16 around its 0 limit), and reseed() restarts from a given pose
+// with zero velocity (the speed-up limit then ramps the step).
+TEST(Filter, CoordinatedLimiterContinuousAtLimitAndReseed) {
+  auto make = [] {
+    JointLimiterConfig cfg;
+    for (const char* j : {"l_shoulder_pitch", "l_shoulder_roll", "l_shoulder_yaw"})
+      cfg.limits[j] = JointLimits{-2.8, 2.8, 3.0};
+    cfg.limits["l_elbow"] = JointLimits{0.0, 2.5, 3.0};
+    cfg.velocity_violation_factor = 50.0;
+    cfg.max_acceleration = 30.0;
+    return FilterAndLimiter(OneEuroParams{3.0, 0.07, 1.0}, cfg);
+  };
+  auto run = [&](double elbow) {
+    FilterAndLimiter f = make();
+    f({{"l_shoulder_pitch", 0.1}, {"l_shoulder_roll", 0.1}, {"l_shoulder_yaw", 0.0}, {"l_elbow", 0.0}},
+      0.0, 0.0);
+    JointCommand c;
+    for (int i = 1; i < 6; ++i)
+      c = f({{"l_shoulder_pitch", 0.14}, {"l_shoulder_roll", 0.1}, {"l_shoulder_yaw", 2.2},
+             {"l_elbow", elbow}},
+            i / 30.0, i / 30.0);
+    return c.positions;
+  };
+  const JointMap a = run(2.7755575615628914e-17), b = run(-8.326672684688674e-17);
+  for (const auto& [j, v] : a) EXPECT_NEAR(v, b.at(j), 1e-9) << j;
+  EXPECT_GT(a.at("l_shoulder_yaw"), 0.2);  // moved (not frozen by the elbow at its limit)
+
+  FilterAndLimiter f = make();
+  f({{"l_shoulder_yaw", 0.0}, {"l_shoulder_pitch", 0.0}, {"l_shoulder_roll", 0.0}, {"l_elbow", 0.0}},
+    0.0, 0.0);
+  f.reseed({{"l_shoulder_yaw", 1.0}}, 1.0);
+  const JointCommand c = f({{"l_shoulder_yaw", 2.0}, {"l_shoulder_pitch", 0.0},
+                            {"l_shoulder_roll", 0.0}, {"l_elbow", 0.0}},
+                           1.0 + 1.0 / 30.0, 1.0);
+  // From rest: step <= a dt^2 = 30 / 900.
+  EXPECT_NEAR(c.positions.at("l_shoulder_yaw"), 1.0 + 30.0 / 900.0, 1e-9);
 }

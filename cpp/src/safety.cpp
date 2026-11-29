@@ -150,6 +150,11 @@ SafetyLayer::DebugState SafetyLayer::debug_state() const {
   return d;
 }
 
+JointMap SafetyLayer::sent_pose() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return sent_pose_;
+}
+
 bool SafetyLayer::reset_estop() { return reset_estop_impl(nullptr, nullptr); }
 
 bool SafetyLayer::reset_estop_pressed_at(double press_t) {

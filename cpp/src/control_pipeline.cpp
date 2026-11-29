@@ -279,6 +279,12 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
   c.limiter.velocity_violation_factor =
       get_double_or(f, "velocity_violation_factor", 5.0, "filter.velocity_violation_factor");
   c.limiter.max_dt_s = get_double_or(f, "max_dt_s", 0.15, "filter.max_dt_s");
+  if (const YAML::Node acc = child(f, "max_acceleration_rad_s2"); present(acc) && !acc.IsNull()) {
+    const double a = as_double(acc, "filter.max_acceleration_rad_s2");
+    if (!(std::isfinite(a) && a > 0.0))
+      throw std::runtime_error("config: filter.max_acceleration_rad_s2 must be finite and > 0 (or null)");
+    c.limiter.max_acceleration = a;
+  }
 
   c.keypoint_smoother = one_euro_params(child(f, "keypoint_smoother"), OneEuroParams{0.5, 0.005, 1.0},
                                         /*required=*/false, "filter.keypoint_smoother");
@@ -314,7 +320,9 @@ ControlPipeline::ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
       smoother_(cfg_.keypoint_smoother),
       filter_(cfg_.one_euro, cfg_.limiter),
       collector_(cfg_.calibration_frames),
-      ik_(ik_solver) {}
+      ik_(ik_solver) {
+  init_retarget_limits();
+}
 
 ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safety,
                                  ArmIkSolver* ik_solver)
@@ -327,11 +335,52 @@ ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safe
   if (!(std::isfinite(cfg_.source_timeout_s) && cfg_.source_timeout_s > 0.0) ||
       !(std::isfinite(cfg_.source_estop_s) && cfg_.source_estop_s >= cfg_.source_timeout_s))
     throw std::invalid_argument("ControlPipeline: invalid source_timeout_s / source_estop_s");
+  init_retarget_limits();
+}
+
+void ControlPipeline::init_retarget_limits() {
+  for (const auto& [j, lim] : cfg_.limiter.limits) {
+    double g = 1.0;
+    if (auto it = cfg_.output_gain.find(j); it != cfg_.output_gain.end()) g = it->second;
+    if (g == 0.0) continue;
+    const double lo = lim.soft_min / g, hi = lim.soft_max / g;
+    retarget_limits_[j] = {std::min(lo, hi), std::max(lo, hi)};
+  }
+}
+
+void ControlPipeline::remember_raw(const JointMap& raw) {
+  for (const auto& [j, v] : raw) last_raw_[j] = v;
+  for (const char* p : {"r", "l"}) {
+    int& missing = p[0] == 'r' ? arm_missing_r_ : arm_missing_l_;
+    if (raw.count(std::string(p) + "_shoulder_pitch")) {
+      missing = 0;
+      continue;
+    }
+    if (++missing > kArmOmitFrames) {
+      const std::string prefix = std::string(p) + "_";
+      for (auto it = last_raw_.begin(); it != last_raw_.end();)
+        it = it->first.rfind(prefix, 0) == 0 ? last_raw_.erase(it) : std::next(it);
+    }
+  }
+}
+
+void ControlPipeline::resync_after_interruption(double now) {
+  const SafetyLayer::DebugState st = safety_->debug_state();
+  if (st.estopped || st.ramping) resync_ = true;
+  if (!resync_ || st.estopped) return;
+  const JointMap sent = safety_->sent_pose();
+  if (!sent.empty()) {
+    filter_.reseed(sent, now - cfg_.cycle_dt);  // one normal cycle step from the sent pose
+    for (const auto& [j, v] : sent) ik_seed_[j] = v;
+  }
+  last_raw_.clear();
+  resync_ = false;
 }
 
 void ControlPipeline::on_new_session(bool require_recalibration) {
   smoother_.reset();
   filter_.reset();
+  last_raw_.clear();  // the old session's decomposition must not shape the new one
   if (require_recalibration) {
     calibration_.reset();
     collector_ = CalibrationCollector(cfg_.calibration_frames);
@@ -381,6 +430,7 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   c.timestamp = now;
   c.positions = last_filtered_->positions;
   c.source_frame_ts = last_filtered_->source_frame_ts;
+  resync_ = true;           // resume from the sent pose, canonical decomposition
   safety_->update(c, 0.0);  // grace, then ramp to safe_pose
   if (lost_for >= cfg_.source_estop_s) safety_->trigger_estop("source lost");
   return res;
@@ -409,6 +459,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
+  resync_after_interruption(now);
   if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res));
 
   if (!calibration_) {
@@ -419,11 +470,23 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
         calibration = collector_.finalise(cfg_.robot, cfg_.decouple_pitch_elbow);
         // Config rest_offsets (if any) override auto-captured values per joint.
         for (const auto& [j, v] : cfg_.rest_offsets) calibration.rest_offsets[j] = v;
+        // WARNING on purpose (hw-safety F-E): wrist offsets are session-dependent.
         std::ostringstream o;
         o.precision(3);
         o << std::fixed << "calibration done: operator_arm_length="
-          << calibration.operator_arm_length << " m";
-        log_message(LogLevel::Info, o.str());
+          << calibration.operator_arm_length << " m; rest offsets (deg)";
+        o.precision(1);
+        for (const auto& [j, v] : calibration.rest_offsets) o << " " << j << "=" << v * 57.29577951308232;
+        o << "; NOT captured (zero offset):";
+        bool any_missing = false;
+        for (const char* j : {"r_elbow", "l_elbow", "r_wrist_pitch", "l_wrist_pitch", "r_wrist_yaw",
+                              "l_wrist_yaw"})
+          if (!calibration.rest_offsets.count(j)) {
+            o << " " << j;
+            any_missing = true;
+          }
+        if (!any_missing) o << " none";
+        log_message(LogLevel::Warn, o.str());
       } catch (const SingularConfigurationError&) {
         calibration = Calibration{};
         calibration.operator_arm_length = cfg_.fallback_arm_length;
@@ -438,17 +501,8 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     }
   }
 
-  // Continuity reference: last filtered command, output_gain divided out
-  // (TeleopStep._retarget_prev).
-  std::optional<JointMap> prev;
-  if (last_filtered_) {
-    prev.emplace();
-    for (const auto& [j, v] : last_filtered_->positions) {
-      double g = 1.0;
-      if (auto it = cfg_.output_gain.find(j); it != cfg_.output_gain.end()) g = it->second;
-      if (g != 0.0) (*prev)[j] = v / g;
-    }
-  }
+  // Continuity reference: previous raw retarget outputs (TeleopStep._retarget_prev).
+  const JointMap* prev = last_raw_.empty() ? nullptr : &last_raw_;
   // Rejected (confidence 0) but FINITE arm / hand keypoints with stale
   // coordinates are dropped before retargeting (_without_rejected_arm_points).
   AlignedFrame for_retarget = aligned;
@@ -466,8 +520,10 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
 
   JointMap targets;
   try {
+    const JointMap prev_copy = prev ? *prev : JointMap{};
     targets = retarget_full_upper_body(for_retarget, cfg_.robot, *calibration_,
-                                       cfg_.decouple_pitch_elbow, prev ? &*prev : nullptr);
+                                       cfg_.decouple_pitch_elbow, prev ? &prev_copy : nullptr,
+                                       &retarget_limits_);
   } catch (const SingularConfigurationError& e) {
     log_message(LogLevel::Warn, std::string("retarget skipped frame: ") + e.what());
     safety_->note_alive();
@@ -476,6 +532,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
+  remember_raw(targets);
   // Per-joint motion scaling (1.0 = pass through).
   if (!cfg_.output_gain.empty()) {
     for (auto& [j, v] : targets) {

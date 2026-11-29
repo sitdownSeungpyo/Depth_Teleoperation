@@ -40,6 +40,7 @@ from core.retarget import (
     Calibration,
     CalibrationCollector,
     RobotGeometry,
+    REST_OFFSET_JOINTS,
     SingularConfigurationError,
     kinematics_for,
     retarget_full_upper_body,
@@ -53,6 +54,17 @@ log = logging.getLogger(__name__)
 # as real hardware: the safety layer then never sends a joint it has no slew
 # reference for (fail-closed default for any new hardware backend).
 SIM_PUBLISHERS = {"mock", "mujoco", "pybullet"}
+
+
+def _optional_positive(section: dict[str, Any], key: str) -> float | None:
+    """section[key] as a finite float > 0; absent / null -> None (off)."""
+    v = section.get(key)
+    if v is None:
+        return None
+    x = float(v)
+    if not (math.isfinite(x) and x > 0.0):
+        raise ValueError(f"filter.{key} must be finite and > 0 (or null), got {v!r}")
+    return x
 
 
 def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
@@ -74,6 +86,7 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
             limits=limits,
             velocity_violation_factor=float(f_cfg.get("velocity_violation_factor", 5.0)),
             max_dt_s=float(f_cfg.get("max_dt_s", 0.15)),
+            max_acceleration=_optional_positive(f_cfg, "max_acceleration_rad_s2"),
         ),
     )
 
@@ -291,6 +304,18 @@ class TeleopStep:
         self._last_usable_t = 0.0
         self._last_filtered: JointCommand | None = None
         self._filt = build_filter(cfg)
+        # Continuity reference of the analytic decomposition: the union of the
+        # raw retarget outputs so far (retarget units, latest value per joint).
+        # Invalidated (-> canonical solution) after an interruption (see
+        # _resync_after_interruption) and per arm after ARM_OMIT_FRAMES frames
+        # without that arm (hw-safety F-B: a stale reference after a 2 s gap
+        # picked a far branch and froze the arm off target).
+        self._last_raw: dict[str, float] = {}
+        self._arm_missing: dict[str, int] = {"r": 0, "l": 0}
+        self._resync = False
+        # Retarget-unit soft limits (filter soft range / output_gain) for the
+        # limit-aware shoulder branch choice.
+        self._retarget_limits: dict[str, tuple[float, float]] = {}
 
         # Keypoint smoothing — IK 직선팔 singularity 노이즈 억제. retarget 전에 적용.
         kp_cfg = cfg["filter"].get("keypoint_smoother", {})
@@ -306,6 +331,11 @@ class TeleopStep:
         # 운영자 작은 motion → IK가 큰 robot angle 산출하는 amplification 억제.
         # config.retarget.output_gain[joint_name] (기본 1.0). 0.5 = 50% 만 따라감.
         self._output_gain: dict[str, float] = dict(cfg["retarget"].get("output_gain", {}))
+        for j, lim in self._filt.limiter.limits.items():
+            g = float(self._output_gain.get(j, 1.0))
+            if g != 0.0:
+                lo, hi = lim.soft_min / g, lim.soft_max / g
+                self._retarget_limits[j] = (min(lo, hi), max(lo, hi))
 
         # Decoupled shoulder_pitch ↔ elbow (Yi 2012 식 3에서 `-theta_5` 제거).
         # MediaPipe elbow 노이즈가 sh_p 로 propagate 되는 것 차단.
@@ -360,19 +390,47 @@ class TeleopStep:
                 return deadline
         return None
 
+    # An arm absent from the retarget output for more than this many frames in a
+    # row loses its continuity reference (canonical solution when it returns).
+    ARM_OMIT_FRAMES = 3
+
     def _retarget_prev(self) -> dict[str, float] | None:
-        """Last filtered command in retarget units (output_gain divided out) — the
-        continuity reference of the decomposition (branch / wrap / singularity
-        blends). None before the first command."""
-        last = self._last_filtered
-        if last is None:
-            return None
-        out: dict[str, float] = {}
-        for j, v in last.positions.items():
-            g = self._output_gain.get(j, 1.0)
-            if g != 0.0:
-                out[j] = v / g
-        return out
+        """The previous raw retarget outputs (retarget units) — the continuity
+        reference of the decomposition (branch / wrap / singularity blends).
+        None before the first one or after an interruption (canonical)."""
+        return dict(self._last_raw) if self._last_raw else None
+
+    def _remember_raw(self, raw: dict[str, float]) -> None:
+        self._last_raw.update(raw)
+        for p in ("r", "l"):
+            if f"{p}_shoulder_pitch" in raw:
+                self._arm_missing[p] = 0
+                continue
+            self._arm_missing[p] += 1
+            if self._arm_missing[p] > self.ARM_OMIT_FRAMES:
+                for j in [k for k in self._last_raw if k.startswith(f"{p}_")]:
+                    del self._last_raw[j]
+
+    def _resync_after_interruption(self, now: float) -> None:
+        """After source loss (D8), a D8 ramp, or an E-stop (once it is reset):
+        drop the continuity reference (canonical decomposition, fresh IK seed)
+        and restart the filter from the pose actually SENT, so output resumes
+        from where the robot was commanded to be (velocity + acceleration
+        limited) instead of from the pre-interruption filter state."""
+        st = self._safety.debug_state()
+        if st["estopped"] or st["ramping"]:
+            self._resync = True
+        if not self._resync or st["estopped"]:
+            return
+        sent = self._safety.sent_pose()
+        if sent:
+            # Reference time one cycle back: this frame's step is a normal
+            # one-cycle step from the sent pose (at `now` itself dt would be
+            # ~0 and every joint would trip the velocity-violation hold).
+            self._filt.reseed(sent, now - self.cycle_dt)
+            self.ik_seed.update(sent)
+        self._last_raw = {}
+        self._resync = False
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
         """D8 hold pose = per-joint UNION of every filtered command so far (latest
@@ -400,6 +458,7 @@ class TeleopStep:
         if last is None:
             safety.note_alive()
             return StepResult("source_lost", None, None, 0.0)
+        self._resync = True
         safety.update(
             JointCommand(
                 timestamp=now,
@@ -433,6 +492,7 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
+        self._resync_after_interruption(now)
         if self._rm is not None:
             return self._numik_frame(frame, aligned, now, mean_conf)
 
@@ -453,10 +513,16 @@ class TeleopStep:
                             **calibration.rest_offsets,
                             **{k: float(v) for k, v in rest_cfg.items()},
                         }
-                    log.info(
-                        "calibration done: operator_arm_length=%.3f m, rest_offsets=%s",
+                    # WARNING level on purpose (hw-safety F-E): the wrist offsets are
+                    # session-dependent (captured only when the hands were seen in
+                    # >= half the calibration frames) and move the wrist zero.
+                    missing = [j for j in REST_OFFSET_JOINTS if j not in calibration.rest_offsets]
+                    log.warning(
+                        "calibration done: operator_arm_length=%.3f m; rest offsets (deg) %s; "
+                        "NOT captured (zero offset): %s",
                         calibration.operator_arm_length,
-                        calibration.rest_offsets,
+                        {j: round(math.degrees(v), 1) for j, v in sorted(calibration.rest_offsets.items())},
+                        missing or "none",
                     )
                 except SingularConfigurationError:
                     calibration = Calibration(operator_arm_length=self._fallback_arm_length)
@@ -472,6 +538,7 @@ class TeleopStep:
                 _without_rejected_arm_points(aligned, frame), self._robot, self.calibration,
                 decouple_pitch_elbow=self._decouple_pitch_elbow,
                 prev=self._retarget_prev(),
+                limits=self._retarget_limits,
             )
         except SingularConfigurationError as exc:
             log.warning("retarget skipped frame: %s", exc)
@@ -482,6 +549,7 @@ class TeleopStep:
                 smoothed=frame, aligned=aligned, calibration_done=calibration_done,
             )
 
+        self._remember_raw(joint_targets)
         # Apply per-joint motion scaling (1.0 = pass through)
         if self._output_gain:
             joint_targets = {

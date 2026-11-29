@@ -211,8 +211,11 @@ def test_analytic_fk_reproduces_random_bent_poses(kin: str, side: str) -> None:
 @pytest.mark.parametrize("kin", list(MODELS))
 def test_left_right_sign_table(kin: str) -> None:
     """Moving only the left arm changes only l_* joints, with the same signs
-    the right arm gets for the mirrored motion (both repo models mirror
-    pitch/roll/yaw/elbow conventions between the arms)."""
+    the right arm gets for the mirrored motion for pitch/roll/elbow (both repo
+    models mirror those axes between the arms) and the OPPOSITE sign for
+    shoulder yaw (both models use the same yaw axis vector for both arms, so a
+    mirrored motion is a yaw of the other sign; only visible once the
+    straight-arm yaw reference made it nonzero)."""
     geo = RobotGeometry(0.25, 0.25, (0, 0, 0), kinematics=kin)
     cal = Calibration(0.55)
 
@@ -244,7 +247,9 @@ def test_left_right_sign_table(kin: str) -> None:
                           "right_wrist": 0.29 * lu * [-1, 1, 1] + 0.26 * lf * [-1, 1, 1]},
                          np.eye(3), (0, 0, 0)), "right", geo, cal)
         for j in ARM_JOINTS:
-            assert moved[f"l_{j}"] == pytest.approx(mirrored[f"r_{j}"], abs=1e-9), (name, j)
+            sign = -1.0 if j == "shoulder_yaw" else 1.0
+            d = math.remainder(moved[f"l_{j}"] - sign * mirrored[f"r_{j}"], 2 * math.pi)
+            assert abs(d) < 1e-9, (name, j, moved[f"l_{j}"], mirrored[f"r_{j}"])
         fk.run({k: v for k, v in moved.items() if k.startswith("l_")})
         uu, ff = fk.dirs("l")
         assert _ang(uu, lu) < 1e-3 and _ang(ff, lf) < 1e-3, name
@@ -258,8 +263,10 @@ def test_hanging_and_tpose_singularities_are_deterministic() -> None:
         geo = RobotGeometry(0.25, 0.25, (0, 0, 0), kinematics=kin)
         for u in (np.array([0, -1.0, 0]), np.array([1.0, 0, 0]), np.array([0, 1.0, 0])):
             out = retarget_arm(_arm_frame("right", u, u), "right", geo, Calibration(0.55))
+            again = retarget_arm(_arm_frame("right", u, u), "right", geo, Calibration(0.55))
             assert all(math.isfinite(v) for v in out.values())
-            assert out["r_shoulder_yaw"] == 0.0 and out["r_elbow"] == pytest.approx(0.0, abs=1e-7)
+            assert out == again  # stateless: straight-arm yaw = the YAW_REF_DIR reference
+            assert out["r_elbow"] == pytest.approx(0.0, abs=1e-7)
     hang = retarget_arm(_arm_frame("right", np.array([0, -1.0, 0]), np.array([0, -1.0, 0])),
                         "right", RobotGeometry(0.25, 0.25, (0, 0, 0)), Calibration(0.55))
     assert all(abs(v) < 1e-7 for v in hang.values())  # zero pose == arms hanging
@@ -563,15 +570,19 @@ def test_ubp_lateral_arm_crossing_horizontal_keeps_configuration() -> None:
 
 
 def test_straight_arm_yaw_holds_previous_and_is_continuous() -> None:
-    """F2/M1: inside the straight-arm cone shoulder yaw stays at the previous
-    command (no ±π jump when noise bends the arm the other way)."""
+    """F2/M1: inside the straight-arm cone shoulder yaw is held at the
+    straight-arm reference (elbow axis along u x YAW_REF_DIR), whatever the
+    previous yaw and whichever way noise bends the arm (no ±π jump), and is
+    continuous on leaving the cone."""
     geo = RobotGeometry(0.25, 0.25, (0, 0, 0))
     prev = {"r_shoulder_pitch": -math.pi / 2, "r_shoulder_roll": 0.0, "r_shoulder_yaw": 0.3}
     for deg in (0.3, 1.0, 2.0, 2.8):  # forearm bent slightly DOWN (opposite the yaw-0 plane)
         t = math.radians(deg)
         f = np.array([0, -math.sin(t), math.cos(t)])
         out = retarget_arm(_arm_frame("right", _FWD, f), "right", geo, Calibration(0.55), prev=prev)
-        assert out["r_shoulder_yaw"] == pytest.approx(0.3, abs=1e-9), deg
+        ref = retarget_arm(_arm_frame("right", _FWD, _FWD), "right", geo, Calibration(0.55),
+                           prev=prev)["r_shoulder_yaw"]
+        assert out["r_shoulder_yaw"] == pytest.approx(ref, abs=1e-9), deg
     ys = []
     for deg in np.linspace(2.9, 8.0, 40):
         t = math.radians(deg)
@@ -704,3 +715,27 @@ def test_filter_unwrap_never_leaves_the_soft_range() -> None:
     flt({"j": -3.0}, 0.0, 0.0)
     out = flt({"j": 3.1}, 0.1, 0.1).positions["j"]  # wraps; unwrapped -3.18 is out of range
     assert out == pytest.approx(3.1, abs=1e-3)  # in-range representative, not pinned at -3.12
+
+
+def test_coordinated_limiter_is_continuous_at_a_joint_limit() -> None:
+    """E2E parity bug (hands_wave@ubp): an elbow target of +2.8e-17 vs -8.3e-17
+    at its 0 limit must not decide whether the whole arm moves (it froze the
+    arm in one case: l_shoulder_yaw diverged by 0.116 rad)."""
+    from core.filter import FilterAndLimiter, JointLimiterConfig, JointLimits, OneEuroParams
+
+    def run(elbow_raw: float) -> dict[str, float]:
+        lim = {"l_shoulder_pitch": JointLimits(-2.8, 2.8, 3.0), "l_shoulder_roll": JointLimits(-2.8, 2.8, 3.0),
+               "l_shoulder_yaw": JointLimits(-2.8, 2.8, 3.0), "l_elbow": JointLimits(0.0, 2.5, 3.0)}
+        flt = FilterAndLimiter(OneEuroParams(3.0, 0.07, 1.0),
+                               JointLimiterConfig(limits=lim, velocity_violation_factor=50.0))
+        flt({"l_shoulder_pitch": 0.1, "l_shoulder_roll": 0.1, "l_shoulder_yaw": 0.0, "l_elbow": 0.0}, 0.0, 0.0)
+        out = {}
+        for i in range(1, 6):
+            out = flt({"l_shoulder_pitch": 0.14, "l_shoulder_roll": 0.1, "l_shoulder_yaw": 2.2,
+                       "l_elbow": elbow_raw}, i / 30, i / 30).positions
+        return out
+
+    a, b = run(2.7755575615628914e-17), run(-8.326672684688674e-17)
+    for j in a:
+        assert a[j] == pytest.approx(b[j], abs=1e-9), j
+    assert a["l_shoulder_yaw"] > 0.4  # the arm moved (not frozen by the elbow at its limit)

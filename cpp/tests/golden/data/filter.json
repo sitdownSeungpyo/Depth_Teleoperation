@@ -5795,6 +5795,723 @@
           }
         }
       ]
+    },
+    {
+      "name": "arm_group_accel",
+      "one_euro": [
+        3.0,
+        0.07,
+        1.0
+      ],
+      "limiter": {
+        "limits": {
+          "l_shoulder_pitch": [
+            -2.0,
+            2.0,
+            3.0
+          ],
+          "l_shoulder_roll": [
+            -2.0,
+            2.0,
+            3.0
+          ],
+          "l_shoulder_yaw": [
+            -2.0,
+            2.0,
+            3.0
+          ],
+          "l_elbow": [
+            0.0,
+            2.5,
+            3.0
+          ]
+        },
+        "velocity_violation_factor": 50.0,
+        "max_dt_s": 0.15,
+        "max_acceleration": 30.0
+      },
+      "steps": [
+        {
+          "t": 0.0,
+          "raw": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.0,
+          "source_frame_ts": -0.01,
+          "positions": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": 0.0
+          }
+        },
+        {
+          "t": 0.03333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.03333333333333333,
+          "source_frame_ts": 0.02333333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": 0.0
+          }
+        },
+        {
+          "t": 0.06666666666666667,
+          "raw": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.06666666666666667,
+          "source_frame_ts": 0.056666666666666664,
+          "positions": {
+            "l_shoulder_pitch": 0.1,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.0,
+            "l_elbow": 0.0
+          }
+        },
+        {
+          "t": 0.1,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.1,
+          "source_frame_ts": 0.09000000000000001,
+          "positions": {
+            "l_shoulder_pitch": 0.11578703830741333,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.03333333333333335,
+            "l_elbow": 2.682578349536654e-19
+          }
+        },
+        {
+          "t": 0.13333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.13333333333333333,
+          "source_frame_ts": 0.12333333333333334,
+          "positions": {
+            "l_shoulder_pitch": 0.1476661607280699,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.1,
+            "l_elbow": 2.5343178903616183e-19
+          }
+        },
+        {
+          "t": 0.16666666666666666,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.16666666666666666,
+          "source_frame_ts": 0.15666666666666665,
+          "positions": {
+            "l_shoulder_pitch": 0.19609172570716593,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.19999999999999998,
+            "l_elbow": 1.4736578579943909e-18
+          }
+        },
+        {
+          "t": 0.2,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.2,
+          "source_frame_ts": 0.19,
+          "positions": {
+            "l_shoulder_pitch": 0.24507639855890678,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.30000000000000004,
+            "l_elbow": 1.3707063348205813e-18
+          }
+        },
+        {
+          "t": 0.23333333333333334,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.23333333333333334,
+          "source_frame_ts": 0.22333333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.29450914381502014,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.4,
+            "l_elbow": 2.7949482389524903e-18
+          }
+        },
+        {
+          "t": 0.26666666666666666,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.26666666666666666,
+          "source_frame_ts": 0.25666666666666665,
+          "positions": {
+            "l_shoulder_pitch": 0.3442774351500365,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.5,
+            "l_elbow": 2.587481004942483e-18
+          }
+        },
+        {
+          "t": 0.3,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.3,
+          "source_frame_ts": 0.29,
+          "positions": {
+            "l_shoulder_pitch": 0.39428783878412493,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.6,
+            "l_elbow": 4.191775163911483e-18
+          }
+        },
+        {
+          "t": 0.3333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.3333333333333333,
+          "source_frame_ts": 0.3233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.44446935329282367,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.7,
+            "l_elbow": 3.8373320041092806e-18
+          }
+        },
+        {
+          "t": 0.36666666666666664,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.36666666666666664,
+          "source_frame_ts": 0.35666666666666663,
+          "positions": {
+            "l_shoulder_pitch": 0.4947705232615244,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.7999999999999999,
+            "l_elbow": 5.645932659699735e-18
+          }
+        },
+        {
+          "t": 0.4,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.4,
+          "source_frame_ts": 0.39,
+          "positions": {
+            "l_shoulder_pitch": 0.5451550640436842,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.9000000000000001,
+            "l_elbow": 5.07796722210992e-18
+          }
+        },
+        {
+          "t": 0.43333333333333335,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.43333333333333335,
+          "source_frame_ts": 0.42333333333333334,
+          "positions": {
+            "l_shoulder_pitch": 0.5955977979767668,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.0,
+            "l_elbow": 7.163132842054213e-18
+          }
+        },
+        {
+          "t": 0.4666666666666667,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.4666666666666667,
+          "source_frame_ts": 0.45666666666666667,
+          "positions": {
+            "l_shoulder_pitch": 0.646081419695969,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.1,
+            "l_elbow": 6.2653948563467e-18
+          }
+        },
+        {
+          "t": 0.5,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.5,
+          "source_frame_ts": 0.49,
+          "positions": {
+            "l_shoulder_pitch": 0.6965941045059485,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.2000000000000002,
+            "l_elbow": 8.782694149221611e-18
+          }
+        },
+        {
+          "t": 0.5333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.5333333333333333,
+          "source_frame_ts": 0.5233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.7471278139279527,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.3,
+            "l_elbow": 7.317074792448555e-18
+          }
+        },
+        {
+          "t": 0.5666666666666667,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.5666666666666667,
+          "source_frame_ts": 0.5566666666666666,
+          "positions": {
+            "l_shoulder_pitch": 0.7976771325112517,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.4,
+            "l_elbow": 1.0633987223428796e-17
+          }
+        },
+        {
+          "t": 0.6,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.6,
+          "source_frame_ts": 0.59,
+          "positions": {
+            "l_shoulder_pitch": 0.8482385025124274,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.5,
+            "l_elbow": 7.973664730211422e-18
+          }
+        },
+        {
+          "t": 0.6333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.6333333333333333,
+          "source_frame_ts": 0.6233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.8988097849978823,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.6,
+            "l_elbow": 1.3284893375214745e-17
+          }
+        },
+        {
+          "t": 0.6666666666666666,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.6666666666666666,
+          "source_frame_ts": 0.6566666666666666,
+          "positions": {
+            "l_shoulder_pitch": 0.9493902311808351,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.7000000000000002,
+            "l_elbow": 6.6390828747940966e-18
+          }
+        },
+        {
+          "t": 0.7,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.7,
+          "source_frame_ts": 0.69,
+          "positions": {
+            "l_shoulder_pitch": 0.9999507769723619,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.7999383528019148,
+            "l_elbow": 2.3903000754606845e-17
+          }
+        },
+        {
+          "t": 0.7333333333333333,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.7333333333333333,
+          "source_frame_ts": 0.7233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.9999698871992511,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.7999624038496436,
+            "l_elbow": 0.0
+          }
+        },
+        {
+          "t": 0.7666666666666667,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.7666666666666667,
+          "source_frame_ts": 0.7566666666666667,
+          "positions": {
+            "l_shoulder_pitch": 0.9999815658357972,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.799977044013894,
+            "l_elbow": 2.390469589027526e-17
+          }
+        },
+        {
+          "t": 0.8,
+          "raw": {
+            "l_shoulder_pitch": 1.0,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.8,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.8,
+          "source_frame_ts": 0.79,
+          "positions": {
+            "l_shoulder_pitch": 0.9999887089201029,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.7999859692349802,
+            "l_elbow": 0.0
+          }
+        },
+        {
+          "t": 0.8333333333333334,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.8333333333333334,
+          "source_frame_ts": 0.8233333333333334,
+          "positions": {
+            "l_shoulder_pitch": 0.984390391308182,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.766652635901647,
+            "l_elbow": 7.446408247546537e-19
+          }
+        },
+        {
+          "t": 0.8666666666666667,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.8666666666666667,
+          "source_frame_ts": 0.8566666666666667,
+          "positions": {
+            "l_shoulder_pitch": 0.9527859533368116,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.6999859692349806,
+            "l_elbow": 7.146911926367989e-19
+          }
+        },
+        {
+          "t": 0.9,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.9,
+          "source_frame_ts": 0.89,
+          "positions": {
+            "l_shoulder_pitch": 0.9046258994863152,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.599985969234981,
+            "l_elbow": 1.9199603788975565e-18
+          }
+        },
+        {
+          "t": 0.9333333333333333,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 0.9333333333333333,
+          "source_frame_ts": 0.9233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.8558074704420603,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.4999859692349808,
+            "l_elbow": 1.823916624550926e-18
+          }
+        },
+        {
+          "t": 0.9666666666666667,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 0.9666666666666667,
+          "source_frame_ts": 0.9566666666666667,
+          "positions": {
+            "l_shoulder_pitch": 0.8064852676189558,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.3999859692349808,
+            "l_elbow": 2.9329890481071813e-18
+          }
+        },
+        {
+          "t": 1.0,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 1.0,
+          "source_frame_ts": 0.99,
+          "positions": {
+            "l_shoulder_pitch": 0.7568021108931695,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.2999859692349807,
+            "l_elbow": 2.7817993569463526e-18
+          }
+        },
+        {
+          "t": 1.0333333333333334,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 1.0333333333333334,
+          "source_frame_ts": 1.0233333333333334,
+          "positions": {
+            "l_shoulder_pitch": 0.7068696193424732,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.1999859692349804,
+            "l_elbow": 3.913606694289632e-18
+          }
+        },
+        {
+          "t": 1.0666666666666667,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 1.0666666666666667,
+          "source_frame_ts": 1.0566666666666666,
+          "positions": {
+            "l_shoulder_pitch": 0.6567684910519699,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 1.0999859692349807,
+            "l_elbow": 3.6938546302318665e-18
+          }
+        },
+        {
+          "t": 1.1,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 1.1,
+          "source_frame_ts": 1.09,
+          "positions": {
+            "l_shoulder_pitch": 0.6065546610181068,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.9999859692349804,
+            "l_elbow": 4.890508849347767e-18
+          }
+        },
+        {
+          "t": 1.1333333333333333,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 1.1333333333333333,
+          "source_frame_ts": 1.1233333333333333,
+          "positions": {
+            "l_shoulder_pitch": 0.556265975216975,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.8999859692349808,
+            "l_elbow": 4.583629070180527e-18
+          }
+        },
+        {
+          "t": 1.1666666666666667,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 1.1666666666666667,
+          "source_frame_ts": 1.1566666666666667,
+          "positions": {
+            "l_shoulder_pitch": 0.5059276865483988,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.7999859692349804,
+            "l_elbow": 5.87499084413208e-18
+          }
+        },
+        {
+          "t": 1.2,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 1.2,
+          "source_frame_ts": 1.19,
+          "positions": {
+            "l_shoulder_pitch": 0.4555565160488149,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.6999859692349808,
+            "l_elbow": 5.454683146807852e-18
+          }
+        },
+        {
+          "t": 1.2333333333333334,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 1.2333333333333334,
+          "source_frame_ts": 1.2233333333333334,
+          "positions": {
+            "l_shoulder_pitch": 0.40516349447240485,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.5999859692349805,
+            "l_elbow": 6.875440351461047e-18
+          }
+        },
+        {
+          "t": 1.2666666666666666,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": -1e-16
+          },
+          "timestamp": 1.2666666666666666,
+          "source_frame_ts": 1.2566666666666666,
+          "positions": {
+            "l_shoulder_pitch": 0.3547558910247479,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.49998596923498084,
+            "l_elbow": 6.3021062316311444e-18
+          }
+        },
+        {
+          "t": 1.3,
+          "raw": {
+            "l_shoulder_pitch": -0.19999999999999998,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": -0.6,
+            "l_elbow": 1e-16
+          },
+          "timestamp": 1.3,
+          "source_frame_ts": 1.29,
+          "positions": {
+            "l_shoulder_pitch": 0.3043384997024622,
+            "l_shoulder_roll": 0.1,
+            "l_shoulder_yaw": 0.39998596923498053,
+            "l_elbow": 7.903139692258477e-18
+          }
+        }
+      ]
     }
   ]
 }

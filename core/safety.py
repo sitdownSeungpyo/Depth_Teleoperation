@@ -262,6 +262,13 @@ class SafetyLayer:
                 "armed": self._armed,
             }
 
+    def sent_pose(self) -> dict[str, float]:
+        """Read-only copy of the accumulated pose last sent to the publisher
+        (every joint ever sent, latest value) — where the robot was commanded
+        to be. {} before the first send."""
+        with self._lock:
+            return dict(self._sent_pose)
+
     def trigger_estop(self, reason: str = "manual") -> None:
         """Latch E-stop: output holds the last sent pose from now on.
 

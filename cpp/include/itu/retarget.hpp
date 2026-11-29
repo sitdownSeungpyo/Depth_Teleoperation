@@ -48,20 +48,24 @@ struct Calibration {
 // Map one operator arm onto the model's arm joints (radians), exactly: FK of
 // the result reproduces the upper-arm / forearm (and palm-across) directions in
 // the torso frame. decouple_pitch_elbow is accepted and ignored (config compat).
-// prev (optional): the previous command (e.g. the last filtered one) — the
-// decomposition is then continuous with it (shoulder branch + representative +
-// singularity blends); nullptr = canonical stateless solution. Mirrors Python.
+// prev (optional): the previous raw output — the decomposition is then
+// continuous with it (shoulder branch + representative + singularity blends);
+// nullptr = canonical stateless solution. limits (optional): {joint: (lo, hi)}
+// output soft limits; the shoulder branch is chosen inside them when possible.
+// The elbow output is clamped >= 0. Mirrors Python.
 // A missing arm keypoint throws SingularConfigurationError (arm unusable).
+using JointRangeMap = std::map<std::string, std::pair<double, double>>;
 JointMap retarget_arm(const AlignedFrame& aligned, Side side, const RobotGeometry& robot,
                       const Calibration& calibration, bool decouple_pitch_elbow = false,
-                      const JointMap* prev = nullptr);
+                      const JointMap* prev = nullptr, const JointRangeMap* limits = nullptr);
 
 // Both arms + torso yaw / head pitch (model sign x forward lean), with
 // neck_yaw = 0; unmeasured joints (failed arm, no hand) are omitted, never 0.
 JointMap retarget_full_upper_body(const AlignedFrame& aligned, const RobotGeometry& robot,
                                   const Calibration& calibration,
                                   bool decouple_pitch_elbow = false,
-                                  const JointMap* prev = nullptr);
+                                  const JointMap* prev = nullptr,
+                                  const JointRangeMap* limits = nullptr);
 
 double estimate_arm_length(const KeypointMap& keypoints);
 

@@ -351,7 +351,7 @@ TEST(FaultSafety, StaleResultsRampThenEstop) {
 
 // (a) Recovery before 3 s: results become fresh again 1.5 s after they went
 // stale (ramp active) -> automatic resume, no E-stop; the return from the ramp
-// pose to the tracked pose is slew-limited (the limiter is binding).
+// pose to the tracked pose starts from the sent pose and is slew-limited.
 TEST(FaultSafety, StaleRecoveryBeforeEstopResumesSlewLimited) {
   SimIpcSource::Config sc;
   sc.latency = [](double c) { return (c >= 3.0 && c < 4.5) ? 0.250 : 0.020; };
@@ -385,10 +385,12 @@ TEST(FaultSafety, StaleRecoveryBeforeEstopResumesSlewLimited) {
   for (const auto& c : hist)
     if (c.t < rec->t) before = c.command.positions;
   ASSERT_FALSE(before.empty());
-  // The tracked target is far from the ramp pose: a step there would exceed v*dt.
-  EXPECT_GT(max_abs_diff(rec->res.filtered->positions, before), h.v() * h.dt_cap());
-  const int binding = expect_slew_bounded(hist, h.v(), h.dt_cap());
-  EXPECT_GT(binding, 0) << "the slew limiter never bound the recovery";
+  // hw-safety F-B: after the D8 ramp the filter is reseeded from the pose
+  // actually sent, so the recovery frame's command starts there (within one
+  // velocity step) instead of jumping toward the tracked target; the return is
+  // velocity/acceleration limited and every sent step stays slew-bounded.
+  EXPECT_LE(max_abs_diff(rec->res.filtered->positions, before), h.v() * h.dt_cap());
+  expect_slew_bounded(hist, h.v(), h.dt_cap());
   // ... and output converges back onto the tracked command.
   const auto lastc = h.last_cmd_before(kInf);
   ASSERT_TRUE(lastc);

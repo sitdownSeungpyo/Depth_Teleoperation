@@ -143,6 +143,9 @@ class SafetyLayer {
     bool armed = false;                     // watchdog armed by update()/note_alive()
   };
   DebugState debug_state() const;
+  // Copy of the accumulated pose last sent to the publisher (every joint ever
+  // sent, latest value); empty before the first send (Python sent_pose()).
+  JointMap sent_pose() const;
 
  private:
   struct LossState {

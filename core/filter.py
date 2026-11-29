@@ -154,6 +154,13 @@ class JointLimiterConfig:
     # the 5x violation check and the per-step clamp. 0.15 s ~ 4-5 frames at 30 fps;
     # continuous joints (dt = one frame) are unaffected.
     max_dt_s: float = 0.15
+    # Arm (ARM_GROUPS) speed-up limit, rad/s^2; None = off. A joint's step may
+    # be at most (its previous velocity along the new step's direction, >= 0,
+    # + max_acceleration * dt) * dt: a released / reseeded / reversing arm
+    # accelerates from rest instead of stepping to the full velocity cap
+    # (hw-safety F-A: after an elbow-limit freeze the shoulder jumped straight
+    # to -3 rad/s). Stopping is not limited (no overshoot past the target).
+    max_acceleration: float | None = None
 
 
 _GROUP_OF = {j: i for i, g in enumerate(ARM_GROUPS) for j in g}
@@ -179,6 +186,8 @@ class FilterAndLimiter:
     # back it is velocity-checked/clamped against where it was last commanded
     # instead of passing through unclamped.
     _prev: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Per-joint velocity of the last output step (rad/s; 0 when held/reseeded).
+    _vel: dict[str, float] = field(default_factory=dict)
 
     def _filter_for(self, joint: str) -> OneEuroFilter:
         f = self._filters.get(joint)
@@ -195,6 +204,27 @@ class FilterAndLimiter:
         ):
             return target
         return u
+
+    def reseed(self, positions: dict[str, float], timestamp: float) -> None:
+        """Restart every given joint from ``positions`` (e.g. the pose actually
+        sent to the robot after a D8 ramp or an E-stop): reference = that value
+        at ``timestamp``, velocity 0, One-Euro state reset. The next command
+        moves from there (velocity + acceleration limited) instead of from the
+        pre-interruption filter state."""
+        for joint, value in positions.items():
+            if not math.isfinite(value):
+                continue
+            self._prev[joint] = (float(value), timestamp)
+            self._vel[joint] = 0.0
+            f = self._filters.get(joint)
+            if f is not None:
+                f.reset()
+        # Non-finite input after a reseed holds the reseeded pose.
+        self._last = JointCommand(
+            timestamp=timestamp,
+            positions={j: v for j, (v, _t) in self._prev.items()},
+            source_frame_ts=timestamp,
+        )
 
     def check_self_collision(self, _positions: dict[str, float]) -> bool:
         # Capsule check — to be implemented when robot geometry is wired up.
@@ -224,7 +254,7 @@ class FilterAndLimiter:
 
         out_positions: dict[str, float] = {}
         # Arm joints are limited as a unit (see ARM_GROUPS); collect their
-        # candidate steps first. joint -> (ref value, smoothed target, step cap,
+        # candidate steps first. joint -> (ref value, smoothed target, dt,
         # limits, violated)
         grouped: dict[str, tuple[float, float, float, JointLimits, bool]] = {}
         for joint, target in raw_positions.items():
@@ -247,7 +277,7 @@ class FilterAndLimiter:
                 ):
                     log.warning("velocity violation on %s, holding that joint", joint)
                     if in_group:
-                        grouped[joint] = (ref[0], ref[0], 0.0, limits, True)
+                        grouped[joint] = (ref[0], ref[0], dt, limits, True)
                     else:
                         out_positions[joint] = ref[0]
                     continue
@@ -255,7 +285,7 @@ class FilterAndLimiter:
             smoothed = self._filter_for(joint).update(target, timestamp)
 
             if in_group and ref is not None and limits is not None:
-                grouped[joint] = (ref[0], smoothed, limits.max_velocity * dt, limits, False)
+                grouped[joint] = (ref[0], smoothed, dt, limits, False)
                 continue
             if limits is not None:
                 # Per-step velocity clamp.
@@ -267,36 +297,42 @@ class FilterAndLimiter:
 
             out_positions[joint] = smoothed
 
-        # Coordinated arm limiting: every joint of an arm moves the same fraction
-        # s of its step toward its target, s = the largest value for which no
-        # joint of the arm exceeds its step cap (max_velocity * dt) or soft
-        # limit; a velocity violation gives s = 0 (the arm holds). Clamping the
-        # joints independently instead changed the arm's configuration (e.g.
-        # pitch stuck at its limit while yaw kept turning -> forearm 176° off).
-        # Each joint's step stays <= its own cap.
+        # Coordinated arm limiting. Each joint's target is first clamped to its
+        # soft range (a joint at its limit -- e.g. a straight elbow at 0 -- just
+        # stays there; it must not freeze the arm, and the result must not
+        # depend on whether a target lands at -1e-17 or +1e-17). Then every
+        # joint of the arm moves the same fraction s of its (clamped) step,
+        # s = min over the arm of cap / |step| (<= 1): the arm's configuration
+        # is interpolated instead of distorted by per-joint velocity clamping
+        # (pitch stalled while yaw kept turning -> forearm 176° off). Continuous
+        # in its inputs; a velocity violation gives s = 0 (the arm holds). Each
+        # joint's step stays <= its own cap (velocity, and the speed-up limit
+        # ``max_acceleration``).
+        acc = self.limiter.max_acceleration
         for group in ARM_GROUPS:
             members = [j for j in group if j in grouped]
             if not members:
                 continue
             s = 1.0
+            steps: dict[str, float] = {}
             for j in members:
-                ref_v, tgt, cap, lim, violated = grouped[j]
-                d = tgt - ref_v
+                ref_v, tgt, dt, lim, violated = grouped[j]
+                d = max(lim.soft_min, min(tgt, lim.soft_max)) - ref_v
+                steps[j] = d
                 if violated:
                     s = 0.0
                     continue
+                cap = lim.max_velocity * dt
+                if acc is not None and d != 0.0:
+                    v_along = max(0.0, math.copysign(1.0, d) * self._vel.get(j, 0.0))
+                    cap = min(cap, (v_along + acc * dt) * dt)
                 if abs(d) > cap:
                     s = min(s, cap / abs(d))
-                if lim.soft_min <= ref_v <= lim.soft_max:
-                    if ref_v + d > lim.soft_max:
-                        s = min(s, (lim.soft_max - ref_v) / d)
-                    elif ref_v + d < lim.soft_min:
-                        s = min(s, (lim.soft_min - ref_v) / d)
-            s = max(0.0, s)
             for j in members:
-                ref_v, tgt, _cap, lim, _violated = grouped[j]
-                v = ref_v + s * (tgt - ref_v)
-                out_positions[j] = max(lim.soft_min, min(v, lim.soft_max))
+                ref_v, _tgt, dt, lim, _violated = grouped[j]
+                v = max(lim.soft_min, min(ref_v + s * steps[j], lim.soft_max))
+                out_positions[j] = v
+                self._vel[j] = (v - ref_v) / dt
 
         for joint, value in out_positions.items():
             self._prev[joint] = (value, timestamp)
@@ -310,6 +346,7 @@ class FilterAndLimiter:
         for joint, (value, _t) in prev.items():
             if joint not in positions:
                 positions[joint] = value
+                self._vel[joint] = 0.0  # held
         cmd = JointCommand(
             timestamp=timestamp,
             positions=positions,

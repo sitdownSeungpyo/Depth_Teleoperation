@@ -42,11 +42,15 @@ class SpySafety : public SafetyCalls {
   void trigger_estop(const std::string& reason) override {
     calls.push_back("trigger_estop:" + reason);
   }
+  SafetyLayer::DebugState debug_state() const override { return state; }
+  JointMap sent_pose() const override { return sent; }
   void clear() {
     calls.clear();
     updates.clear();
     confs.clear();
   }
+  SafetyLayer::DebugState state;
+  JointMap sent;
   std::vector<std::string> calls;
   std::vector<JointCommand> updates;
   std::vector<double> confs;
@@ -376,6 +380,8 @@ TEST(ControlPipelineConfig, FromYamlMirrorsTeleopStepBuilders) {
   const ControlPipelineConfig u = ControlPipelineConfig::from_yaml(ubp);
   EXPECT_EQ(u.keypoint_smoother.min_cutoff, 1.5);
   EXPECT_EQ(u.keypoint_smoother.beta, 0.03);
+  ASSERT_TRUE(u.limiter.max_acceleration);
+  EXPECT_EQ(*u.limiter.max_acceleration, 30.0);
   EXPECT_EQ(u.output_gain.at("r_elbow"), 1.0);  // was 3.0 (HMR2-only compensation, retired)
   EXPECT_EQ(u.robot.kinematics, "ubp");
   EXPECT_EQ(u.limiter.velocity_violation_factor, 50.0);
@@ -530,4 +536,33 @@ TEST(ReplayRunner, FrameTimingCollectedPerFrame) {
   const auto rs = run_fixture(kRepo + "/tests/fixtures/arm_circle.jsonl", opt);
   EXPECT_EQ(step_s.size(), rs.size());  // arm_circle has frames only
   for (double s : step_s) EXPECT_GE(s, 0.0);
+}
+
+// hw-safety F-B: after a D8 ramp / E-stop the filter restarts from the pose
+// actually SENT (one normal step from it), not from its pre-interruption state;
+// while E-stopped nothing is reseeded (resync on the first frame after reset).
+TEST(ControlPipeline, ResyncAfterRampOrEstopReseedsFromSentPose) {
+  Fixture fx;
+  const auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames, 32);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  JointMap sent = last.filtered->positions;
+  sent["r_shoulder_pitch"] += 1.0;  // the robot was ramped elsewhere
+  fx.spy.sent = sent;
+  fx.spy.state.estopped = true;
+  const StepResult during = fx.pipe.on_frame(frames[32], frames[32].timestamp, std::nullopt);
+  ASSERT_EQ(during.stage, Stage::Cmd);
+  // E-stopped: no reseed yet -> still tracks from the filter's own reference.
+  EXPECT_LT(std::abs(during.filtered->positions.at("r_shoulder_pitch") -
+                     last.filtered->positions.at("r_shoulder_pitch")),
+            0.5);
+  fx.spy.state.estopped = false;  // reset
+  const StepResult after = fx.pipe.on_frame(frames[33], frames[33].timestamp, std::nullopt);
+  ASSERT_EQ(after.stage, Stage::Cmd);
+  const double cap = fx.cfg.limiter.limits.at("r_shoulder_pitch").max_velocity * fx.cfg.cycle_dt;
+  EXPECT_LE(std::abs(after.filtered->positions.at("r_shoulder_pitch") - sent.at("r_shoulder_pitch")),
+            cap + 1e-9);
+  EXPECT_GT(std::abs(after.filtered->positions.at("r_shoulder_pitch") -
+                     last.filtered->positions.at("r_shoulder_pitch")),
+            1.0 - cap - 1e-9);
 }

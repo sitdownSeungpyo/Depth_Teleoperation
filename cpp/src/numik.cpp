@@ -120,7 +120,7 @@ JointMap ArmPositionIK::solve(mjData* data, const Eigen::Vector3d& elbow_target,
     bool shoulder_at_limit = false;
     for (int k = 0; k + 1 < n; ++k)
       shoulder_at_limit = shoulder_at_limit || q_now[k] <= lo_[k] || q_now[k] >= hi_[k];
-    if (!nudged && err.head<3>().norm() > pos_tol_ && !shoulder_at_limit) {
+    if (!nudged && err.head<3>().norm() > std::max(pos_tol_, kStallErr) && !shoulder_at_limit) {
       // Projected elbow-task gradient (components pushing into an active limit
       // dropped). ~0 away from the target = upper arm stuck (e.g. hanging at
       // q = 0, straight forward/back target): nudge every joint once.

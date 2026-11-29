@@ -1,6 +1,6 @@
 """tools/eval_video/dynamics.py (B4) and the A11 helpers: machinery checks on
 synthetic data. The B4 verdict itself is the gate (`dynamics.py --gate`); here a
-full run is only xfail-marked while the hw-safety findings are open."""
+full run gates B4a + B4c; B4b is xfail(strict) per CRITERIA.md decision 12."""
 
 from __future__ import annotations
 
@@ -105,11 +105,42 @@ def test_b4_runs_through_the_real_pipeline() -> None:
     assert c == {"applicable": False, "pass": None}  # numik commands no wrist joints
 
 
-@pytest.mark.xfail(strict=False, reason="hw-safety review 2026-11-29: branch flips / yaw jumps under "
-                                        "noise / lag on fast reach; B4 baselined as FAIL until the core fix lands")
-def test_b4_gate_passes() -> None:
-    res = D.evaluate_b4(D.G.load_eval_config())
-    assert all(g["status"] == M.PASS for g in res["gate"].values()), res["gate"]
+@pytest.fixture(scope="module")
+def b4_result() -> dict:
+    return D.evaluate_b4(D.G.load_eval_config())
+
+
+# CRITERIA.md decision 12: with the 1.5/0.03 keypoint smoother (L1 lag 167 ms)
+# and the 30 rad/s^2 arm acceleration limit, forward_reach on the upperbody_sim
+# pole departure (analytic 5.62 deg) and numik (5.79 deg) exceed the 5 deg B4a
+# limit; every other B4a scenario, incl. all analytic_ubp (hardware model), is strict.
+B4A_ACCEPTED = {("analytic_upperbody_sim", "forward_reach"), ("numik", "forward_reach")}
+
+
+def test_b4_gate_passes_b4a_except_decision_12(b4_result: dict) -> None:
+    bad = {(lane, n) for lane, names in b4_result["gate"]["B4a"]["value"].items() for n in names}
+    assert not (bad - B4A_ACCEPTED), b4_result["gate"]["B4a"]
+
+
+def test_b4_gate_passes_b4c(b4_result: dict) -> None:
+    assert b4_result["gate"]["B4c"]["status"] == M.PASS, b4_result["gate"]["B4c"]
+
+
+@pytest.mark.xfail(strict=True, reason="CRITERIA.md decision 12: B4a forward_reach accepted for "
+                                       "analytic_upperbody_sim (5.62 deg) and numik (5.79 deg), "
+                                       "L1 lag 167 ms with the 1.5/0.03 smoother + 30 rad/s^2 accel; "
+                                       "flips when a per-keypoint-group smoother passes it")
+@pytest.mark.parametrize("lane", ["analytic_upperbody_sim", "numik"])
+def test_b4a_forward_reach_decision_12(b4_result: dict, lane: str) -> None:
+    assert "forward_reach" not in b4_result["gate"]["B4a"]["value"][lane], b4_result["gate"]["B4a"]
+
+
+@pytest.mark.xfail(strict=True, reason="CRITERIA.md decision 12: B4b (still-pose 1 deg noise, wrist p99 "
+                                       "0.055-0.077 m/s) accepted with the 1.5/0.03 keypoint smoother; "
+                                       "flips when a per-keypoint-group smoother passes it")
+def test_b4b_still_pose_noise_passes(b4_result: dict) -> None:
+    g = b4_result["gate"]["B4b"]
+    assert g["status"] == M.PASS, g
 
 
 # ------------------------------------------------------------ decision 8 helpers

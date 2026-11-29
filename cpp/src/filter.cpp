@@ -122,7 +122,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
   JointMap out_positions;
   // Arm joints are limited as a unit (arm_groups()). joint -> candidate step.
   struct Grouped {
-    double ref, target, cap;
+    double ref, target, dt;
     const JointLimits* limits;
     bool violated;
   };
@@ -155,7 +155,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
         if (velocity_warned_.insert(joint).second)
           log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
         if (in_group)
-          grouped[joint] = {pit->second.first, pit->second.first, 0.0, limits, true};
+          grouped[joint] = {pit->second.first, pit->second.first, dt, limits, true};
         else
           out_positions[joint] = pit->second.first;
         continue;
@@ -166,7 +166,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     double smoothed = filter_for(joint).update(target, timestamp);
 
     if (in_group) {
-      grouped[joint] = {pit->second.first, smoothed, limits->max_velocity * dt, limits, false};
+      grouped[joint] = {pit->second.first, smoothed, dt, limits, false};
       continue;
     }
     if (limits != nullptr) {
@@ -180,48 +180,71 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     out_positions[joint] = smoothed;
   }
 
-  // Coordinated arm limiting (Python FilterAndLimiter.__call__): every joint of
-  // an arm moves the same fraction s of its step, the largest s for which no
-  // joint exceeds its step cap or soft limit; a velocity violation -> s = 0.
+  // Coordinated arm limiting (Python FilterAndLimiter.__call__): targets clamped
+  // to the soft range first, then every joint of an arm moves the same fraction
+  // s = min(cap / |clamped step|) <= 1 of its clamped step; continuous in the
+  // inputs; a velocity violation -> s = 0; per-joint cap also bounded by the
+  // speed-up limit max_acceleration.
+  const std::optional<double>& acc = limiter_.max_acceleration;
   for (const auto& group : arm_groups()) {
     std::vector<const std::string*> members;
     for (const auto& j : group)
       if (grouped.count(j)) members.push_back(&j);
     if (members.empty()) continue;
     double s = 1.0;
+    std::map<std::string, double> steps;
     for (const std::string* j : members) {
       const Grouped& g = grouped.at(*j);
-      const double d = g.target - g.ref;
+      const double d = std::max(g.limits->soft_min, std::min(g.target, g.limits->soft_max)) - g.ref;
+      steps[*j] = d;
       if (g.violated) {
         s = 0.0;
         continue;
       }
-      if (std::abs(d) > g.cap) s = std::min(s, g.cap / std::abs(d));
-      if (g.limits->soft_min <= g.ref && g.ref <= g.limits->soft_max) {
-        if (g.ref + d > g.limits->soft_max)
-          s = std::min(s, (g.limits->soft_max - g.ref) / d);
-        else if (g.ref + d < g.limits->soft_min)
-          s = std::min(s, (g.limits->soft_min - g.ref) / d);
+      double cap = g.limits->max_velocity * g.dt;
+      if (acc && d != 0.0) {
+        const auto vit = vel_.find(*j);
+        const double vprev = vit == vel_.end() ? 0.0 : vit->second;
+        const double v_along = std::max(0.0, std::copysign(1.0, d) * vprev);
+        cap = std::min(cap, (v_along + *acc * g.dt) * g.dt);
       }
+      if (std::abs(d) > cap) s = std::min(s, cap / std::abs(d));
     }
-    s = std::max(0.0, s);
     for (const std::string* j : members) {
       const Grouped& g = grouped.at(*j);
-      const double v = g.ref + s * (g.target - g.ref);
-      out_positions[*j] = std::max(g.limits->soft_min, std::min(v, g.limits->soft_max));
+      const double v =
+          std::max(g.limits->soft_min, std::min(g.ref + s * steps.at(*j), g.limits->soft_max));
+      out_positions[*j] = v;
+      vel_[*j] = (v - g.ref) / g.dt;
     }
   }
 
   for (const auto& [joint, value] : out_positions) prev_[joint] = {value, timestamp};
   // Joints output before but absent from this input are HELD at their last
   // output (reference timestamp not refreshed) — never dropped, never 0.
-  for (const auto& [joint, ref] : prev_) out_positions.emplace(joint, ref.first);
+  for (const auto& [joint, ref] : prev_)
+    if (out_positions.emplace(joint, ref.first).second) vel_[joint] = 0.0;  // held
   JointCommand cmd;
   cmd.timestamp = timestamp;
   cmd.positions = std::move(out_positions);
   cmd.source_frame_ts = source_frame_ts;
   last_ = cmd;
   return cmd;
+}
+
+void FilterAndLimiter::reseed(const JointMap& positions, double timestamp) {
+  for (const auto& [joint, value] : positions) {
+    if (!std::isfinite(value)) continue;
+    prev_[joint] = {value, timestamp};
+    vel_[joint] = 0.0;
+    if (auto it = filters_.find(joint); it != filters_.end()) it->second.reset();
+  }
+  // Non-finite input after a reseed holds the reseeded pose.
+  JointCommand held;
+  held.timestamp = timestamp;
+  held.source_frame_ts = timestamp;
+  for (const auto& [joint, ref] : prev_) held.positions[joint] = ref.first;
+  last_ = std::move(held);
 }
 
 JointLimiterConfig default_limits_from_mechanical(

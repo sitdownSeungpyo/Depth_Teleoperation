@@ -57,7 +57,7 @@ import math
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Literal, Mapping
+from typing import Callable, Iterable, Literal, Mapping
 
 import numpy as np
 from numpy.typing import NDArray
@@ -89,7 +89,8 @@ class Calibration:
 
     ``rest_offsets`` map joint name → angle (rad). Subtracted from retargeter output
     so the operator's natural rest pose maps to the robot's zero pose (auto-captured
-    for elbow / wrist pitch only, see :class:`CalibrationCollector`).
+    for REST_OFFSET_JOINTS = elbow / wrist pitch / wrist yaw only, each when
+    well-conditioned, see :class:`CalibrationCollector`).
     """
 
     operator_arm_length: float
@@ -230,8 +231,15 @@ SINGULAR_EPS = 1e-9  # |component| below which a free angle is not observable at
 # hold sits above typical keypoint direction noise (1-2°), so noise near the
 # singularity can neither swing the angle (it jumped ±180° per frame) nor make
 # it random-walk. Direction error inside: upper arm / forearm <= ~2 n.
-SHOULDER_CONE = (0.05, 0.12)  # |u ⊥ pitch axis|: held within ~2.9°, exact beyond ~6.9°
+SHOULDER_CONE = (0.02, 0.05)  # |u ⊥ pitch axis|: held within ~1.1°, exact beyond ~2.9°
 ELBOW_CONE = (0.05, 0.12)  # |u x f|: yaw held below ~2.9° flex, exact beyond ~6.9°
+# Straight-arm yaw reference: inside ELBOW_CONE the yaw is held at the value
+# that puts the elbow axis along u x YAW_REF_DIR (YAW_REF_DIR = forward + up in
+# T: the plane a relaxed elbow flexes in, so a bend that starts does not need a
+# fast yaw swing), falling back to the previous yaw where that reference is
+# ill-defined (|u x YAW_REF_DIR| < YAW_REF_CONE, arm within ~17° of it).
+YAW_REF_DIR = np.array([0.0, 1.0, 1.0]) / math.sqrt(2.0)
+YAW_REF_CONE = 0.3
 # A representative chosen near the previous command may not leave
 # [-π - REP_MARGIN, π + REP_MARGIN] (no multi-turn drift; the canonical wrap is
 # used instead).
@@ -318,7 +326,8 @@ def _shoulder_branches(
     above horizontal with roll > 90° instead of pitch ±180°). Inside
     SHOULDER_CONE the pitch of each branch is blended toward
     ``prev_pitch`` (at the pole both branches coincide, so the choice between
-    them stays continuous); roll is exact."""
+    them stays continuous) and the roll is then re-solved for that pitch (the
+    roll that brings the upper arm closest to u; exact when the pitch is)."""
     a1 = _vec(chain.pitch)
     a2 = _vec(chain.roll)
     d0 = _REST_DIR
@@ -339,7 +348,24 @@ def _shoulder_branches(
     w = _cone_weight(n, SHOULDER_CONE)
     p1 = _blend(exact, prev_pitch, w)
     p2 = _blend(None if exact is None else exact + math.pi, prev_pitch, w)
+    if w < 1.0:
+        roll = _roll_for_pitch(u, chain, p1, roll)
+        roll2 = _roll_for_pitch(u, chain, p2, roll2)
     return [(p1, roll), (p2, roll2)], n
+
+
+def _nonneg(x: float) -> float:
+    return 0.0 if x < 0.0 else x
+
+
+def _roll_for_pitch(u: NDArray[np.float64], chain: ArmChain, pitch: float, fallback: float) -> float:
+    """Roll whose upper arm Rot(a1, pitch) Rot(a2, roll) d0 is closest to u."""
+    a2 = _vec(chain.roll)
+    v = _rot(_vec(chain.pitch), pitch).T @ u
+    v_perp = v - float(np.dot(v, a2)) * a2
+    if float(np.linalg.norm(v_perp)) < SINGULAR_EPS:
+        return fallback
+    return _signed_angle(_REST_DIR, v_perp, a2)
 
 
 def _on_canonical_branch(chain: ArmChain, roll: float) -> bool:
@@ -356,6 +382,7 @@ def _arm_angles(
     f: NDArray[np.float64],
     chain: ArmChain,
     prev: tuple[float, float, float] | None = None,
+    violation: Callable[[tuple[float, float, float]], float] | None = None,
 ) -> tuple[float, float, float, float, NDArray[np.float64]]:
     """(pitch, roll, shoulder_yaw, elbow, forearm frame) for unit u, f.
 
@@ -364,32 +391,54 @@ def _arm_angles(
     keeps a BRANCH_HYSTERESIS bonus), the representative of each angle nearest
     to it (no ±2π jumps), and is the target of the singularity blends (pitch in
     SHOULDER_CONE, yaw in ELBOW_CONE). Without it: canonical
-    branch B1 and wraps, blends toward 0 (deterministic, stateless)."""
+    branch B1 and wraps, blends toward 0 (deterministic, stateless).
+
+    ``violation`` (pitch, roll, yaw) -> rad outside the joint soft limits
+    (0 = inside): a branch outside the limits is replaced by the other one
+    when that one violates less (hw-safety F-B: a branch the limiter can never
+    reach froze the arm at the limit); when both violate, the smaller
+    violation wins and a warning is logged."""
     pp, pr, py = prev if prev is not None else (0.0, 0.0, 0.0)
-    flex = _safe_arccos(float(np.dot(u, f)))
-    e = np.cross(u, f)
-    n_e = float(np.linalg.norm(e))
-    w_e = _cone_weight(n_e, ELBOW_CONE)
     cands = []
+    flexes = []
     branches, n_s = _shoulder_branches(u, chain, pp)
     for pitch, roll in branches:
         r12 = _rot(_vec(chain.pitch), pitch) @ _rot(_vec(chain.roll), roll)
         yaw_axis = r12 @ _vec(chain.yaw)
         e0 = r12 @ _vec(chain.elbow)
+        # Elbow + yaw from the MODEL's upper arm (r12 d0, = u outside the
+        # shoulder cone): the forearm stays FK-exact even while the pitch is
+        # held near the pole (only the upper arm carries the bounded error).
+        um = r12 @ _REST_DIR
+        flex = _safe_arccos(float(np.dot(um, f)))
+        e = np.cross(um, f)
+        n_e = float(np.linalg.norm(e))
         exact = None if n_e < SINGULAR_EPS else _signed_angle(e0, e, yaw_axis)
-        yaw = _blend(exact, py, w_e)
+        e_ref = np.cross(um, YAW_REF_DIR)
+        m = float(np.linalg.norm(e_ref))
+        ref = None if m < SINGULAR_EPS else _signed_angle(e0, e_ref, yaw_axis)
+        hold = _blend(ref, py, _smoothstep(m / YAW_REF_CONE))
+        yaw = _blend(exact, hold, _cone_weight(n_e, ELBOW_CONE))
+        flexes.append(flex)
         if prev is None:
             cands.append((_wrap_from(pitch, chain.pitch_lo), _wrap_pi(roll), _wrap_pi(yaw)))
         else:
             cands.append((_near(pitch, pp, chain.pitch_lo), _near(roll, pr), _near(yaw, py)))
-    best = cands[0]
+    pick = 0
     if prev is not None:
         dist = [abs(c[0] - pp) + abs(c[1] - pr) + abs(c[2] - py) for c in cands]
         on = 0 if _on_canonical_branch(chain, pr) else 1
         other = 1 - on
         switch = n_s < BRANCH_SWITCH_CONE and dist[other] < dist[on] - BRANCH_HYSTERESIS
-        best = cands[other] if switch else cands[on]
-    pitch, roll, yaw = best
+        pick = other if switch else on
+    if violation is not None:
+        v = [violation(c) for c in cands]
+        if v[pick] > 0.0 and v[1 - pick] < v[pick]:
+            pick = 1 - pick
+        if v[pick] > 0.0:
+            log.warning("no shoulder branch inside the soft limits (%.3f rad outside)", v[pick])
+    pitch, roll, yaw = cands[pick]
+    flex = flexes[pick]
     r_fore = (
         _rot(_vec(chain.pitch), pitch)
         @ _rot(_vec(chain.roll), roll)
@@ -429,8 +478,14 @@ def retarget_arm(
     calibration: Calibration,
     decouple_pitch_elbow: bool = False,
     prev: Mapping[str, float] | None = None,
+    limits: Mapping[str, tuple[float, float]] | None = None,
 ) -> dict[str, float]:
     """Map one operator arm onto the model's arm joints (radians), exactly.
+
+    ``limits``: {joint: (lo, hi)} soft limits of the OUTPUT values (rest offsets
+    applied): the shoulder branch is chosen inside them when possible (see
+    :func:`_arm_angles`). The elbow output is clamped >= 0 (no hyperextension
+    from a rest offset larger than the measured flexion).
 
     ``prev``: the previous command ({joint: angle}, e.g. the last filtered
     command). When it holds this arm's pitch/roll/yaw the decomposition is
@@ -469,7 +524,7 @@ def retarget_arm(
 
     prefix = "r" if side == "right" else "l"
     # Subtract rest-pose offsets so the operator's natural rest maps to the
-    # robot's zero (auto-captured for elbow / wrist pitch only; config may set
+    # robot's zero (auto-captured for elbow / wrist pitch / wrist yaw only; config may set
     # any joint).
     offsets = calibration.rest_offsets
     names = [f"{prefix}_shoulder_{j}" for j in ("pitch", "roll", "yaw")]
@@ -477,8 +532,6 @@ def retarget_arm(
     if prev is not None and all(nm in prev and math.isfinite(prev[nm]) for nm in names):
         pp, pr, py = (float(prev[nm]) + offsets.get(nm, 0.0) for nm in names)
         prev_raw = (pp, pr, py)
-
-    pitch, roll, sh_yaw, flex, r_fore = _arm_angles(u, f, chain, prev_raw)
 
     def _out(name: str, raw: float, lo: float = -math.pi) -> float:
         return _wrap_from(raw - offsets.get(name, 0.0), lo)
@@ -488,10 +541,27 @@ def retarget_arm(
             return _out(name, raw, lo)
         return raw - offsets.get(name, 0.0)  # representative already chosen near prev
 
+    violation = None
+    if limits:
+        los = (chain.pitch_lo, -math.pi, -math.pi)
+
+        def violation(c: tuple[float, float, float]) -> float:
+            total = 0.0
+            for nm, raw, lo in zip(names, c, los):
+                lim = limits.get(nm)
+                if lim is not None:
+                    v = _shoulder_out(nm, raw, lo)
+                    total += max(0.0, lim[0] - v, v - lim[1])
+            return total
+
+    pitch, roll, sh_yaw, flex, r_fore = _arm_angles(u, f, chain, prev_raw, violation)
+
     out = {
         f"{prefix}_shoulder_pitch": _shoulder_out(names[0], pitch, chain.pitch_lo),
         f"{prefix}_shoulder_roll": _shoulder_out(names[1], roll, -math.pi),
-        f"{prefix}_elbow": _out(f"{prefix}_elbow", flex),
+        # >= 0 after the rest offset; NaN propagates (a NaN arm must reach the
+        # nan_hold rule, not become a finite elbow 0).
+        f"{prefix}_elbow": _nonneg(_out(f"{prefix}_elbow", flex)),
         f"{prefix}_shoulder_yaw": _shoulder_out(names[2], sh_yaw, -math.pi),
     }
 
@@ -524,6 +594,7 @@ def retarget_full_upper_body(
     calibration: Calibration,
     decouple_pitch_elbow: bool = False,
     prev: Mapping[str, float] | None = None,
+    limits: Mapping[str, tuple[float, float]] | None = None,
 ) -> dict[str, float]:
     """Run :func:`retarget_arm` for both arms and append torso yaw / head pitch.
 
@@ -542,7 +613,7 @@ def retarget_full_upper_body(
         try:
             out.update(retarget_arm(
                 aligned, side, robot, calibration,
-                decouple_pitch_elbow=decouple_pitch_elbow, prev=prev,
+                decouple_pitch_elbow=decouple_pitch_elbow, prev=prev, limits=limits,
             ))
         except SingularConfigurationError as exc:
             log.debug("skipping %s arm: %s", side, exc)
@@ -603,7 +674,7 @@ class CalibrationCollector:
         # operator bias (REST_OFFSET_JOINTS: elbow carry angle, wrist flexion),
         # each only when well-conditioned: measured in >= half of the buffered
         # frames with circular std <= REST_OFFSET_MAX_STD. Shoulder pitch/roll/
-        # yaw and wrist yaw are NOT auto-offset: with the arm hanging they are
+        # yaw are NOT auto-offset: with the arm hanging they are
         # gimbal-locked / unobservable (the old auto offsets captured noise
         # azimuth, e.g. r_shoulder_pitch -96..+139 deg).
         temp = Calibration(operator_arm_length=cal.operator_arm_length)

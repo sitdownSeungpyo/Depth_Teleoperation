@@ -41,6 +41,12 @@ class SpySafety:
     def trigger_estop(self, reason: str = "manual") -> None:
         self.calls.append(("trigger_estop", reason))
 
+    def debug_state(self) -> dict[str, Any]:  # TeleopStep's interruption check
+        return {"estopped": False, "ramping": False, "loss_started_at": None, "armed": True}
+
+    def sent_pose(self) -> dict[str, float]:
+        return {}
+
 
 @pytest.fixture
 def cfg() -> dict[str, Any]:

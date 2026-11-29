@@ -38,7 +38,7 @@ def _load_config(path: Path) -> dict[str, Any]:
     return load_config(path)
 
 
-def _build_publisher(cfg: dict[str, Any], publisher_kind: str) -> Any:
+def _build_publisher(cfg: dict[str, Any], publisher_kind: str, dxl_jog: str | None = None) -> Any:
     pub_cfg = cfg.get("publisher", {})
     rate_hz = int(pub_cfg.get("rate_hz", 100))
     if publisher_kind == "mock":
@@ -80,13 +80,23 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str) -> Any:
 
         dxl_cfg = pub_cfg.get("dynamixel", {})
         jd_cfg = dxl_cfg.get("joint_directions") or {}
+        servos = build_servos_from_config(dxl_cfg["servos"])
+        # D8 ramp / E-stop safe pose must cover every servo (hw-safety F-D).
+        uncovered = sorted(set(servos) - set((cfg.get("safety") or {}).get("safe_pose") or {}))
+        if uncovered:
+            raise ValueError("safety.safe_pose is missing dynamixel servo joint(s): "
+                             + ", ".join(uncovered))
         return DynamixelPublisher(
             port=str(dxl_cfg["port"]),
             baud=int(dxl_cfg.get("baud", 1_000_000)),
-            servos=build_servos_from_config(dxl_cfg["servos"]),
+            servos=servos,
             rate_hz=rate_hz,
             directions=build_directions_from_config(jd_cfg.get("joints")),
             directions_validated=bool(jd_cfg.get("validated", False)),
+            mechanical_limits={j: (float(lo), float(hi)) for j, (lo, hi)
+                               in (cfg.get("filter") or {}).get("mechanical_limits", {}).items()},
+            mode="jog" if dxl_jog else "teleop",
+            jog_joint=dxl_jog,
         )
     raise ValueError(f"unknown publisher: {publisher_kind}")
 
@@ -264,6 +274,7 @@ def run(
     replay: Path | None = None,
     duration_s: float | None = None,
     require_deadman: bool = False,
+    dxl_jog: str | None = None,
 ) -> dict[str, float]:
     cfg = _load_config(config_path)
     main_cfg = cfg.get("main", {})
@@ -273,7 +284,9 @@ def run(
     p95_budget = float(main_cfg.get("latency_p95_budget_s", 0.1))
 
     tracker = _build_tracker(cfg, tracker_kind, replay)
-    publisher = _build_publisher(cfg, publisher_kind)
+    if dxl_jog is not None and publisher_kind != "dynamixel":
+        raise ValueError("--dxl-jog requires --publisher dynamixel")
+    publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
     safety, hotkey, reset_key = _build_safety(
         cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
     )
@@ -446,6 +459,13 @@ def main() -> None:
         action="store_true",
         help="require dead-man hotkey to be held for commands to flow (default: off)",
     )
+    parser.add_argument(
+        "--dxl-jog",
+        default=None,
+        metavar="JOINT",
+        help="dynamixel bench jog mode: only JOINT moves, within +-0.2 rad at <= 0.3 rad/s "
+             "(the only mode allowed with joint_directions.validated: false)",
+    )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -456,6 +476,7 @@ def main() -> None:
         replay=args.replay,
         duration_s=args.duration,
         require_deadman=args.deadman,
+        dxl_jog=args.dxl_jog,
     )
 
 
