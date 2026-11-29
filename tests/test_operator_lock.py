@@ -11,7 +11,7 @@ import numpy as np
 
 from tests.test_detect_2d_split import fake_mediapipe_module
 from tracker.body_backend import MediaPipeBodyBackend
-from tracker.operator_lock import Candidate, OperatorLock
+from tracker.operator_lock import Candidate, OperatorLock, appearance_distance, torso_appearance
 from tracker.rtmpose_body_backend import RTMPoseBodyBackend
 
 W, H = 640, 480
@@ -19,8 +19,15 @@ PARTS = {  # offsets from the torso centre (px) for a person of scale 1
     "shoulder": (60.0, -80.0), "elbow": (80.0, 0.0), "wrist": (70.0, 70.0), "hip": (40.0, 80.0)}
 
 
+def sig(color: int) -> np.ndarray:
+    """A clothing signature: one dominant bin (16 = 12 hue + 4 grey bins)."""
+    h = np.full(16, 0.02)
+    h[color] = 1.0
+    return h / h.sum()
+
+
 def person(cx: float, cy: float = 240.0, scale: float = 1.0, score: float = 0.9,
-           flip: bool = False, drop: tuple[str, ...] = ()) -> Candidate:
+           flip: bool = False, drop: tuple[str, ...] = (), color: int | None = 0) -> Candidate:
     kp, sc = {}, {}
     for part, (dx, dy) in PARTS.items():
         for side, sgn in (("right", -1.0), ("left", 1.0)):
@@ -28,7 +35,7 @@ def person(cx: float, cy: float = 240.0, scale: float = 1.0, score: float = 0.9,
             kp[name] = (cx + sgn * dx * scale, cy + dy * scale)
             sc[name] = 0.0 if name in drop else score
     kp["head"], sc["head"] = (cx, cy - 140 * scale), score
-    return Candidate(kp, sc)
+    return Candidate(kp, sc, None if color is None else sig(color))
 
 
 def test_acquires_largest_central_full_upper_body() -> None:
@@ -70,14 +77,97 @@ def test_bystander_crossing_is_ambiguous_never_a_switch() -> None:
     assert "ambiguous" in decisions and decisions[-1] == "track"
 
 
-def test_operator_leaves_reacquire_after_gap() -> None:
-    lock = OperatorLock(max_gap=5)
-    lock.select([person(320), person(560)], W)
-    out = [lock.select([person(560)], W) for _ in range(7)]
-    # bystander far outside the gate: 6 frames without an operator (> max_gap = 5)...
-    assert out[:6] == [None] * 6
-    # ...then the lock is released and the remaining person is acquired, flagged
-    assert out[6] == 0 and lock.reacquired
+def _enrolled_lock(color: int = 0, x: float = 320) -> OperatorLock:
+    lock = OperatorLock()
+    for _ in range(lock.enroll_frames + 5):
+        assert lock.select([person(x, color=color), person(560, color=5)], W) == 0
+    assert lock.counts["acquire"] == 1 and lock._sig is not None
+    return lock
+
+
+def test_first_acquisition_is_flagged() -> None:
+    lock = OperatorLock()
+    assert lock.select([person(320)], W) == 0 and lock.reacquired and lock.last_decision == "acquire"
+    assert lock.select([person(321)], W) == 0 and not lock.reacquired
+
+
+def test_bystander_while_operator_absent_is_never_acquired() -> None:
+    lock = _enrolled_lock()
+    # operator leaves; a bystander (other clothes) is in view -- at the side, then
+    # walking into the operator's spot, then standing exactly there, closer
+    seq = [person(560, color=5)] * 20 + [person(x, color=5) for x in range(560, 300, -20)] + \
+        [person(320, color=5)] * 20 + [person(320, scale=1.2, color=5)] * 10
+    out = [lock.select([c], W) for c in seq]
+    assert out == [None] * len(seq)
+    assert lock.counts["reacquire"] == 0 and lock.counts["not_operator"] > 0
+    # the operator comes back: re-acquired after reacq_confirm matching frames, flagged
+    back = [lock.select([person(325, color=0), person(560, color=5)], W) for _ in range(lock.reacq_confirm)]
+    assert back[:-1] == [None] * (lock.reacq_confirm - 1) and back[-1] == 0
+    assert lock.reacquired and lock.last_decision == "reacquire"
+    assert lock.select([person(326, color=0), person(560, color=5)], W) == 0 and not lock.reacquired
+
+
+def test_operator_returning_elsewhere_or_resized_is_not_reacquired() -> None:
+    lock = _enrolled_lock()
+    for _ in range(7):
+        lock.select([], W)  # gone
+    # same clothes but far from where the operator was / much closer to the camera
+    assert all(lock.select([person(30, color=0)], W) is None for _ in range(10))  # 1.8 torso scales away
+    assert all(lock.select([person(320, scale=1.6, color=0)], W) is None for _ in range(10))
+    assert lock.counts["reacquire"] == 0
+
+
+def test_occluder_in_the_same_spot_is_lost_not_swapped() -> None:
+    lock = _enrolled_lock()
+    # another person steps in exactly in front of the operator (same image spot)
+    out = [lock.select([person(320, scale=1.05, color=5)], W) for _ in range(20)]
+    assert out == [None] * 20
+    assert lock.counts["identity_step"] + lock.counts["identity_mismatch"] > 0
+    assert lock.counts["reacquire"] == 0
+    # a closer occluder in the same clothes is caught by the scale jump
+    lock2 = _enrolled_lock()
+    assert lock2.select([person(320, scale=1.4, color=0)], W) is None and lock2.last_decision == "scale_jump"
+    # the operator reappears after the occluder left: re-acquired, flagged
+    back = [lock.select([person(320, color=0)], W) for _ in range(lock.reacq_confirm)]
+    assert back[-1] == 0 and lock.reacquired
+
+
+def test_identity_unverifiable_is_never_reacquired() -> None:
+    lock = _enrolled_lock()
+    for _ in range(7):
+        lock.select([], W)
+    assert all(lock.select([person(320, color=None)], W) is None for _ in range(10))
+
+
+def test_forget_starts_a_new_enrollment() -> None:
+    lock = _enrolled_lock()
+    lock.forget()
+    assert lock.select([person(560, color=5)], W) == 0 and lock.last_decision == "acquire"
+
+
+def test_torso_appearance_ignores_arms_and_is_deterministic() -> None:
+    rgb = np.full((H, W, 3), 200, np.uint8)  # light grey background
+    c = person(320)
+    x0, x1 = 320 - 40, 320 + 40
+    rgb[160:320, x0 - 20:x1 + 20] = (30, 60, 200)  # blue shirt (RGB)
+    h1 = torso_appearance(rgb, c.keypoints_px, c.score)
+    assert h1 is not None and np.isclose(h1.sum(), 1.0)
+    assert np.array_equal(h1, torso_appearance(rgb.copy(), c.keypoints_px, c.score))
+    # a bare forearm crossing the torso (skin colour along the right elbow -> wrist)
+    kp = dict(c.keypoints_px)
+    kp["right_elbow"], kp["right_wrist"] = (260.0, 240.0), (350.0, 230.0)
+    sc = dict(c.score)
+    arm = rgb.copy()
+    for t in np.linspace(0, 1.4, 200):
+        x, y = 260 + t * 90, 240 - t * 10
+        arm[int(y) - 8:int(y) + 8, int(x) - 8:int(x) + 8] = (220, 170, 140)
+    h2 = torso_appearance(arm, kp, sc)
+    assert h2 is not None and appearance_distance(h1, h2) < 0.1
+    red = rgb.copy()
+    red[160:320, x0 - 20:x1 + 20] = (200, 30, 30)
+    assert appearance_distance(h1, torso_appearance(red, c.keypoints_px, c.score)) > 0.9
+    no_sh = dict(c.score, left_shoulder=0.1)
+    assert torso_appearance(rgb, c.keypoints_px, no_sh) is None
 
 
 def test_scale_uses_torso_for_side_view() -> None:
@@ -105,33 +195,51 @@ def _coco(c: Candidate) -> tuple[np.ndarray, np.ndarray]:
     return k, s
 
 
+def paint(rgb: np.ndarray, c: Candidate, color: tuple[int, int, int]) -> None:
+    """Fill the person's shoulder-hip box with a shirt colour."""
+    xs = [c.keypoints_px[n][0] for n in ("left_shoulder", "right_shoulder", "left_hip", "right_hip")]
+    ys = [c.keypoints_px[n][1] for n in ("left_shoulder", "right_shoulder", "left_hip", "right_hip")]
+    rgb[int(min(ys)):int(max(ys)), int(min(xs)):int(max(xs))] = color
+
+
 def test_rtmpose_backend_tracks_operator_and_resets_on_reacquisition() -> None:
     be = RTMPoseBodyBackend(min_visibility=0.3, depth_max_m=4.0)
+    op_c, by_c = person(320), person(560, scale=1.2)
+    blue, red = (30, 60, 200), (200, 30, 30)
     frames = []
-    for k in range(10):
-        op, by = _coco(person(320)), _coco(person(560, scale=1.2))
-        frames.append([by, op] if k % 2 else [op, by])
-    frames += [[_coco(person(560, scale=1.2))]] * 7  # operator leaves
+    for k in range(40):  # operator (blue) + bystander (red), detector order alternating
+        rgb = np.full((H, W, 3), 128, np.uint8)
+        paint(rgb, op_c, blue)
+        paint(rgb, by_c, red)
+        frames.append(([by_c, op_c] if k % 2 else [op_c, by_c], rgb))
+    for _ in range(12):  # operator leaves; the bystander stays
+        rgb = np.full((H, W, 3), 128, np.uint8)
+        paint(rgb, by_c, red)
+        frames.append(([by_c], rgb))
+    for _ in range(6):  # operator returns
+        rgb = np.full((H, W, 3), 128, np.uint8)
+        paint(rgb, op_c, blue)
+        paint(rgb, by_c, red)
+        frames.append(([op_c, by_c], rgb))
 
     calls = iter(frames)
 
     def body(_bgr: Any) -> Any:
-        ps = next(calls)
+        ps = [_coco(c) for c in next(calls)[0]]
         return np.stack([p[0] for p in ps]), np.stack([p[1] for p in ps])
 
     be._body = body
-    rgb = np.zeros((H, W, 3), np.uint8)
     xs, flags, tm = [], [], []
-    for k in range(len(frames)):
+    for k, (_, rgb) in enumerate(frames):
         raw = be.detect_2d(rgb, k)
         xs.append(None if raw is None else raw.keypoints_px["left_shoulder"][0])
         flags.append(None if raw is None else raw.reacquired)
         tm.append(be._tmedian)  # keep the objects alive: identity, not id() reuse
-    assert xs[:10] == [380.0] * 10 and flags[0] is True and not any(flags[1:10])
-    assert xs[10:16] == [None] * 6
-    assert xs[16] is not None and flags[16] is True
-    assert tm[16] is not tm[15]  # depth-lift temporal state rebuilt for the new operator
-    assert all(t is tm[0] for t in tm[1:16])  # ...and kept while the operator is tracked
+    assert xs[:40] == [380.0] * 40 and flags[0] is True and not any(flags[1:40])
+    assert xs[40:56] == [None] * 16  # the bystander is never acquired
+    assert xs[56] == 380.0 and flags[56] is True and xs[57] == 380.0 and flags[57] is False
+    assert tm[56] is not tm[39]  # depth-lift temporal state rebuilt on re-acquisition
+    assert all(t is tm[0] for t in tm[1:56])  # ...and kept until then
 
 
 def test_mediapipe_backend_selects_operator_among_poses(monkeypatch: Any) -> None:
@@ -161,11 +269,16 @@ def test_mediapipe_backend_selects_operator_among_poses(monkeypatch: Any) -> Non
 
     be = MediaPipeBodyBackend("unused.task", min_visibility=0.3, use_world_landmarks=True)
     be._landmarker = Fake()
-    rgb = np.zeros((H, W, 3), np.uint8)
+    rgb = np.full((H, W, 3), 128, np.uint8)
+    paint(rgb, person(320), (30, 60, 200))
+    paint(rgb, person(560, scale=1.2), (200, 30, 30))
     for k in range(6):
         raw = be.detect_2d(rgb, k)
         assert raw.keypoints_px["left_shoulder"][0] == 380.0
         assert raw.world_xyz["left_shoulder"][0] == 9.0  # world landmarks of the SAME person
+        assert raw.reacquired is (k == 0)
+        det = be.lift(raw, None)
+        assert det.reacquired is (k == 0)  # carried to BodyDetection (-> operator_reacquired)
 
 
 def test_pipeline_resets_lr_guard_and_hands_on_reacquisition() -> None:
@@ -297,3 +410,72 @@ def test_mediapipe_defaults_one_pose_with_lock() -> None:
     lock = be.operator_lock
     lock.select([person(320)], W)
     assert lock.select([person(560)], W) is None and lock.last_decision == "outside_gate"
+
+
+# ------------------------------------------------- operator_reacquired plumbing
+def test_result_body_carries_operator_reacquired() -> None:
+    import pytest
+
+    from itu_sidecar import adapters
+    from itu_sidecar import protocol as P
+    from tracker.body_backend import Raw2D
+
+    c = person(320)
+    for flag in (True, False):
+        raw = Raw2D(c.keypoints_px, c.score, (W, H), reacquired=flag)
+        res = adapters.result(1, 0, 1.0, adapters.body_pixel2d(raw))
+        adapters.validate(res)
+        assert res["body"]["operator_reacquired"] is flag
+    assert P.PROTO_MINOR >= 1
+    bad = adapters.result(1, 0, 1.0, dict(adapters.body_pixel2d(raw), operator_reacquired=1))
+    with pytest.raises(P.IpcError):
+        adapters.validate(bad)
+
+
+def test_realsense_tracker_sets_flag_and_resets_hands() -> None:
+    from tracker.body_backend import BodyDetection
+    from tracker.realsense_tracker import RealSenseTracker
+
+    class Frame:
+        def __init__(self, data: np.ndarray) -> None:
+            self.data = data
+
+        def __bool__(self) -> bool:
+            return True
+
+        def get_data(self) -> np.ndarray:
+            return self.data
+
+        def get_timestamp(self) -> float:
+            return 1000.0
+
+    class FS:
+        def get_color_frame(self) -> Frame:
+            return Frame(np.zeros((H, W, 3), np.uint8))
+
+        def get_depth_frame(self) -> Frame:
+            return Frame(np.zeros((H, W), np.uint16))
+
+    class Pipe:
+        def wait_for_frames(self, timeout_ms: int) -> FS:
+            return FS()
+
+    class Body:
+        def __init__(self) -> None:
+            self.k = 0
+
+        def detect(self, rgb: Any, ts: int, depth: Any) -> BodyDetection:
+            self.k += 1
+            return BodyDetection({"left_shoulder": np.zeros(3)}, {"left_shoulder": 1.0},
+                                 wrist_image_xy={}, reacquired=self.k in (1, 4))
+
+    class Hand:
+        resets = 0
+
+        def reset(self) -> None:
+            Hand.resets += 1
+
+    trk = RealSenseTracker(body_backend=Body(), hand_backend=Hand())
+    trk._rs_pipeline, trk._rs_align = Pipe(), SimpleNamespace(process=lambda f: f)
+    flags = [trk._process_one().operator_reacquired for _ in range(5)]
+    assert flags == [True, False, False, True, False] and Hand.resets == 2

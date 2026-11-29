@@ -180,6 +180,9 @@ class PipelineEngine:
 
     def load(self) -> dict[str, Any]:
         t0 = time.perf_counter()
+        lock = getattr(self.body, "operator_lock", None)
+        if lock is not None:
+            lock.forget()  # a session enrolls its own operator
         self.body.start()
         if self.hand is not None:
             self.hand.start()

@@ -41,6 +41,9 @@ class BodyDetection:
     # Image-normalized [0, 1] wrist positions — handed to the hand backend
     # so it can locate each hand without re-detecting.
     wrist_image_xy: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Raw2D.reacquired carried through lift(): the operator lock (first) acquired
+    # / re-acquired the operator on this frame (-> SkeletonFrame.operator_reacquired)
+    reacquired: bool = False
 
 
 @dataclass
@@ -216,7 +219,7 @@ class MediaPipeBodyBackend(BodyBackend):
             return None
         pose = 0
         if self.operator_lock is not None:
-            from tracker.operator_lock import Candidate
+            from tracker.operator_lock import Candidate, torso_appearance
 
             cands = []
             for lms in result.pose_landmarks:
@@ -225,7 +228,7 @@ class MediaPipeBodyBackend(BodyBackend):
                     if idx < len(lms):
                         kp[name] = (float(lms[idx].x * w), float(lms[idx].y * h))
                         sc[name] = float(getattr(lms[idx], "visibility", 1.0))
-                cands.append(Candidate(kp, sc))
+                cands.append(Candidate(kp, sc, torso_appearance(rgb_image, kp, sc, self.operator_lock.min_score)))
             sel = self.operator_lock.select(cands, float(w))
             if sel is None:
                 return None
@@ -338,6 +341,7 @@ class MediaPipeBodyBackend(BodyBackend):
             confidence=confidence,
             body_bbox_xyxy=raw.body_bbox_xyxy,
             wrist_image_xy=dict(raw.wrist_image_xy),
+            reacquired=raw.reacquired,
         )
 
 

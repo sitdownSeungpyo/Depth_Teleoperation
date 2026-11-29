@@ -112,6 +112,7 @@ class RealSenseTracker:
         # Optional hand backend for wrist orientation + upper-arm twist (sh_yaw).
         # When None, hands are skipped; retargeter falls back to 0 for w_yaw/w_pitch.
         self._hand_backend = hand_backend
+        self._operator_acquisitions = 0
         self._lock = threading.Lock()
         self._latest: SkeletonFrame | None = None
         self._stop = threading.Event()
@@ -209,6 +210,10 @@ class RealSenseTracker:
             return
         self._open_pipeline()
         self._open_backends()
+        lock = getattr(self._body_backend, "operator_lock", None)
+        if lock is not None:
+            lock.forget()  # each run enrolls its own operator
+        self._operator_acquisitions = 0
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="realsense-tracker", daemon=True
@@ -342,13 +347,29 @@ class RealSenseTracker:
         keypoints = dict(body_det.keypoints)
         confidence = dict(body_det.confidence)
 
+        # The body backend's operator lock (tracker/operator_lock.py) acquired the
+        # operator on this frame (first acquisition or a re-acquisition, possibly
+        # of someone else): the backend already rebuilt its depth-lift state; the
+        # hand backend's temporal state belongs to the previous track. Core
+        # latches a HOLD on the flag (deadman release -> press to resume).
+        reacquired = bool(getattr(body_det, "reacquired", False))
+        if reacquired:
+            log.warning("operator %sacquired by the body backend's operator lock",
+                        "re-" if self._operator_acquisitions else "")
+            self._operator_acquisitions += 1
+            reset = getattr(self._hand_backend, "reset", None)
+            if callable(reset):
+                reset()
+
         # Hand landmarks — optional, for wrist orientation + upper-arm twist.
         if self._hand_backend is not None and body_det.wrist_image_xy:
             self._inject_hand_keypoints(
                 rgb, timestamp_ms, body_det.wrist_image_xy, keypoints, confidence
             )
 
-        return SkeletonFrame(timestamp=ts, keypoints=keypoints, confidence=confidence)
+        frame = SkeletonFrame(timestamp=ts, keypoints=keypoints, confidence=confidence)
+        frame.operator_reacquired = reacquired  # core/types.py field (protocol minor 1 contract)
+        return frame
 
     def _inject_hand_keypoints(
         self,

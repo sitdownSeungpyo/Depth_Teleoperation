@@ -255,17 +255,17 @@ class RTMPoseBodyBackend(BodyBackend):
         person = 0
         reacquired = False
         if self.operator_lock is not None:
-            from tracker.operator_lock import Candidate
+            from tracker.operator_lock import Candidate, torso_appearance
 
             cands = []
             for kp_i, sc_i in zip(keypoints_xy, scores):
                 k_arr = np.asarray(kp_i, dtype=np.float64)
                 s_arr = np.asarray(sc_i, dtype=np.float64)
-                cands.append(Candidate(
-                    {n: (float(k_arr[i, 0]), float(k_arr[i, 1]))
-                     for i, n in self._COCO_TO_NAME.items() if i < k_arr.shape[0]},
-                    {n: float(s_arr[i]) for i, n in self._COCO_TO_NAME.items() if i < s_arr.shape[0]},
-                ))
+                kp_c = {n: (float(k_arr[i, 0]), float(k_arr[i, 1]))
+                        for i, n in self._COCO_TO_NAME.items() if i < k_arr.shape[0]}
+                sc_c = {n: float(s_arr[i]) for i, n in self._COCO_TO_NAME.items() if i < s_arr.shape[0]}
+                cands.append(Candidate(kp_c, sc_c,
+                                       torso_appearance(rgb_image, kp_c, sc_c, self.operator_lock.min_score)))
             sel = self.operator_lock.select(cands, float(w))
             if sel is None:
                 return None  # no operator this frame (outside gate / ambiguous / none)
@@ -392,4 +392,5 @@ class RTMPoseBodyBackend(BodyBackend):
             confidence=confidence,
             body_bbox_xyxy=raw.body_bbox_xyxy,
             wrist_image_xy=dict(raw.wrist_image_xy),
+            reacquired=raw.reacquired,
         )

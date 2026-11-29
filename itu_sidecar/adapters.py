@@ -16,6 +16,10 @@ Body kinds:
                        (gated joints are [0,0,0] with confidence 0).
   * ``camera3d_model`` HMR2: ``detect()`` output (camera-frame metres).
 
+Every body carries ``operator_reacquired`` (protocol minor 1): True on the frame
+the backend's operator lock (tracker/operator_lock.py) acquired the operator --
+the first acquisition of the session and every re-acquisition after a loss.
+
 Synthetic keypoints are never sent (§4.5): ``torso`` always, ``neck`` unless it
 is a model joint (HMR2's SMPL joint 12 is; MediaPipe's mid-shoulder neck is not).
 Hands: ``HandDetection`` -> ``kind: wrist_rel_3d`` with landmark indices as string
@@ -59,6 +63,7 @@ def body_pixel2d(raw: Any) -> dict[str, Any]:
         "confidence": {n: float(c) for n, c in raw.score.items() if n not in drop},
         "bbox_xyxy": _bbox(raw.body_bbox_xyxy),
         "wrist_image_xy": _wrists(raw.wrist_image_xy),
+        "operator_reacquired": bool(getattr(raw, "reacquired", False)),
     }
 
 
@@ -73,6 +78,7 @@ def body_3d(det: Any, kind: str) -> dict[str, Any]:
         "confidence": {n: float(c) for n, c in det.confidence.items() if n not in drop},
         "bbox_xyxy": _bbox(det.body_bbox_xyxy),
         "wrist_image_xy": _wrists(det.wrist_image_xy),
+        "operator_reacquired": bool(getattr(det, "reacquired", False)),
     }
 
 

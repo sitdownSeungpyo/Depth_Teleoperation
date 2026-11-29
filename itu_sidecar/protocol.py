@@ -36,7 +36,7 @@ FRAME_SUBHEADER_SIZE = 32
 FRAME_FORMAT_RGB8 = 1
 PROTO_NAME = "itu-ipc"
 PROTO_MAJOR = 1
-PROTO_MINOR = 0
+PROTO_MINOR = 1  # 1: optional body.operator_reacquired (bool)
 MAX_JSON_DEPTH = 32
 TOKEN_HEX_LEN = 32  # 128-bit token as lowercase hex (§4.2)
 
@@ -298,6 +298,10 @@ def _validate_body(b: dict[str, Any]) -> None:
             raise _bad(f"body.confidence.{name} must be a number/null")
     if b.get("bbox_xyxy") is not None:
         _num_array(b["bbox_xyxy"], 4, "body.bbox_xyxy")
+    # minor 1: true on the frame the sidecar's operator lock (first) acquired /
+    # re-acquired the operator; absent = false
+    if "operator_reacquired" in b and not isinstance(b["operator_reacquired"], bool):
+        raise _bad("body.operator_reacquired must be a JSON bool")
     w = b.get("wrist_image_xy")
     if w is not None:
         if not isinstance(w, dict):

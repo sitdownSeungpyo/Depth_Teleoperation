@@ -259,6 +259,9 @@ def run_detection(
                     replay_hands.dets = tap.hands
                     trk._inject_hand_keypoints(rgb, header.capture_ns // 1_000_000,
                                                det.wrist_image_xy, kp, conf)
+                # operator_reacquired is NOT forwarded: core latches a HOLD on it
+                # that only a deadman release -> press clears, which this offline
+                # harness has no operator for; it is recorded per frame instead
                 skel = SkeletonFrame(timestamp=t, keypoints=kp, confidence=conf)
             raw = tap.raw
             frames.append({
@@ -269,6 +272,7 @@ def run_detection(
                 "guard": tap.guard,
                 "world3d_rejects": dict(getattr(engine, "last_world3d_rejects", {}) or {}),
                 "operator": getattr(getattr(engine.body, "operator_lock", None), "last_decision", None),
+                "operator_reacquired": bool((res.get("body") or {}).get("operator_reacquired", False)),
                 "score": None if raw is None else dict(raw.score),
                 "wrist_xy": None if raw is None else {s: list(v) for s, v in raw.wrist_image_xy.items()},
                 "hands": [{"side": d.side, "conf": float(d.confidence),
@@ -999,7 +1003,8 @@ def frames_jsonl(frames: list[dict[str, Any]], teleop: dict[str, Any]) -> str:
         rec: dict[str, Any] = {
             "k": f["k"], "src": f["src"], "t": f["t"], "status": f["status"], "kp2d": f["kp2d"],
             "score": f["score"], "hands": f["hands"], "kp2d_pre": f.get("kp2d_pre"), "guard": f.get("guard"),
-            "operator": f.get("operator"), "world3d_rejects": f.get("world3d_rejects"),
+            "operator": f.get("operator"), "operator_reacquired": f.get("operator_reacquired"),
+            "world3d_rejects": f.get("world3d_rejects"),
             "skeleton": None if sk is None else {"keypoints": sk.keypoints, "confidence": sk.confidence},
         }
         for m, tr in teleop.items():
