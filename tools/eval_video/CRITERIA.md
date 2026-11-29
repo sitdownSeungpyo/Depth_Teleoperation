@@ -159,6 +159,45 @@ Thresholds unchanged; these change what is gated and on which denominator.
    statistics but are printed by the CLI and listed in `metrics.json` /
    `report.md` with their errors; every other frame still gates (> 30° → FAIL).
    No other criterion and no other clip is affected.
+10. **Operator lock (SAFETY, 2026-11-29; `tracker/operator_lock.py`).** Both
+    body backends keep ONE operator with continuity instead of "person 0"
+    (RTMPose returned people in detector order: 104 person-switch jumps in 668
+    frames on tum_sitting_static). Acquisition: full upper body (both shoulders,
+    elbows, wrists at score >= 0.5), largest shoulder width x centrality.
+    Tracking: label-agnostic torso distance / torso scale (max of shoulder
+    width and shoulder-to-hip-midpoint distance); best > 0.5 or a second
+    candidate within 0.25 of it -> no body this frame (D8 holds / ramps /
+    E-stops). Released after > 5 consecutive frames without the operator; the
+    re-acquisition frame carries `Raw2D.reacquired`, on which RTMPose rebuilds
+    its temporal depth-lift state (temporal median, segment gate, bone
+    stabiliser, robust lifter) and the sidecar resets the L/R guard and the
+    hand backend's temporal state. MediaPipe keeps `num_poses=1` (the lock
+    still refuses a different person in its single output): `num_poses=2`
+    degraded the single operator's landmarks on nsl_anthem (A11 frames > 30 deg
+    0 -> 83, A8b arm 1.17 -> 1.77). Selection happens in the sidecar; the C++
+    runtime receives one body per RESULT and needs no change
+    (`cpp/tools/golden/gen_golden.py --check` still OK with the lock on: its
+    stand-in model returns one full-upper-body person). The detect/lift split
+    goldens in `tests/test_detect_2d_split.py` and the single-person lift tests
+    in `tests/test_rtmpose_body_backend.py` use `operator_lock=False`.
+11. **world3d arm self-consistency gate: measured, OFF (2026-11-29).**
+    `itu_sidecar/pipeline.world3d_arm_inconsistency`: per arm, a segment whose
+    3D length < 0.8 x its weak-perspective 2D-implied length (scale = 2D / 3D
+    in-plane shoulder width) or whose in-plane direction is > 25 deg off its 2D
+    sets that arm's elbow + wrist confidence to 0 (no corrected 3D). On
+    nsl_anthem it rejected 354 left + 431 right of 928 arm-frames (279 on the
+    LEFT UPPER arm: a systematic scale bias of MediaPipe world limb lengths vs
+    shoulder width, not frame outliers): A2 numik 0.81, A11 frames > 30 deg
+    0 -> 227; wt_sofie 799 + 470 of 1500, A2 numik 0.79, A11 0 -> 407 (holding
+    an arm while the operator keeps moving is itself an A11 error). A looser
+    0.5 / 45 deg variant (31 / 66 arm-frames) still made A11 worse on both
+    clips. So the gate stays off by default (`PipelineEngine(
+    world3d_consistency=False)`, `run_eval --world3d-gate` to measure), and
+    decision 9's exclusion list stays: A11 on nsl_anthem does not pass without
+    it (`run_eval --ignore-blocked`).
+
+**In-domain validation of the production path requires a RealSense capture on
+the real rig (hardware step for the user).** See "A on RGB-D" below.
 
 **FK models (harness fix, 2026-11-29).** Mode A emits joints for the table named
 by `retarget.robot.kinematics` (core/retarget.py `KINEMATICS`; production
@@ -235,6 +274,15 @@ scale (the `tracker/depth_lift` chain: robust depth, temporal median, segment
 gate, bone stabilizer) → assembly → TeleopStep. No synthetic depth. A5 gates on
 this path (decision 3 covers MediaPipe world landmarks only). The same
 sequence with `--backend mediapipe` gives the world-landmark A5 for comparison.
+
+**In-domain validation of the production path requires a RealSense capture on
+the real rig (hardware step for the user).** No legally downloadable RGB-D
+recording with teleop framing was found (2026-11-29: TUM RGB-D, CC BY 4.0 —
+side-on / two-person / moving-camera scenes, all OUT_OF_DOMAIN; Berkeley MHAD
+unreachable; CMU Panoptic non-commercial with unregistered Kinect depth; NTU
+RGB+D needs an agreement). A short recording of one operator facing the camera
+at 1–2 m (rgb + aligned depth + intrinsics, e.g. via `app/record.py` or the
+RealSense viewer) is enough to run this gate in domain.
 
 ## B. Synthetic ground truth (offline, deterministic: `synth_gt.py`, `tests/test_eval_synthetic_gt.py`)
 

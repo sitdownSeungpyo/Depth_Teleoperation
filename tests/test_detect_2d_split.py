@@ -95,7 +95,9 @@ class _FakeRtmBody:
 
 
 def make_rtm(depth_lift: dict[str, Any] | None) -> RTMPoseBodyBackend:
-    be = RTMPoseBodyBackend(min_visibility=0.3, depth_max_m=4.0, depth_lift=depth_lift)
+    # operator_lock=False: this golden pins the single-person detect/lift split;
+    # operator selection is tested in tests/test_operator_lock.py
+    be = RTMPoseBodyBackend(min_visibility=0.3, depth_max_m=4.0, depth_lift=depth_lift, operator_lock=False)
     be._body = _FakeRtmBody()
     be.set_deprojector(_deproject, depth_scale=0.001)
     return be
@@ -162,7 +164,8 @@ def fake_mediapipe_module() -> types.ModuleType:
 
 
 def make_mp(use_world: bool) -> MediaPipeBodyBackend:
-    be = MediaPipeBodyBackend("unused.task", min_visibility=0.3, use_world_landmarks=use_world)
+    be = MediaPipeBodyBackend("unused.task", min_visibility=0.3, use_world_landmarks=use_world,
+                              operator_lock=False)  # see make_rtm
     be._landmarker = _FakeLandmarker()
     be.set_deprojector(_deproject, depth_scale=0.001)
     return be

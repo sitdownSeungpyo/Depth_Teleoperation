@@ -117,6 +117,7 @@ class RTMPoseBodyBackend(BodyBackend):
         min_visibility: float = 0.5,
         depth_max_m: float = 4.0,
         depth_lift: dict[str, Any] | None = None,
+        operator_lock: bool = True,
     ) -> None:
         self._mode = mode
         self._device = device
@@ -134,6 +135,22 @@ class RTMPoseBodyBackend(BodyBackend):
         self._stabilizer: BoneLengthStabilizer | None = None
         self._seg_gate: SegmentConsistencyGate | None = None
         self._tmedian: TemporalMedianFilter | None = None
+        # Operator lock (tracker/operator_lock.py): RTMPose returns every person
+        # the detector found, in detector order; keep ONE operator with
+        # continuity instead of "person 0". On (re)acquisition the temporal
+        # depth-lift state below is reset (it belongs to the previous person).
+        from tracker.operator_lock import OperatorLock
+
+        self.operator_lock: OperatorLock | None = OperatorLock() if operator_lock else None
+        self._make_temporal_filters()
+
+    def _make_temporal_filters(self) -> None:
+        """(Re)build the per-person temporal depth-lift state: temporal median,
+        segment gate, bone stabiliser and -- once the deprojector is known --
+        the robust depth lifter."""
+        self._tmedian = None
+        self._seg_gate = None
+        self._stabilizer = None
         # Lone-frame spike killer (residual momentary jumps the segment gate
         # misses — a 1-frame direction outlier that keeps length plausible).
         tm_cfg = self._depth_lift_cfg.get("temporal_median", {}) or {}
@@ -165,9 +182,13 @@ class RTMPoseBodyBackend(BodyBackend):
         2D-only, so every keypoint goes through depth deprojection)."""
         self._deproject = deprojector
         self._depth_scale = depth_scale
-        if self._depth_lift_cfg.get("enabled", True):
+        self._make_lifter()
+
+    def _make_lifter(self) -> None:
+        self._lifter = None
+        if self._deproject is not None and self._depth_lift_cfg.get("enabled", True):
             self._lifter = RobustDepthLifter(
-                depth_scale=depth_scale,
+                depth_scale=self._depth_scale,
                 depth_max_m=self._depth_max_m,
                 window=int(self._depth_lift_cfg.get("window", 7)),
                 foreground_percentile=float(
@@ -225,13 +246,38 @@ class RTMPoseBodyBackend(BodyBackend):
         # rtmlib expects BGR; the tracker hands us RGB.
         bgr = rgb_image[..., ::-1].copy()
         keypoints_xy, scores = self._body(bgr)
+        h, w = rgb_image.shape[:2]
         if keypoints_xy is None or len(keypoints_xy) == 0:
+            if self.operator_lock is not None:
+                self.operator_lock.miss()
             return None
 
-        # Single operator — use person 0 only.
-        kpts = np.asarray(keypoints_xy[0], dtype=np.float64)  # (17, 2) pixel coords
-        scrs = np.asarray(scores[0], dtype=np.float64)  # (17,)
-        h, w = rgb_image.shape[:2]
+        person = 0
+        reacquired = False
+        if self.operator_lock is not None:
+            from tracker.operator_lock import Candidate
+
+            cands = []
+            for kp_i, sc_i in zip(keypoints_xy, scores):
+                k_arr = np.asarray(kp_i, dtype=np.float64)
+                s_arr = np.asarray(sc_i, dtype=np.float64)
+                cands.append(Candidate(
+                    {n: (float(k_arr[i, 0]), float(k_arr[i, 1]))
+                     for i, n in self._COCO_TO_NAME.items() if i < k_arr.shape[0]},
+                    {n: float(s_arr[i]) for i, n in self._COCO_TO_NAME.items() if i < s_arr.shape[0]},
+                ))
+            sel = self.operator_lock.select(cands, float(w))
+            if sel is None:
+                return None  # no operator this frame (outside gate / ambiguous / none)
+            person = sel
+            reacquired = self.operator_lock.reacquired
+            if reacquired:
+                # a (new) operator: the temporal depth-lift state is someone else's
+                self._make_temporal_filters()
+                self._make_lifter()
+
+        kpts = np.asarray(keypoints_xy[person], dtype=np.float64)  # (17, 2) pixel coords
+        scrs = np.asarray(scores[person], dtype=np.float64)  # (17,)
 
         keypoints_px: dict[str, tuple[float, float]] = {}
         score: dict[str, float] = {}
@@ -268,6 +314,7 @@ class RTMPoseBodyBackend(BodyBackend):
             image_wh=(w, h),
             body_bbox_xyxy=bbox,
             wrist_image_xy=wrist_image_xy,
+            reacquired=reacquired,
         )
 
     def lift(

@@ -354,6 +354,14 @@ class MediaPipeHandBackend(HandBackend):
         self.stats = {"crop_hits": 0, "full_hits": 0, "full_calls": 0,
                       "ori_held": 0, "dropout_held": 0}
 
+    def reset(self) -> None:
+        """Forget all per-side temporal state (outlier gate, dropout bridge,
+        orientation filters, crop sizes): a new operator was acquired."""
+        self._last.clear()
+        self._pending.clear()
+        self._ori_filters.clear()
+        self._crop_size.clear()
+
     def start(self) -> None:
         import mediapipe as mp  # type: ignore[import-not-found]
 

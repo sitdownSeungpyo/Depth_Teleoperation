@@ -61,6 +61,9 @@ class Raw2D:
     body_bbox_xyxy: tuple[int, int, int, int] | None = None
     wrist_image_xy: dict[str, tuple[float, float]] = field(default_factory=dict)
     world_xyz: dict[str, tuple[float, float, float]] | None = None
+    # True on the frame the operator lock (tracker/operator_lock.py) acquired a
+    # (new) operator: callers reset their temporal state (L/R guard, ...).
+    reacquired: bool = False
 
 
 class BodyBackend(ABC):
@@ -134,11 +137,23 @@ class MediaPipeBodyBackend(BodyBackend):
         min_visibility: float = 0.5,
         use_world_landmarks: bool = False,
         depth_max_m: float = 4.0,
+        num_poses: int = 1,
+        operator_lock: bool = True,
     ) -> None:
         self._model_asset_path = model_asset_path
         self._min_visibility = min_visibility
         self._use_world_landmarks = use_world_landmarks
         self._depth_max_m = depth_max_m
+        # Up to ``num_poses`` people are detected; the operator lock keeps one of
+        # them with continuity (a second person never takes over mid-session;
+        # with num_poses=1 a different person appearing in MediaPipe's single
+        # output is rejected by the lock's gate instead). Default 1: on
+        # nsl_anthem num_poses=2 degraded the single person's landmarks (A11
+        # frames > 30 deg 0 -> 83, A8b arm 1.17 -> 1.77, 2026-11-29).
+        self._num_poses = int(num_poses)
+        from tracker.operator_lock import OperatorLock
+
+        self.operator_lock: OperatorLock | None = OperatorLock() if operator_lock else None
         # depth_scale + deprojector are injected by RealSenseTracker AFTER it
         # opens the pipeline (we don't know them at backend construction time).
         # When use_world_landmarks=True they're unused.
@@ -163,6 +178,7 @@ class MediaPipeBodyBackend(BodyBackend):
         options = PoseLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=self._model_asset_path),
             running_mode=VisionRunningMode.VIDEO,
+            num_poses=self._num_poses,
         )
         self._landmarker = PoseLandmarker.create_from_options(options)
 
@@ -193,15 +209,34 @@ class MediaPipeBodyBackend(BodyBackend):
 
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
         result = self._landmarker.detect_for_video(mp_image, timestamp_ms)
+        h, w = rgb_image.shape[:2]
         if not result.pose_landmarks:
+            if self.operator_lock is not None:
+                self.operator_lock.miss()
             return None
-        landmarks = result.pose_landmarks[0]
+        pose = 0
+        if self.operator_lock is not None:
+            from tracker.operator_lock import Candidate
+
+            cands = []
+            for lms in result.pose_landmarks:
+                kp, sc = {}, {}
+                for idx, name in self._LANDMARK_TO_NAME.items():
+                    if idx < len(lms):
+                        kp[name] = (float(lms[idx].x * w), float(lms[idx].y * h))
+                        sc[name] = float(getattr(lms[idx], "visibility", 1.0))
+                cands.append(Candidate(kp, sc))
+            sel = self.operator_lock.select(cands, float(w))
+            if sel is None:
+                return None
+            pose = sel
+        landmarks = result.pose_landmarks[pose]
         world = (
-            result.pose_world_landmarks[0]
+            result.pose_world_landmarks[pose]
             if self._use_world_landmarks and result.pose_world_landmarks
+            and pose < len(result.pose_world_landmarks)
             else None
         )
-        h, w = rgb_image.shape[:2]
 
         keypoints_px: dict[str, tuple[float, float]] = {}
         score: dict[str, float] = {}
@@ -241,6 +276,7 @@ class MediaPipeBodyBackend(BodyBackend):
             body_bbox_xyxy=bbox,
             wrist_image_xy=wrist_image_xy,
             world_xyz=world_xyz,
+            reacquired=bool(self.operator_lock is not None and self.operator_lock.reacquired),
         )
 
     def lift(

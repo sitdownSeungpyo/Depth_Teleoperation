@@ -77,6 +77,68 @@ def _backend_name(backend: Any) -> str:
     return type(backend).__name__
 
 
+# 3D self-consistency gate for world3d_hip arms (MediaPipe world landmarks): an
+# arm segment whose 3D length is shorter than WORLD3D_MIN_LEN_RATIO x the length
+# its own 2D projection implies (weak perspective, scale from the shoulders), or
+# whose in-plane 3D direction differs from the 2D one by more than
+# WORLD3D_MAX_DIR_DEG (only judged when the 2D segment is at least
+# WORLD3D_MIN_SEG_FRAC x the 2D shoulder width long), makes that arm's elbow and
+# wrist confidence 0 for the frame -- TeleopStep then omits the arm (Mode A drops
+# confidence-0 arm points, Mode N skips the arm). No corrected 3D is invented.
+# OFF by default (``PipelineEngine(world3d_consistency=...)``): measured
+# 2026-11-29 on nsl_anthem it rejected 785 arm-frames (A2 numik 0.81, A11 frames
+# > 30 deg 0 -> 227) -- the shoulder-based weak-perspective scale is biased
+# against MediaPipe's limb lengths -- and even a 0.5 / 45 deg variant made A11
+# worse (holding an arm while the operator moves). Kept for future tuning.
+WORLD3D_MIN_LEN_RATIO = 0.8
+WORLD3D_MAX_DIR_DEG = 25.0
+WORLD3D_MIN_SEG_FRAC = 0.25
+WORLD3D_MIN_SHOULDER_M = 0.10   # 3D in-plane shoulder width needed to estimate the scale
+WORLD3D_MIN_SHOULDER_PX = 20.0
+
+
+def world3d_arm_inconsistency(raw: Any, det: Any) -> dict[str, str]:
+    """{side: reason} for each arm whose world-landmark segments contradict
+    their own 2D projection (see WORLD3D_*). Pure; reads ``raw.keypoints_px``
+    and ``det.keypoints`` / ``det.confidence``."""
+    kp2, kp3, conf = raw.keypoints_px, det.keypoints, det.confidence
+
+    def ok(n: str) -> bool:
+        return (n in kp2 and n in kp3 and conf.get(n, 0.0) > 0.0
+                and all(math.isfinite(float(v)) for v in kp2[n])
+                and all(math.isfinite(float(v)) for v in kp3[n]))
+
+    if not (ok("left_shoulder") and ok("right_shoulder")):
+        return {}
+    sh2 = (kp2["right_shoulder"][0] - kp2["left_shoulder"][0], kp2["right_shoulder"][1] - kp2["left_shoulder"][1])
+    sh3 = (float(kp3["right_shoulder"][0] - kp3["left_shoulder"][0]),
+           float(kp3["right_shoulder"][1] - kp3["left_shoulder"][1]))
+    w2, w3 = math.hypot(*sh2), math.hypot(*sh3)
+    if w3 < WORLD3D_MIN_SHOULDER_M or w2 < WORLD3D_MIN_SHOULDER_PX:
+        return {}  # scale not observable (e.g. side view): no judgement
+    px_per_m = w2 / w3
+    out: dict[str, str] = {}
+    for side in ("left", "right"):
+        for a, b in (("shoulder", "elbow"), ("elbow", "wrist")):
+            na, nb = f"{side}_{a}", f"{side}_{b}"
+            if not (ok(na) and ok(nb)):
+                continue
+            d2 = (kp2[nb][0] - kp2[na][0], kp2[nb][1] - kp2[na][1])
+            d3 = [float(kp3[nb][i] - kp3[na][i]) for i in range(3)]
+            l2, l3 = math.hypot(*d2), math.sqrt(sum(v * v for v in d3))
+            if l3 < WORLD3D_MIN_LEN_RATIO * l2 / px_per_m:
+                out[side] = f"{a}-{b} 3D {l3:.3f} m < {WORLD3D_MIN_LEN_RATIO} x 2D-implied {l2 / px_per_m:.3f} m"
+                break
+            p3 = math.hypot(d3[0], d3[1])
+            if l2 >= WORLD3D_MIN_SEG_FRAC * w2 and p3 > 1e-6:
+                cosang = (d2[0] * d3[0] + d2[1] * d3[1]) / (l2 * p3)
+                ang = math.degrees(math.acos(max(-1.0, min(1.0, cosang))))
+                if ang > WORLD3D_MAX_DIR_DEG:
+                    out[side] = f"{a}-{b} in-plane direction {ang:.0f} deg off its 2D"
+                    break
+    return out
+
+
 class PipelineEngine:
     """`connection.Engine` over a tracker body backend (+ optional hand backend)."""
 
@@ -92,6 +154,7 @@ class PipelineEngine:
         body_backend: str | None = None,
         hand_backend: str | None = None,
         lr_guard: bool = True,
+        world3d_consistency: bool = False,
     ) -> None:
         self.body = body
         self.hand = hand
@@ -101,6 +164,10 @@ class PipelineEngine:
         self.device = device
         self._last_ts_ms = -1
         self.hand_failures = 0
+        self.reacquisitions = 0
+        self.world3d_consistency = world3d_consistency
+        self.world3d_rejects: dict[str, int] = {"left": 0, "right": 0}
+        self.last_world3d_rejects: dict[str, str] = {}
         # Temporal L/R label guard on the 2D detection (tracker/lr_guard.py),
         # before any lift: a swapped frame is relabelled, an untrustworthy one
         # becomes no_body. HMR2 (camera3d_model) has no Raw2D -> not guarded.
@@ -139,6 +206,15 @@ class PipelineEngine:
 
     def _detect_2d(self, rgb: Any, ts: int) -> Any:
         raw = self.body.detect_2d(rgb, ts)
+        if raw is not None and getattr(raw, "reacquired", False):
+            # the operator lock (tracker/operator_lock.py) acquired a (new)
+            # operator: per-person temporal state must not carry over
+            self.reacquisitions += 1
+            if self.lr_guard is not None:
+                self.lr_guard.reset()
+            reset = getattr(self.hand, "reset", None)
+            if callable(reset):
+                reset()
         return raw if self.lr_guard is None else self.lr_guard.apply(raw)
 
     def _infer_body(self, rgb: Any, ts: int) -> tuple[dict[str, Any] | None, dict[str, Any], Any]:
@@ -151,6 +227,13 @@ class PipelineEngine:
             if raw is None:
                 return None, {}, None
             det = self.body.lift(raw, None)
+            self.last_world3d_rejects = {}
+            if self.world3d_consistency:
+                self.last_world3d_rejects = world3d_arm_inconsistency(raw, det)
+                for side in self.last_world3d_rejects:
+                    self.world3d_rejects[side] += 1
+                    det.confidence[f"{side}_elbow"] = 0.0
+                    det.confidence[f"{side}_wrist"] = 0.0
         else:
             raw = None
             det = self.body.detect(rgb, ts, None)

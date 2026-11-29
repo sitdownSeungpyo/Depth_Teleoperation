@@ -193,6 +193,7 @@ def run_detection(
     hands: str,
     const_depth_m: float | None,
     max_frames: int = 0,
+    world3d_gate: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Per output frame: sidecar RESULT + assembled SkeletonFrame (or None).
     pixel2d with a real depth frame (RGB-D source): the backend's own lift with
@@ -207,6 +208,7 @@ def run_detection(
     engine = build_engine(cfg, engine=backend, hand=hands)
     if engine.body_backend != backend:
         raise RuntimeError(f"engine fell back to {engine.body_backend} (wanted {backend})")
+    engine.world3d_consistency = world3d_gate
     load = engine.load()
     tap = _Tap(engine)
     replay_hands = _ReplayHands()
@@ -265,6 +267,8 @@ def run_detection(
                 "kp2d": None if raw is None else {n: list(v) for n, v in raw.keypoints_px.items()},
                 "kp2d_pre": None if tap.raw_pre is None else {n: list(v) for n, v in tap.raw_pre.keypoints_px.items()},
                 "guard": tap.guard,
+                "world3d_rejects": dict(getattr(engine, "last_world3d_rejects", {}) or {}),
+                "operator": getattr(getattr(engine.body, "operator_lock", None), "last_decision", None),
                 "score": None if raw is None else dict(raw.score),
                 "wrist_xy": None if raw is None else {s: list(v) for s, v in raw.wrist_image_xy.items()},
                 "hands": [{"side": d.side, "conf": float(d.confidence),
@@ -281,6 +285,11 @@ def run_detection(
     info["wall_s"] = time.perf_counter() - t0
     info["wire_mismatch"] = wire_mismatch
     info["hand_failures"] = engine.hand_failures
+    info["world3d_gate"] = world3d_gate
+    info["world3d_rejects"] = dict(getattr(engine, "world3d_rejects", {}))
+    info["reacquisitions"] = getattr(engine, "reacquisitions", None)
+    lock = getattr(engine.body, "operator_lock", None)
+    info["operator_lock"] = None if lock is None else dict(lock.counts)
     return frames, info
 
 
@@ -990,6 +999,7 @@ def frames_jsonl(frames: list[dict[str, Any]], teleop: dict[str, Any]) -> str:
         rec: dict[str, Any] = {
             "k": f["k"], "src": f["src"], "t": f["t"], "status": f["status"], "kp2d": f["kp2d"],
             "score": f["score"], "hands": f["hands"], "kp2d_pre": f.get("kp2d_pre"), "guard": f.get("guard"),
+            "operator": f.get("operator"), "world3d_rejects": f.get("world3d_rejects"),
             "skeleton": None if sk is None else {"keypoints": sk.keypoints, "confidence": sk.confidence},
         }
         for m, tr in teleop.items():
@@ -1024,6 +1034,10 @@ def report_md(meta: dict[str, Any], m: dict[str, Any], gate: dict[str, Any]) -> 
     if meta.get("rgbd"):
         L.append(f"- **RGB-D source** (measured depth, aligned): preset {meta['rgbd']['preset']}, "
                  f"intrinsics {_fmt(meta['rgbd']['intrinsics'])}, {meta['rgbd']['pairs']} RGB-D pairs")
+    inf = meta["info"]
+    L.append(f"- sidecar: operator lock {inf.get('operator_lock')}, re-acquisitions {inf.get('reacquisitions')}; "
+             f"world3d arm consistency gate {'on' if inf.get('world3d_gate') else 'OFF'}, "
+             f"arm-frames rejected {inf.get('world3d_rejects')}")
     if meta["info"].get("synthetic_depth_m") is not None:
         L.append(f"- **SYNTHETIC DEPTH**: constant {meta['info']['synthetic_depth_m']} m plane (not a measurement)")
     g = meta.get("git") or {}
@@ -1147,6 +1161,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--in-view", help="source frame range a:b (inclusive) where the upper body is in view")
     ap.add_argument("--rtmpose-const-depth", type=float, help="SYNTHETIC constant depth (m) for rtmpose")
     ap.add_argument("--rgbd-dir", type=Path, help="aligned RGB-D sequence directory (TUM layout)")
+    ap.add_argument("--world3d-gate", action="store_true",
+                    help="enable the sidecar's world3d arm self-consistency gate (off by default; "
+                         "measurement only, see itu_sidecar/pipeline.py)")
+    ap.add_argument("--ignore-blocked", action="store_true",
+                    help="ignore clips.json exclusion lists (measurement only; printed)")
     ap.add_argument("--rgbd-preset", choices=("tum-fr3", "tum-fr2"), help="intrinsics + depth scale preset")
     ap.add_argument("--rgbd-fx", type=float)
     ap.add_argument("--rgbd-fy", type=float)
@@ -1217,7 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     source = FrameSource(video, args.target_fps, args.max_side, rgbd, intr)
     frames, info = run_detection(cfg, source, args.backend, args.hands, args.rtmpose_const_depth,
-                                 args.max_frames)
+                                 args.max_frames, world3d_gate=args.world3d_gate)
     meta["info"] = info
     teleop: dict[str, Any] = {}
     if info["body_kind"] != "pixel2d" or args.rtmpose_const_depth is not None or rgbd is not None:
@@ -1235,7 +1254,9 @@ def main(argv: list[str] | None = None) -> int:
             fk["numik"] = FkEvaluator(cfg["robot"])
     else:
         fk = None
-    blocked = clip.get("blocked") or {}
+    blocked = {} if args.ignore_blocked else (clip.get("blocked") or {})
+    if args.ignore_blocked and clip.get("blocked"):
+        print(f"  NOTE: --ignore-blocked: clips.json exclusions {sorted(clip['blocked'])} NOT applied")
     m = compute_metrics(cfg, frames, teleop, (lo, hi), fk, info["body_kind"], blocked)
     gate = M.evaluate_gate(m["gate_inputs"], _parse_blocked(args.blocked))
 

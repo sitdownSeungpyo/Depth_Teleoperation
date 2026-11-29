@@ -39,7 +39,9 @@ def _identity_deprojector():
 
 
 def _make_backend(keypoints: np.ndarray, scores: np.ndarray, *, min_visibility=0.3):
-    be = RTMPoseBodyBackend(min_visibility=min_visibility, depth_max_m=4.0)
+    # single fake person, lift behaviour under test; operator selection (which
+    # needs a full upper body to ACQUIRE) is covered by tests/test_operator_lock.py
+    be = RTMPoseBodyBackend(min_visibility=min_visibility, depth_max_m=4.0, operator_lock=False)
     be._body = _fake_body(keypoints, scores)
     be.set_deprojector(_identity_deprojector(), depth_scale=0.001)
     return be
