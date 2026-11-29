@@ -46,7 +46,7 @@ from core.retarget import (
     retarget_full_upper_body,
 )
 from core.safety import SafetyConfig, SafetyLayer
-from core.types import JointCommand, SkeletonFrame
+from core.types import REQUIRED_LIMIT_JOINTS, JointCommand, SkeletonFrame
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,14 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
         beta=float(f_cfg["one_euro"]["beta"]),
         d_cutoff=float(f_cfg["one_euro"].get("d_cutoff", 1.0)),
     )
+    missing = [j for j in REQUIRED_LIMIT_JOINTS if f_cfg["mechanical_limits"].get(j) is None]
+    if missing:
+        # Fail closed: an unlisted joint would be commanded with no soft limit,
+        # velocity / acceleration clamp or violation check (re-review #8).
+        raise ValueError(
+            "filter.mechanical_limits has no entry for " + ", ".join(missing)
+            + "; refusing to command a joint without position / velocity limits"
+        )
     factor = float(f_cfg["joint_limits_factor"])
     max_v = float(f_cfg["max_velocity_rad_s"])
     limits = {

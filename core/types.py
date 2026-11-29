@@ -49,6 +49,13 @@ JOINT_NAMES_BY_PAPER_ID: Final[dict[int, str]] = {
 
 JOINT_NAMES: Final[tuple[str, ...]] = tuple(JOINT_NAMES_BY_PAPER_ID.values())
 
+# Joints every filter.mechanical_limits must list (build_filter refuses to start
+# otherwise; a joint without an entry gets no position / velocity limit at all):
+# every joint of the repo robot models (models/ubp.*, models/upperbody_sim.xml) —
+# all Mode N outputs and every Mode A output except torso_yaw, which no repo
+# model has (no publisher drives it). Mirrors C++ itu::required_limit_joints().
+REQUIRED_LIMIT_JOINTS: Final[tuple[str, ...]] = tuple(j for j in JOINT_NAMES if j != "torso_yaw")
+
 # Joints limited as one unit by FilterAndLimiter and SafetyLayer (coordinated
 # step scaling): the four joints that place each arm's upper arm + forearm.
 ARM_GROUPS: Final[tuple[tuple[str, ...], ...]] = (

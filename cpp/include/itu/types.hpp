@@ -20,6 +20,19 @@ inline const std::vector<std::vector<std::string>>& arm_groups() {
   return g;
 }
 
+// Joints every filter.mechanical_limits must list (ControlPipelineConfig::from_yaml
+// throws otherwise; a joint without an entry gets no position / velocity limit):
+// every joint of the repo robot models — core/types.py JOINT_NAMES minus
+// torso_yaw, which no repo model has. Mirrors core/types.py REQUIRED_LIMIT_JOINTS.
+inline const std::vector<std::string>& required_limit_joints() {
+  static const std::vector<std::string> j = {
+      "r_shoulder_pitch", "l_shoulder_pitch", "r_shoulder_roll", "l_shoulder_roll",
+      "r_shoulder_yaw",   "l_shoulder_yaw",   "r_elbow",         "l_elbow",
+      "r_wrist_yaw",      "l_wrist_yaw",      "r_wrist_pitch",   "l_wrist_pitch",
+      "neck_yaw",         "head_pitch"};
+  return j;
+}
+
 // Keypoints are stored name->vec3 / name->confidence. std::map (ordered) is used
 // deliberately so iteration order is deterministic — important for golden tests
 // that compare per-keypoint outputs against the Python reference.

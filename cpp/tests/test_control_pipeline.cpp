@@ -13,7 +13,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -694,8 +696,14 @@ class NullPublisher : public Publisher {
 };
 
 struct RealSafetyRig {
-  explicit RealSafetyRig(const std::string& fixture)
-      : yaml(default_cfg()),
+  // violation_factor: filter.velocity_violation_factor override (default.yaml: 5).
+  explicit RealSafetyRig(const std::string& fixture,
+                         std::optional<double> violation_factor = std::nullopt)
+      : yaml([&] {
+          YAML::Node y = default_cfg();
+          if (violation_factor) y["filter"]["velocity_violation_factor"] = *violation_factor;
+          return y;
+        }()),
         scfg([this] {
           SafetyConfig c = build_safety_config(yaml, 1.0 / 60.0, true, "mock");
           c.watchdog_thread = false;
@@ -729,10 +737,13 @@ struct RealSafetyRig {
 // arm_circle: the operator keeps moving while the deadman is released, so the
 // filter's target drifts from the held (sent) pose. A press between the two
 // reads must not command toward that unreseeded target on its frame (Python
-// test_hw_safety_rr6 item 2).
+// test_hw_safety_rr6 item 2). Violation factor 50 (= config/filter.yaml, ubp.yaml):
+// with default.yaml's 5 the now-limited r_shoulder_yaw target (1.17 rad from the
+// sent pose after the release) trips the 5x velocity-violation hold for frames
+// 60..68 (re-review #8), so nothing would move on frame 61.
 TEST(ControlPipeline, Rr6PressBetweenTheTwoDeadmanReadsDoesNotCommandUnreseeded) {
   LogCapture logs;
-  RealSafetyRig rig("arm_circle.jsonl");
+  RealSafetyRig rig("arm_circle.jsonl", 50.0);
   std::vector<JointMap> sent_after;
   for (std::size_t i = 0; i < 75; ++i) {
     if (i >= 50 && i < 60) rig.hk.deadman = false;
@@ -751,9 +762,10 @@ TEST(ControlPipeline, Rr6PressBetweenTheTwoDeadmanReadsDoesNotCommandUnreseeded)
 // Re-review #7 F3 (Python test_hw_safety_rr7): the pipeline's sample says held
 // (it reseeds), update()'s own read says released (nothing commanded): the next
 // commanding frame is reseeded again, so its filter step starts from rest.
+// Violation factor 50: see Rr6PressBetweenTheTwoDeadmanReadsDoesNotCommandUnreseeded.
 TEST(ControlPipeline, Rr7ReleaseBetweenTheTwoDeadmanReadsReseedsTheNextFrame) {
   LogCapture logs;
-  RealSafetyRig rig("arm_circle.jsonl");
+  RealSafetyRig rig("arm_circle.jsonl", 50.0);
   std::vector<JointMap> sent, filt;
   for (std::size_t i = 0; i < 70; ++i) {
     rig.hk.deadman = !(i >= 45 && i < 60);
@@ -813,4 +825,85 @@ TEST(ControlPipelineConfig, Rr5BenchFirstTeleopProfile) {
       build_safety_config(load_config(kRepo + "/config/ubp.yaml"), loop_dt, true, "dynamixel");
   EXPECT_EQ(base.max_output_velocity_rad_s, 3.0);  // defaults unchanged
   EXPECT_EQ(base.ramp_to_safe_s, 1.5);
+}
+
+// Re-review #8 (Python test_hw_safety_rr8): every shipped config that has
+// filter.mechanical_limits lists every commanded joint (default.yaml and
+// loose_visibility.yaml had no shoulder_yaw: no limit of any kind), and every
+// full config passes the startup guard.
+TEST(ControlPipelineConfig, Rr8ShippedConfigsLimitEveryCommandedJoint) {
+  const auto& req = required_limit_joints();
+  ASSERT_EQ(req.size(), 14u);
+  for (const char* j : {"r_shoulder_yaw", "l_shoulder_yaw", "r_wrist_yaw", "neck_yaw"})
+    EXPECT_NE(std::find(req.begin(), req.end(), j), req.end()) << j;
+  EXPECT_EQ(std::find(req.begin(), req.end(), "torso_yaw"), req.end());
+  int checked = 0;
+  for (const auto& e : std::filesystem::directory_iterator(kRepo + "/config")) {
+    if (e.path().extension() != ".yaml") continue;
+    const YAML::Node cfg = load_config(e.path());
+    const YAML::Node mech = cfg["filter"] ? cfg["filter"]["mechanical_limits"] : YAML::Node();
+    if (!mech || !mech.IsMap()) continue;
+    ++checked;
+    for (const auto& j : req) EXPECT_TRUE(mech[j]) << e.path().filename().string() << ": " << j;
+    if (cfg["filter"]["one_euro"]) {  // a full config, not an include fragment
+      EXPECT_NO_THROW(ControlPipelineConfig::from_yaml(cfg)) << e.path().filename().string();
+    }
+  }
+  EXPECT_GE(checked, 5);  // bench_first_teleop, default, joint_limit, loose_visibility, ubp
+}
+
+TEST(ControlPipelineConfig, Rr8MissingCommandedJointLimitRefusesToStart) {
+  YAML::Node ubp = load_config(kRepo + "/config/ubp.yaml");
+  ubp["filter"]["mechanical_limits"].remove("r_shoulder_yaw");
+  try {
+    ControlPipelineConfig::from_yaml(ubp);
+    ADD_FAILURE() << "no throw";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("r_shoulder_yaw"), std::string::npos) << e.what();
+  }
+  YAML::Node d = default_cfg();
+  d["filter"]["mechanical_limits"].remove("l_wrist_pitch");
+  d["filter"]["mechanical_limits"].remove("neck_yaw");
+  try {
+    ControlPipelineConfig::from_yaml(d);
+    ADD_FAILURE() << "no throw";
+  } catch (const std::runtime_error& e) {
+    const std::string w = e.what();
+    EXPECT_NE(w.find("l_wrist_pitch"), std::string::npos) << w;
+    EXPECT_NE(w.find("neck_yaw"), std::string::npos) << w;
+  }
+  // torso_yaw is not required (no repo robot model has it; joint_limit.yaml lists none).
+  YAML::Node t = default_cfg();
+  t["filter"]["mechanical_limits"].remove("torso_yaw");
+  EXPECT_NO_THROW(ControlPipelineConfig::from_yaml(t));
+}
+
+// arm_circle rr6/rr7 rig: deadman released 45..59, pressed at 60 (reseed from
+// the sent pose). Before: r_shoulder_yaw had no limits, so the reseeded filter
+// returned the raw target (1.17 rad from the sent pose) and the sent pose
+// slewed to -3.63 rad, past the +-3.14 mechanical range.
+TEST(ControlPipeline, Rr8ReseedAfterDeadmanPressKeepsShoulderYawLimited) {
+  LogCapture logs;
+  RealSafetyRig rig("arm_circle.jsonl");
+  const double max_v = rig.yaml["filter"]["max_velocity_rad_s"].as<double>();
+  const double factor = rig.yaml["filter"]["joint_limits_factor"].as<double>();
+  const YAML::Node mech = load_config(kRepo + "/config/ubp.yaml")["filter"]["mechanical_limits"];
+  const double lo = mech["r_shoulder_yaw"][0].as<double>() * factor;
+  const double hi = mech["r_shoulder_yaw"][1].as<double>() * factor;
+  std::vector<JointMap> sent, filt;
+  for (std::size_t i = 0; i < 90; ++i) {
+    rig.hk.deadman = !(i >= 45 && i < 60);
+    const StepResult r = rig.frame(i);
+    if (i >= 40) ASSERT_EQ(r.stage, Stage::Cmd) << i;
+    filt.push_back(r.filtered ? r.filtered->positions : JointMap{});
+    sent.push_back(rig.safety.sent_pose());
+  }
+  double gap = 0.0;
+  for (const auto& [j, v] : sent[59])
+    if (filt[60].count(j)) gap = std::max(gap, std::abs(filt[60].at(j) - v));
+  EXPECT_LE(gap, max_v * RealSafetyRig::kCycle + 1e-9);  // before: 1.1702 (r_shoulder_yaw)
+  for (std::size_t i = 60; i < 90; ++i) {
+    EXPECT_GE(sent[i].at("r_shoulder_yaw"), lo - 1e-9) << i;  // before: -3.629
+    EXPECT_LE(sent[i].at("r_shoulder_yaw"), hi + 1e-9) << i;
+  }
 }

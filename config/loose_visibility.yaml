@@ -38,11 +38,18 @@ filter:
   mechanical_limits:
     r_shoulder_pitch: [-3.14, 3.14]
     r_shoulder_roll:  [-1.57, 3.14]
+    r_shoulder_yaw:   [-3.14, 3.14]
     r_elbow:          [0.0, 2.79]
+    r_wrist_yaw:      [-3.14, 3.14]
+    r_wrist_pitch:    [-1.57, 1.57]
     l_shoulder_pitch: [-3.14, 3.14]
     l_shoulder_roll:  [-1.57, 3.14]
+    l_shoulder_yaw:   [-3.14, 3.14]
     l_elbow:          [0.0, 2.79]
+    l_wrist_yaw:      [-3.14, 3.14]
+    l_wrist_pitch:    [-1.57, 1.57]
     torso_yaw:        [-1.57, 1.57]
+    neck_yaw:         [-1.57, 1.57]
     head_pitch:       [-1.0, 1.0]
 
 publisher:

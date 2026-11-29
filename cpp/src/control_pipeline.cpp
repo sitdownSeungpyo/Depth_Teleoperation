@@ -285,6 +285,14 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
   const double max_v = get_double(f, "max_velocity_rad_s", "filter.max_velocity_rad_s");
   const YAML::Node mech = require(f, "mechanical_limits", "filter.mechanical_limits");
   if (!mech.IsMap()) throw std::runtime_error("config: filter.mechanical_limits must be a mapping");
+  // Fail closed (Python build_filter): an unlisted joint would be commanded with
+  // no soft limit, velocity / acceleration clamp or violation check (re-review #8).
+  std::string missing;
+  for (const auto& j : required_limit_joints())
+    if (!present(child(mech, j.c_str()))) missing += (missing.empty() ? "" : ", ") + j;
+  if (!missing.empty())
+    throw std::runtime_error("config: filter.mechanical_limits has no entry for " + missing +
+                             "; refusing to command a joint without position / velocity limits");
   for (const auto& kv : mech) {
     const auto joint = kv.first.as<std::string>();
     const std::string path = "filter.mechanical_limits." + joint;

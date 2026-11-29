@@ -136,7 +136,8 @@ class _BlipHK:
 
 
 def test_f3_release_between_the_two_reads_reseeds_the_next_frame() -> None:
-    step, safety, _hk, clock, frames, reseeds = R6._rig("arm_circle.jsonl")
+    # Violation factor 50 (ubp.yaml): see test_hw_safety_rr6 item 2 (re-review #8).
+    step, safety, _hk, clock, frames, reseeds = R6._rig("arm_circle.jsonl", velocity_violation_factor=50.0)
     hk = _BlipHK()
     safety._hotkey = hk  # noqa: SLF001
     ts: list[float] = []

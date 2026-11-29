@@ -203,8 +203,12 @@ def test_item2_update_honours_the_pipeline_deadman_sample() -> None:
     assert s.hold_latched() is None and pub.sent[-1]["a"] > 0.0
 
 
-def _rig(fixture: str) -> tuple[TeleopStep, SafetyLayer, _FlipHK, list[float], list[Any], list[float]]:
+def _rig(
+    fixture: str, velocity_violation_factor: float | None = None
+) -> tuple[TeleopStep, SafetyLayer, _FlipHK, list[float], list[Any], list[float]]:
     cfg = load_config(ROOT / "config" / "default.yaml")
+    if velocity_violation_factor is not None:
+        cfg["filter"]["velocity_violation_factor"] = velocity_violation_factor
     tracker = MockTracker(ROOT / "tests" / "fixtures" / fixture, loop=False)
     tracker._load()
     clock = [0.0]
@@ -228,8 +232,12 @@ def _rig(fixture: str) -> tuple[TeleopStep, SafetyLayer, _FlipHK, list[float], l
 
 def test_item2_press_between_the_two_reads_does_not_command_unreseeded() -> None:
     # arm_circle: the operator keeps moving while the deadman is released, so
-    # the filter's target drifts away from the held (sent) pose.
-    step, safety, hk, clock, frames, reseeds = _rig("arm_circle.jsonl")
+    # the filter's target drifts away from the held (sent) pose. Violation factor
+    # 50 (= config/filter.yaml, ubp.yaml): with default.yaml's 5 the now-limited
+    # r_shoulder_yaw target (1.17 rad from the sent pose after the release)
+    # trips the 5x velocity-violation hold for frames 60..68 (re-review #8), so
+    # nothing would move on frame 61.
+    step, safety, hk, clock, frames, reseeds = _rig("arm_circle.jsonl", velocity_violation_factor=50.0)
     sent_after: list[dict[str, float]] = []
     ts: list[float] = []
     try:
