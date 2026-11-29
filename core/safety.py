@@ -56,6 +56,7 @@ class PynputHotkey:
         self._wanted = {k.lower() for k in keys}
         self._held: set[str] = set()
         self._pressed: dict[str, float] = {}  # press edges not consumed yet -> press time
+        self._polled: dict[str, float] = {}  # key -> clock time of its last take_press_edge()
         self._clock = clock
         self._lock = threading.Lock()
         self._listener: Any = None
@@ -103,9 +104,27 @@ class PynputHotkey:
         with self._lock:
             return self._pressed.pop(key.lower(), None)
 
+    def take_press_edge(self, key: str) -> tuple[float, float, float] | None:
+        """As take_press_time(), as (window_start, press_t, now): window_start is
+        the clock time of the previous call for ``key`` (or of start()), i.e. the
+        start of the poll window that saw the press, now this call's time. Every
+        call is a poll. C++ Win32HotkeyBackend ResetEdge (released_at =
+        previous poll; hw-safety re-review #7 F1)."""
+        with self._lock:
+            k = key.lower()
+            now = self._clock()
+            press_t = self._pressed.pop(k, None)
+            window_start = self._polled.get(k, press_t)
+            self._polled[k] = now
+        if press_t is None:
+            return None
+        return (press_t if window_start is None else window_start), press_t, now
+
     def start(self) -> None:
         with self._lock:
             self._pressed.clear()  # no edge from before this run
+            now = self._clock()
+            self._polled = {k: now for k in self._wanted}  # first poll window opens here
         try:
             from pynput.keyboard import Listener  # type: ignore
         except ImportError:
@@ -306,6 +325,11 @@ class SafetyLayer:
 
     # ------------------------------------------------------------------ E-stop
     @property
+    def cycle_dt_s(self) -> float:
+        """The control cycle this layer was configured with (read-only)."""
+        return self._cfg.cycle_dt_s
+
+    @property
     def estopped(self) -> bool:
         return self._estopped
 
@@ -404,7 +428,9 @@ class SafetyLayer:
         """Clear the E-stop latch.
 
         Refused (returns False) while the deadman is held: the operator must
-        release it and press it again. Output then resumes through the slew
+        release it and press it again. Also refused while the E-stop key is
+        held or its tap is still unread (it would re-latch at the next check;
+        re-review #7 F4). Output then resumes through the slew
         limiter starting from the held pose (no jump).
         """
         return self._reset_estop(None)
@@ -425,6 +451,10 @@ class SafetyLayer:
             if press_t is not None and self._estop_time is not None and press_t < self._estop_time:
                 refused = ("E-stop reset refused: the reset was pressed before this E-stop "
                            "latched (press it again)")
+            elif self._estop_key_active():
+                # Held (or tapped, edge unread): the next check would re-latch at
+                # once; refuse instead of reporting a reset (re-review #7 F4).
+                refused = "E-stop reset refused: release the E-stop key first"
             elif self._deadman_held():
                 refused = "E-stop reset refused: release the deadman first"
             else:
@@ -451,14 +481,19 @@ class SafetyLayer:
         update(), note_alive() and watchdog_tick(): a tap during update()-free
         stretches (calibration, retarget errors, before the first command) is
         not lost (hw-safety re-review #5 item 1). Lock NOT held."""
+        if self._estop_key_active():
+            self.trigger_estop("estop hotkey")
+
+    def _estop_key_active(self) -> bool:
+        """The estop key is held or was pressed since the last check (the edge
+        is consumed). Lock-free on this layer (hotkey lock only)."""
         hk = self._hotkey
         if hk is None:
-            return
+            return False
         consume = getattr(hk, "consume_press", None)
         # Always consume (also while held): a stale edge must not re-latch after a reset.
         tapped = bool(consume(self._cfg.estop_key)) if callable(consume) else False
-        if tapped or hk.is_pressed(self._cfg.estop_key):
-            self.trigger_estop("estop hotkey")
+        return tapped or bool(hk.is_pressed(self._cfg.estop_key))
 
     def _maybe_ramp(
         self, command: JointCommand, mean_confidence: float, now: float
@@ -622,7 +657,7 @@ class SafetyLayer:
     # ------------------------------------------------------------------ main path
     def update(
         self, command: JointCommand, mean_confidence: float = 1.0, deadman: bool | None = None
-    ) -> None:
+    ) -> bool:
         """Forward a (possibly safety-adjusted) command to the wrapped publisher.
 
         ``deadman``: the caller's deadman sample of this frame (TeleopStep's
@@ -630,7 +665,14 @@ class SafetyLayer:
         sample AND this call's own read say so: a press landing between the two
         reads neither commands nor clears a HOLD on a frame the pipeline judged
         paused (it resyncs on the next one), and a release in between is still
-        honoured now (re-review #6 item 2). None = this call's read only."""
+        honoured now (re-review #6 item 2). None = this call's read only.
+
+        Returns True when this call TRACKED ``command`` (the teleop path: held,
+        not E-stopped, no HOLD; also when no joint had a slew reference yet and
+        nothing was ever sent — there is nothing to reseed from); False when it
+        held or ramped under a HOLD. On False the pipeline resyncs on its next
+        commanding frame, also when its own deadman sample said held
+        (re-review #7 F3)."""
         self._check_estop_key()
         with self._lock:
             now = self._clock()
@@ -638,7 +680,7 @@ class SafetyLayer:
                 # Not a valid command: hold, and do NOT refresh liveness.
                 self._log_nonfinite(now)
                 self._hold(now)
-                return
+                return False
             self._last_update = now
             self._armed = True
             held = self._deadman_held() and (deadman is None or deadman)
@@ -651,7 +693,7 @@ class SafetyLayer:
             if self._estopped or not held:
                 # Hold the last command actually sent; never synthesise a pose.
                 self._hold(now)
-                return
+                return False
             if self._hold_latched is not None:
                 # Operator HOLD: no teleop tracking — but the D8 grace -> ramp ->
                 # E-stop sequence still runs (re-review #4 F6, user-approved D8):
@@ -665,27 +707,30 @@ class SafetyLayer:
                 )
                 if not self._loss.ramping:
                     self._hold(now)
-                    return
+                    return False
                 command = ramped
                 out = self._slew(command, now)
                 if not _all_finite(out):
                     self._log_nonfinite(now)
                     self._hold(now)
-                    return
+                    return False
                 if not out and not self._sent_pose:
-                    return  # nothing ever sent: no pose to ramp from (re-review #5 item 3)
+                    return False  # nothing ever sent: no pose to ramp from (re-review #5 item 3)
                 self._send_locked(out, command, now)
-                return
+                return False
 
             conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
             out = self._slew(self._maybe_ramp(command, conf, now), now)
             if not _all_finite(out):  # e.g. a non-finite safe_pose
                 self._log_nonfinite(now)
                 self._hold(now)
-                return
+                return False
             if not out and not self._sent_pose:
-                return  # no joint has a reference and nothing was ever sent
+                # no joint has a reference and nothing was ever sent: the
+                # tracking path, with nothing a resync could reseed from
+                return True
             self._send_locked(out, command, now)
+            return True
 
     def _send_locked(self, out: dict[str, float], command: JointCommand, now: float) -> None:
         """Merge ``out`` into the sent pose and send it. Lock held."""

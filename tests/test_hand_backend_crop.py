@@ -224,6 +224,28 @@ def test_orientation_gate_allowance_is_per_frame_step_not_since_last_accepted() 
     assert d.source == "held"
 
 
+def test_orientation_gate_counts_dropout_time_at_the_real_wrist_rate() -> None:
+    # hw-safety re-review #7 F2: real 7.5 rad/s rotation (0.25 rad/frame at 30 fps)
+    # across a 3-frame dropout. With a one-frame allowance (0.79 rad) the 1.0 rad
+    # change on return was gate-held ~100 ms and then emitted as a 1.75 rad step.
+    be = MediaPipeHandBackend("unused.task")
+    srcs, rots = [], []
+    for k in range(10):
+        dets = {} if 4 <= k < 7 else {"left": _det("left", _rz(0.25 * k))}
+        (d,) = be._temporal(dets, {"left"}, 33 * k)
+        srcs.append(d.source)
+        rots.append(hand_rotation(d.landmarks))
+    assert srcs == ["", "", "", "", "held", "held", "held", "", "", ""]
+    steps = [rotation_angle(a, b) for a, b in zip(rots, rots[1:])]
+    assert max(steps) == pytest.approx(1.0, abs=1e-6)  # the dropout's own change, once
+    # gate-held frames still do not widen it: flip held, dropout, flip again
+    be2 = MediaPipeHandBackend("unused.task")
+    be2._temporal({"left": _det("left", np.eye(3))}, {"left"}, 0)
+    assert be2._temporal({"left": _det("left", _rz(2.5))}, {"left"}, 40)[0].source == "held"
+    assert [d.source for d in be2._temporal({}, {"left"}, 80)] == ["held"]
+    assert be2._temporal({"left": _det("left", _rz(2.5))}, {"left"}, 120)[0].source == "held"
+
+
 def test_real_rotation_is_never_held() -> None:
     be = MediaPipeHandBackend("unused.task")
     for k in range(30):  # 0.25 rad/frame at 30 fps = 7.5 rad/s, below the 24 rad/s gate

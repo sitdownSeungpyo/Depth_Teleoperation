@@ -292,20 +292,33 @@ def _poll_reset_key(safety: SafetyLayer, hotkey: Any, reset_key: str, was_presse
     reset the latch and log the outcome. Returns the current pressed state for
     the next call.
 
-    With a timestamped backend (PynputHotkey.take_press_time) the edge is the
+    With a timestamped backend (PynputHotkey.take_press_edge) the edge is the
     listener's press edge, consumed on EVERY call (also when not E-stopped), so
-    a tap during the loop's wait is not lost; reset_estop_pressed_at() refuses
-    it while the deadman is held and when it was pressed before the current
-    latch, e.g. R, then an ESC tap or a stall latched by the watchdog thread
-    while the loop waited (hw-safety re-review #6 item 1; C++
-    AppRunner::poll_human). A level-only backend: level edge, reset_estop()."""
+    a tap during the loop's wait is not lost. As C++ AppRunner::poll_human
+    (hw-safety re-review #7 F1): an edge older than 2 control cycles is ignored
+    (stale: the loop was blocked), and reset_estop_pressed_at() gets the start
+    of the poll window that saw the press (the previous call), so a latch
+    anywhere in that window refuses it — R pressed before an ESC tap or a
+    watchdog-thread latch, and also ESC + R inside one window (re-review #6
+    item 1). Refused while the deadman or the E-stop key is held. A level-only
+    backend: level edge, reset_estop()."""
     if hotkey is None:
         return False
     pressed = bool(hotkey.is_pressed(reset_key))
-    take = getattr(hotkey, "take_press_time", None)
+    take = getattr(hotkey, "take_press_edge", None)
     if callable(take):
-        press_t = take(reset_key)
-        edge = press_t is not None
+        got = take(reset_key)
+        edge = got is not None
+        if got is not None:
+            window_start, press_t, now = got
+            age = now - press_t
+            if age > 2.0 * safety.cycle_dt_s:
+                log.warning("E-stop reset key (%s) edge ignored: stale (%.3f s old); press it "
+                            "again", reset_key, age)
+                return pressed
+            press_t = min(window_start, press_t)
+        else:
+            press_t = None
     else:
         press_t, edge = None, pressed and not was_pressed
     if edge and safety.estopped:

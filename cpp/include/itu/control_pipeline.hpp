@@ -51,6 +51,14 @@ class SafetyCalls {
   // nullopt).
   virtual void update(const JointCommand& command, double mean_confidence,
                       std::optional<bool> deadman_sample) = 0;
+  // As update(), returning whether it TRACKED the command (SafetyLayer::update;
+  // false -> the pipeline resyncs on its next commanding frame, re-review #7
+  // F3). Default (test spies): update(), tracked.
+  virtual bool update_tracked(const JointCommand& command, double mean_confidence,
+                              std::optional<bool> deadman_sample) {
+    update(command, mean_confidence, deadman_sample);
+    return true;
+  }
   virtual void note_alive() = 0;
   virtual void trigger_estop(const std::string& reason) = 0;
   // Interruption check (TeleopStep._resync_after_interruption). Defaults: never
@@ -69,6 +77,9 @@ class SafetyLayerCalls final : public SafetyCalls {
   explicit SafetyLayerCalls(SafetyLayer& s) : s_(s) {}
   void update(const JointCommand& c, double conf, std::optional<bool> deadman) override {
     s_.update(c, conf, deadman);
+  }
+  bool update_tracked(const JointCommand& c, double conf, std::optional<bool> deadman) override {
+    return s_.update(c, conf, deadman);
   }
   void note_alive() override { s_.note_alive(); }
   void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }

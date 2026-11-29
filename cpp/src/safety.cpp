@@ -226,6 +226,10 @@ bool SafetyLayer::reset_estop_impl(const std::string* only_reason, const double*
     if (press_t != nullptr && estop_time_.has_value() && *press_t < *estop_time_) {
       refused = "E-stop reset refused: the reset was pressed before this E-stop latched "
                 "(press it again)";
+    } else if (hotkey_ != nullptr && hotkey_->is_pressed(cfg_.estop_key)) {
+      // Held (or tapped, edge unread): the next check would re-latch at once;
+      // refuse instead of reporting a reset (re-review #7 F4; Python _reset_estop).
+      refused = "E-stop reset refused: release the E-stop key first";
     } else if (only_reason != nullptr) {
       bool only = true;
       std::string all;
@@ -445,7 +449,7 @@ void SafetyLayer::log_nonfinite_locked(double now) {
   }
 }
 
-void SafetyLayer::update(const JointCommand& command, double mean_confidence,
+bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
                          std::optional<bool> deadman_sample) {
   check_estop_key();  // may latch (takes mtx_ itself) — must run before we lock
   std::lock_guard<std::mutex> lk(mtx_);
@@ -454,7 +458,7 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence,
     // Not a valid command: hold, and do NOT refresh liveness.
     log_nonfinite_locked(now);
     hold_locked(now);
-    return;
+    return false;
   }
   last_update_ = now;
   armed_ = true;
@@ -470,7 +474,7 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence,
   if (estopped_.load() || !held) {
     // Hold the last command actually sent; never synthesise a pose.
     hold_locked(now);
-    return;
+    return false;
   }
 
   const double conf = std::isfinite(mean_confidence) ? mean_confidence : 0.0;
@@ -484,26 +488,28 @@ void SafetyLayer::update(const JointCommand& command, double mean_confidence,
     const JointCommand ramped = maybe_ramp_locked(base, conf, now);
     if (!loss_.ramping) {
       hold_locked(now);
-      return;
+      return false;
     }
     const JointMap out = slew_locked(ramped, now);
     if (!all_finite(out)) {
       log_nonfinite_locked(now);
       hold_locked(now);
-      return;
+      return false;
     }
-    if (out.empty() && sent_pose_.empty()) return;  // nothing ever sent (re-review #5 item 3)
+    if (out.empty() && sent_pose_.empty()) return false;  // nothing ever sent (re-review #5 item 3)
     send_locked(out, ramped, now);
-    return;
+    return false;  // ramped, not tracked
   }
   const JointMap out = slew_locked(maybe_ramp_locked(command, conf, now), now);
   if (!all_finite(out)) {  // e.g. a non-finite safe_pose
     log_nonfinite_locked(now);
     hold_locked(now);
-    return;
+    return false;
   }
-  if (out.empty() && sent_pose_.empty()) return;  // no reference, nothing ever sent
+  // No reference, nothing ever sent: the tracking path, nothing to reseed from.
+  if (out.empty() && sent_pose_.empty()) return true;
   send_locked(out, command, now);
+  return true;
 }
 
 void SafetyLayer::send_locked(const JointMap& out, const JointCommand& command, double now) {

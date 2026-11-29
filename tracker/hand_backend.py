@@ -113,7 +113,15 @@ CROP_SIZE_HYST = 0.15
 # current orientation, so widening the gate with every held frame opened it
 # (>= pi after 4 frames at 25 fps) exactly during MediaPipe's palm-flip
 # sequences (wt_sofie: alternating ~2.5 rad flips accepted on the 2nd-3rd frame).
+# Time the side had NO hand (dropout bridge) is still real time the wrist could
+# turn in: the reference time is the later of the last accepted and the last
+# gate-held frame of the side, and the gap beyond one frame step counts at
+# ORI_BRIDGE_RATE_RAD_S, the real-wrist bound (hw-safety re-review #7 F2: a real
+# 7.5 rad/s turn across a 3-frame dropout was held ~100 ms, then emitted as one
+# 1.75 rad step). Not at ORI_MAX_RATE_RAD_S: that let a 2.5 rad flip through
+# after a 2-frame dropout at 25 fps (2.88 rad allowance).
 ORI_MAX_RATE_RAD_S = 24.0  # ~0.8 rad/frame at 30 fps; real wrist rotation stays < 10 rad/s
+ORI_BRIDGE_RATE_RAD_S = 10.0  # per s of dropout gap beyond one frame step
 ORI_CONFIRM = 3
 ORI_RESET_MS = 200
 # Dropout bridge: a side with a body wrist but no hand this frame re-emits its
@@ -353,6 +361,7 @@ class MediaPipeHandBackend(HandBackend):
         # side -> (last accepted HandDetection, its rotation or None, timestamp_ms)
         self._last: dict[str, tuple[HandDetection, NDArray[np.float64] | None, int]] = {}
         self._pending: dict[str, int] = {}
+        self._gate_held_ts: dict[str, int] = {}  # side -> timestamp_ms of its last gate-held frame
         self._prev_call_ts: int | None = None  # timestamp_ms of the previous _temporal call
         # palm-orientation smoothing per side: (filter, last output, its timestamp)
         self._ori_filters: dict[str, tuple[_OrientationFilter, HandDetection, int]] = {}
@@ -365,6 +374,7 @@ class MediaPipeHandBackend(HandBackend):
         orientation filters, crop sizes): a new operator was acquired."""
         self._last.clear()
         self._pending.clear()
+        self._gate_held_ts.clear()
         self._prev_call_ts = None
         self._ori_filters.clear()
         self._crop_size.clear()
@@ -557,6 +567,7 @@ class MediaPipeHandBackend(HandBackend):
                 last = None
                 self._last.pop(side, None)
                 self._pending[side] = 0
+                self._gate_held_ts.pop(side, None)
             det = dets.get(side)
             if det is None:
                 if last is not None and side in sides and ts - last[2] <= HOLD_MAX_MS:
@@ -565,11 +576,16 @@ class MediaPipeHandBackend(HandBackend):
                 continue
             rot = hand_rotation(det.landmarks)
             if last is not None and rot is not None and last[1] is not None:
-                # frame step, not time since the last accepted hand (ORI_* comment)
-                dt = max(ts - (last[2] if prev_ts is None else prev_ts), 1) / 1000.0
-                if (rotation_angle(last[1], rot) > ORI_MAX_RATE_RAD_S * dt
+                # one frame step at the gate rate, the rest of the gap since the
+                # side's reference frame at the real-wrist rate (ORI_* comment)
+                ref_ts = max(last[2], self._gate_held_ts.get(side, last[2]))
+                gap = max(ts - ref_ts, 1) / 1000.0
+                step = min(max(ts - (ref_ts if prev_ts is None else prev_ts), 1) / 1000.0, gap)
+                allowance = ORI_MAX_RATE_RAD_S * step + ORI_BRIDGE_RATE_RAD_S * (gap - step)
+                if (rotation_angle(last[1], rot) > allowance
                         and self._pending.get(side, 0) < ORI_CONFIRM):
                     self._pending[side] = self._pending.get(side, 0) + 1
+                    self._gate_held_ts[side] = ts
                     out.append(replace(last[0], source="held"))
                     self.stats["ori_held"] += 1
                     continue

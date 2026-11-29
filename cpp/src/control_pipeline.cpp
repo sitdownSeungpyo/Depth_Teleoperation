@@ -618,7 +618,10 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   }
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
-  safety_->update(cmd, res.mean_confidence, deadman);
+  // Not tracked although the resync sample said held (e.g. update()'s own
+  // deadman read saw a release): reseed on the next commanding frame
+  // (re-review #7 F3; Python TeleopStep).
+  if (!safety_->update_tracked(cmd, res.mean_confidence, deadman)) resync_ = true;
   remember_filtered(cmd);
   last_usable_t_ = now;
   res.stage = StepResult::Stage::Cmd;
@@ -740,7 +743,10 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
   }
 
   JointCommand cmd = filter_(targets, now, frame.timestamp);
-  safety_->update(cmd, res.mean_confidence, deadman);
+  // Not tracked although the resync sample said held (e.g. update()'s own
+  // deadman read saw a release): reseed on the next commanding frame
+  // (re-review #7 F3; Python TeleopStep).
+  if (!safety_->update_tracked(cmd, res.mean_confidence, deadman)) resync_ = true;
   remember_filtered(cmd);
   last_usable_t_ = now;
   for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // next frame warm-starts here

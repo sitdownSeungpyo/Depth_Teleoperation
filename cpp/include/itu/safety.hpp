@@ -140,7 +140,12 @@ class SafetyLayer {
   // reads neither commands nor clears a HOLD on a frame the pipeline judged
   // paused (it resyncs on the next one), and a release in between is still
   // honoured now (re-review #6 item 2). nullopt = this call's read only.
-  void update(const JointCommand& command, double mean_confidence = 1.0,
+  // Returns true when this call TRACKED the command (the teleop path: held, not
+  // E-stopped, no HOLD; also when no joint had a slew reference yet and nothing
+  // was ever sent — nothing to reseed from); false when it held or ramped under
+  // a HOLD. On false the pipeline resyncs on its next commanding frame, also
+  // when its own deadman sample said held (re-review #7 F3; Python update()).
+  bool update(const JointCommand& command, double mean_confidence = 1.0,
               std::optional<bool> deadman_sample = std::nullopt);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
   // publisher fault. Called by the watchdog thread; public for tests. Both

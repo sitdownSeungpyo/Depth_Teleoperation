@@ -10,8 +10,10 @@ safety:
   # 출력 slew 한계 3.0 -> 1.0 rad/s (D8 ramp 도 이 한계를 넘지 않음).
   max_output_velocity_rad_s: 1.0
   # D8 ramp 1.5 -> 2.0 s: cosine ramp 최고 속도 π/(2·2.0)·Δ ≈ 0.79·Δ rad/s.
-  # grace(0.5) + ramp(2.0) = 2.5 s < source_estop_s(3.0 s, ubp 기본 유지).
-  # Δ > ~2.5 rad 이면 slew 1.0 rad/s 때문에 E-stop(3.0 s) 전에 safe_pose 에 못 닿고
+  # ramp 끝 = source_timeout_s(null -> 2·cycle = 0.067 s @30 fps) + 한 cycle(0.033 s,
+  # grace 를 넘긴 첫 update) + grace(0.5) + ramp(2.0) ≈ 2.6 s < source_estop_s(3.0 s,
+  # ubp 기본 유지). ramp 시작(≈0.6 s)부터 E-stop 까지 ≈2.4 s 이므로
+  # Δ > ~2.4 rad 이면 slew 1.0 rad/s 때문에 E-stop(3.0 s) 전에 safe_pose 에 못 닿고
   # 그 자리에서 정지(E-stop 은 마지막 송신 자세 유지).
   ramp_to_safe_s: 2.0
 

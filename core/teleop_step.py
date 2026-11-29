@@ -635,7 +635,12 @@ class TeleopStep:
             )
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        safety.update(cmd, mean_confidence=mean_conf, deadman=deadman)
+        if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
+            # Not tracked although the resync sample said held (e.g. update()'s
+            # own deadman read saw a release): reseed on the next commanding
+            # frame (hw-safety re-review #7 F3; None, a test spy: tracked, as
+            # C++ SafetyCalls::update_tracked's default).
+            self._resync = True
         self._remember_filtered(cmd)
         self._last_usable_t = now
         return StepResult(
@@ -708,7 +713,12 @@ class TeleopStep:
             return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        safety.update(cmd, mean_confidence=mean_conf, deadman=deadman)
+        if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
+            # Not tracked although the resync sample said held (e.g. update()'s
+            # own deadman read saw a release): reseed on the next commanding
+            # frame (hw-safety re-review #7 F3; None, a test spy: tracked, as
+            # C++ SafetyCalls::update_tracked's default).
+            self._resync = True
         self._remember_filtered(cmd)
         self._last_usable_t = now
         self.ik_seed.update(cmd.positions)  # next frame warm-starts from the filtered pose

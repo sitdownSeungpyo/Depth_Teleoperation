@@ -1016,3 +1016,49 @@ TEST(Safety, Rr6UpdateHonoursThePipelineDeadmanSample) {
   EXPECT_FALSE(s.hold_latched());
   EXPECT_GT(pub.sent().back().at("a"), 0.0);
 }
+
+// Re-review #7 F3 (Python test_hw_safety_rr7): update() reports whether it
+// tracked the command; the pipeline resyncs when it did not.
+TEST(Safety, Rr7UpdateReportsWhetherItTracked) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.max_output_acceleration_rad_s2 = 30.0;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  hot.press("space");
+  EXPECT_TRUE(s.update(cmd({{"a", 0.0}}), 1.0));
+  t = 1.0 / 30.0;
+  EXPECT_FALSE(s.update(cmd({{"a", 0.1}}, t), 1.0, false));  // sample: released
+  hot.release("space");
+  t = 2.0 / 30.0;
+  EXPECT_FALSE(s.update(cmd({{"a", 0.1}}, t), 1.0, true));  // own read: released
+  hot.press("space");
+  t = 3.0 / 30.0;
+  EXPECT_FALSE(s.update(cmd({{"a", kNaN}}, t), 1.0));
+  t = 4.0 / 30.0;
+  EXPECT_TRUE(s.update(cmd({{"a", 0.1}}, t), 1.0, true));
+  s.trigger_estop("x");
+  t = 5.0 / 30.0;
+  EXPECT_FALSE(s.update(cmd({{"a", 0.1}}, t), 1.0));
+}
+
+// Re-review #7 F4 (Python test_hw_safety_rr7): a reset is refused while the
+// E-stop key is held (the next check would re-latch at once).
+TEST(Safety, Rr7ResetRefusedWhileTheEstopKeyIsHeld) {
+  RecordingPublisher pub;
+  FakeHotkey hot;
+  double t = 0.0;
+  SafetyLayer s(&pub, base_cfg(), &hot, [&t] { return t; });
+  hot.press("esc");
+  s.watchdog_tick();
+  ASSERT_TRUE(s.estopped());
+  EXPECT_FALSE(s.reset_estop());  // before: true, re-latched by the next check
+  EXPECT_FALSE(s.reset_estop_pressed_at(1.0));
+  EXPECT_TRUE(s.estopped());
+  hot.release("esc");
+  EXPECT_TRUE(s.reset_estop());
+  t = 1.0 / 30.0;
+  s.watchdog_tick();
+  EXPECT_FALSE(s.estopped());
+}

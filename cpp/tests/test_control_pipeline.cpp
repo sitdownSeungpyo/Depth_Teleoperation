@@ -670,6 +670,7 @@ class FlipHotkey : public HotkeyBackend {
  public:
   bool is_pressed(const std::string& k) override {
     if (k != "space") return false;
+    if (blip) return ++blip_reads == 1;  // only the frame's first read says held
     const bool v = deadman;
     if (flip) {
       flip = false;
@@ -681,6 +682,8 @@ class FlipHotkey : public HotkeyBackend {
   void stop() override {}
   bool deadman = true;
   bool flip = false;
+  bool blip = false;  // re-review #7 F3: pipeline sample held, update()'s read released
+  int blip_reads = 0;
 };
 
 class NullPublisher : public Publisher {
@@ -743,6 +746,33 @@ TEST(ControlPipeline, Rr6PressBetweenTheTwoDeadmanReadsDoesNotCommandUnreseeded)
   for (const auto& [j, v] : sent_after[60])
     if (std::abs(sent_after[61].at(j) - v) > 1e-6) moved = true;
   EXPECT_TRUE(moved);
+}
+
+// Re-review #7 F3 (Python test_hw_safety_rr7): the pipeline's sample says held
+// (it reseeds), update()'s own read says released (nothing commanded): the next
+// commanding frame is reseeded again, so its filter step starts from rest.
+TEST(ControlPipeline, Rr7ReleaseBetweenTheTwoDeadmanReadsReseedsTheNextFrame) {
+  LogCapture logs;
+  RealSafetyRig rig("arm_circle.jsonl");
+  std::vector<JointMap> sent, filt;
+  for (std::size_t i = 0; i < 70; ++i) {
+    rig.hk.deadman = !(i >= 45 && i < 60);
+    rig.hk.blip = i == 60;
+    rig.hk.blip_reads = 0;
+    const StepResult r = rig.frame(i);
+    filt.push_back(r.filtered ? r.filtered->positions : JointMap{});
+    sent.push_back(rig.safety.sent_pose());
+  }
+  EXPECT_EQ(sent[60], sent[59]);  // the blip frame commands nothing
+  bool moved = false;
+  for (const auto& [j, v] : sent[60])
+    if (std::abs(sent[61].at(j) - v) > 1e-6) moved = true;
+  EXPECT_TRUE(moved);
+  // Reseeded at rest: the first filter step is acceleration-limited (30 rad/s^2
+  // x one cycle^2 = 0.033 rad; before: 0.10 rad, continuing frame 60's velocity).
+  const double dt = RealSafetyRig::kCycle;
+  EXPECT_LE(std::abs(filt[61].at("r_shoulder_roll") - sent[60].at("r_shoulder_roll")),
+            30.0 * dt * dt + 1e-6);
 }
 
 // HOLD variant (tpose): the HOLD-clearing press between the two reads clears

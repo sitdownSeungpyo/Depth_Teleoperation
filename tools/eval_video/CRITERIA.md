@@ -94,7 +94,16 @@ Thresholds unchanged; these change what is gated and on which denominator.
    since the last accepted hand, so it widened with every held frame (≥ π after
    4 frames at 25 fps) and let MediaPipe's palm flips through during exactly
    the flip sequences (wt_sofie: alternating ~2.5 rad flips accepted on the
-   2nd–3rd held frame). wt_sofie on 91e84d2 (cached detection, hand
+   2nd–3rd held frame). Since hw-safety re-review #7 F2 the dropout time counts
+   too: the reference time is the later of the side's last accepted and last
+   gate-held frame, and the gap beyond one frame step adds
+   `ORI_BRIDGE_RATE_RAD_S` (10 rad/s, the real-wrist bound) × that time (with the
+   one-frame allowance a real 7.5 rad/s turn across a 3-frame dropout was held
+   ~100 ms, then emitted as one 1.75 rad step; at 24 rad/s a 2.5 rad flip after
+   a 2-frame dropout at 25 fps would pass). Cached detection, 896b29e → F2:
+   wt_sofie A10 0.4034 → 0.4005 (25 fps), A8b wrist 0.714 → 0.719, A3 0.978 →
+   0.980; nsl_anthem A10 0.313 → 0.316, A9 0.099 → 0.099, A8b wrist 0.851 → 0.843,
+   A3 0.979 → 0.979. wt_sofie on 91e84d2 (cached detection, hand
    post-processing replayed): A10 0.403 rad/frame at 25 fps = 0.336 at 30 fps
    (PASS), A8b wrist 0.714. 90-frame
    nsl_anthem smoke, A10 p95: 0.876 (IMAGE crops) → 0.738 (VIDEO crops) →
