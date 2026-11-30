@@ -28,6 +28,9 @@ from numpy.typing import NDArray
 
 from core.numik import ArmPositionIK
 
+# Shortest link (shoulder->elbow, elbow->wrist at the rest pose) RobotModel accepts.
+MIN_LINK_LENGTH_M = 1e-6
+
 
 def _unit(v: NDArray[np.float64]) -> NDArray[np.float64] | None:
     n = float(np.linalg.norm(v))
@@ -93,11 +96,19 @@ class RobotModel:
             sh = ik.body_pos(self.data, "shoulder")
             el = ik.body_pos(self.data, "elbow")
             wr = ik.body_pos(self.data, "wrist")
-            self.arms[side] = _Arm(
-                ik,
-                upper_len=float(np.linalg.norm(el - sh)),
-                lower_len=float(np.linalg.norm(wr - el)),
-            )
+            upper_len = float(np.linalg.norm(el - sh))
+            lower_len = float(np.linalg.norm(wr - el))
+            # A zero-length link has no direction to place a target along and
+            # divides by its length in _limit_step_on_sphere (hw-safety
+            # re-review #8 F4): refuse the model (wrong body names, or bodies
+            # at the same rest position).
+            for what, length in (("upper arm", upper_len), ("forearm", lower_len)):
+                if not length > MIN_LINK_LENGTH_M:
+                    raise ValueError(
+                        f"robot arm {side!r}: {what} length {length!r} m <= "
+                        f"{MIN_LINK_LENGTH_M} m (check shoulder/elbow/wrist_body)"
+                    )
+            self.arms[side] = _Arm(ik, upper_len=upper_len, lower_len=lower_len)
 
     @property
     def joint_qpos(self) -> dict[str, float]:

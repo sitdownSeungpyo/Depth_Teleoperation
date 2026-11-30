@@ -109,8 +109,16 @@ std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle
 // in lockstep mode set it false). require_reference = publisher_kind not in
 // {mock, mujoco, pybullet}. max_output_velocity_rad_s <= 0 (slew limiter off)
 // throws std::invalid_argument for any other publisher kind (sim: warning).
+// position_limits = mechanical_limits(cfg) (the robot's hard range, not x
+// joint_limits_factor; hw-safety re-review #8 F6).
 SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
                                  const std::string& publisher_kind = "mock");
+// filter.mechanical_limits as joint -> (lo, hi) ({} when absent); throws
+// std::runtime_error unless every pair is finite with lo < hi (hw-safety
+// re-review #8 F2). The one check every commanding path goes through
+// (ControlPipelineConfig::from_yaml, build_safety_config). Mirrors
+// core/teleop_step.py mechanical_limits.
+std::map<std::string, std::pair<double, double>> mechanical_limits(const YAML::Node& cfg);
 // tracker.realsense.gravity_up when it is a non-empty sequence (Python truthiness).
 std::optional<Eigen::Vector3d> config_gravity_up(const YAML::Node& cfg);
 

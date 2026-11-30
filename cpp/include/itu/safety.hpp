@@ -60,6 +60,17 @@ struct SafetyConfig {
   // velocity along the step, >= 0, + a dt) dt. Braking is not limited; the D8
   // ramp is exempt. Same value as filter.max_acceleration_rad_s2.
   std::optional<double> max_output_acceleration_rad_s2;
+  // Final per-joint position bound of what is sent, joint -> (lo, hi) rad
+  // (hw-safety re-review #8 F6; build_safety_config: filter.mechanical_limits,
+  // the robot's hard range). Each target — tracked command and D8 ramp alike —
+  // is clamped into it BEFORE the slew stage, so the slewed output lies between
+  // the reference and an in-range target: it never jumps, and it is in range
+  // whenever the reference is (a pose-feedback reference outside the range
+  // slews back in). A joint with no entry is not sent (error logged once).
+  // safe_pose must lie inside it (the SafetyLayer constructor throws
+  // std::invalid_argument otherwise). Empty = no position bound. Python
+  // SafetyConfig.position_limits.
+  std::map<std::string, std::pair<double, double>> position_limits;
 };
 
 inline constexpr double kNonfiniteLogIntervalS = 1.0;
@@ -93,6 +104,8 @@ class SafetyLayer {
  public:
   // hotkey may be null (then fail-closed unless cfg.allow_without_deadman).
   // clock defaults to a monotonic perf-counter (seconds) when left empty.
+  // Throws std::invalid_argument for a non-finite / empty position limit or a
+  // safe_pose value outside its position limit.
   SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBackend* hotkey = nullptr,
               std::function<double()> clock = {});
   ~SafetyLayer();
@@ -198,6 +211,9 @@ class SafetyLayer {
   JointCommand maybe_ramp_locked(const JointCommand& command, double mean_confidence,
                                  double now);
   JointMap slew_locked(const JointCommand& cmd, double now);
+  // cmd with every target clamped to its position limit and joints without one
+  // removed (no-op without position_limits).
+  JointCommand clamp_to_limits_locked(const JointCommand& cmd);
   JointMap robot_pose_locked();
   JointMap feedback_with_backoff_locked(const JointCommand& cmd, double now);
   void hold_locked(double now);
@@ -225,6 +241,7 @@ class SafetyLayer {
   std::optional<JointCommand> last_sent_;  // snapshot of sent_pose_
   std::optional<double> last_send_time_;
   std::set<std::string> noref_logged_;
+  std::set<std::string> clamp_logged_;  // position clamp engaged (once per joint)
   std::optional<double> feedback_retry_at_;
   std::optional<double> feedback_logged_at_;
   std::optional<double> nonfinite_logged_at_;

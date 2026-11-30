@@ -135,6 +135,11 @@ def _build_safety_config(
             None if cfg["filter"].get("max_acceleration_rad_s2") is None
             else float(cfg["filter"]["max_acceleration_rad_s2"])
         ),
+        # POST-FREEZE (re-review #8 F6): final position bound = mechanical limits.
+        position_limits={
+            str(j): (float(lo), float(hi))
+            for j, (lo, hi) in cfg["filter"]["mechanical_limits"].items()
+        },
     )
     return safety_cfg
 

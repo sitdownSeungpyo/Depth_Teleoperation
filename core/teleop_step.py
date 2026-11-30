@@ -67,6 +67,25 @@ def _optional_positive(section: dict[str, Any], key: str) -> float | None:
     return x
 
 
+def mechanical_limits(cfg: dict[str, Any]) -> dict[str, tuple[float, float]]:
+    """``filter.mechanical_limits`` as joint -> (lo, hi); every pair must be
+    finite with lo < hi (ValueError otherwise; hw-safety re-review #8 F2: a
+    [-.inf, .inf] or .nan entry was a joint with no position limit). The one
+    check every commanding path goes through (build_filter and
+    build_safety_config; C++ mechanical_limits())."""
+    out: dict[str, tuple[float, float]] = {}
+    for joint, v in (cfg["filter"].get("mechanical_limits") or {}).items():
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f"filter.mechanical_limits.{joint} must be [lo, hi], got {v!r}")
+        lo, hi = float(v[0]), float(v[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError(
+                f"filter.mechanical_limits.{joint} must be finite with lo < hi, got [{lo!r}, {hi!r}]"
+            )
+        out[str(joint)] = (lo, hi)
+    return out
+
+
 def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
     f_cfg = cfg["filter"]
     one_euro = OneEuroParams(
@@ -83,10 +102,13 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
             + "; refusing to command a joint without position / velocity limits"
         )
     factor = float(f_cfg["joint_limits_factor"])
+    if not (math.isfinite(factor) and factor > 0.0):
+        raise ValueError(f"filter.joint_limits_factor must be finite and > 0, got {factor!r}")
     max_v = float(f_cfg["max_velocity_rad_s"])
+    mech = mechanical_limits(cfg)
     limits = {
         joint: JointLimits(soft_min=lo * factor, soft_max=hi * factor, max_velocity=max_v)
-        for joint, (lo, hi) in f_cfg["mechanical_limits"].items()
+        for joint, (lo, hi) in mech.items()
     }
     return FilterAndLimiter(
         one_euro=one_euro,
@@ -167,6 +189,12 @@ def build_safety_config(
         require_reference=publisher_kind not in SIM_PUBLISHERS,
         # Same speed-up limit as the filter (hw-safety re-review #3, item 2).
         max_output_acceleration_rad_s2=acc,
+        # Final position bound of what is sent = the MECHANICAL limits (not
+        # x joint_limits_factor): the filter already clamps to the soft limits,
+        # so this never engages in normal operation; it bounds what bypasses
+        # or follows the filter (D8 ramp, a factor > 1) by the robot's hard
+        # range (hw-safety re-review #8 F6).
+        position_limits=mechanical_limits(cfg),
     )
 
 

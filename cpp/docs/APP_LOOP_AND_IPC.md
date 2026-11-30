@@ -878,7 +878,12 @@ Filter note (F3, documentation only): the joint filter drops a joint's update wh
 with `max_velocity_rad_s: 8` allows 400 rad/s (13 rad per 33 ms frame) — larger than any
 joint range, so that check is effectively **disabled** there; only `default.yaml` (5.0)
 keeps it. The per-step velocity clamp and the safety slew limiter still bound the output.
-Defaults are unchanged.
+Defaults are unchanged. With `default.yaml` a held joint's reference stays at the held
+value with dt = one frame, so the hold lasts while the target stays > 5 · 6 / 30 = 1.0 rad
+away (e.g. after a reseed); it is logged once at its start and once, with its duration,
+at its end (re-review #8 F3, Python and C++). A joint with no `filter.mechanical_limits`
+entry is never output by the filter (re-review #8 F1), and the safety layer clamps every
+sent target to the mechanical limits before its slew stage (F6).
 
 Consequences that the fixtures assert, identically in `run_reference.py` and C++:
 

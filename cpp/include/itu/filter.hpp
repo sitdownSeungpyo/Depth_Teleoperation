@@ -67,6 +67,8 @@ struct JointLimiterConfig {
 
 // Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard. A joint
 // output before but missing from the input is held at its last output value.
+// A joint with no entry in limiter.limits is never output (dropped, warned once
+// per joint; hw-safety re-review #8 F1).
 class FilterAndLimiter {
  public:
   FilterAndLimiter(OneEuroParams one_euro, JointLimiterConfig limiter)
@@ -81,11 +83,13 @@ class FilterAndLimiter {
     last_.reset();
     prev_.clear();
     vel_.clear();
-    velocity_warned_.clear();
+    violation_hold_.clear();
+    unlimited_warned_.clear();
   }
   // Restart the given joints from `positions` (e.g. the pose actually sent after
   // a D8 ramp / E-stop): reference = value at `timestamp`, velocity 0, OneEuro
-  // state reset (Python FilterAndLimiter.reseed).
+  // state reset (Python FilterAndLimiter.reseed). Joints without limits are
+  // ignored (never output).
   void reseed(const JointMap& positions, double timestamp);
 
  private:
@@ -99,9 +103,12 @@ class FilterAndLimiter {
   std::map<std::string, std::pair<double, double>> prev_;
   // Per-joint velocity of the last output step (rad/s; 0 when held/reseeded).
   std::map<std::string, double> vel_;
-  // Joints currently in a velocity-violation episode (warned once; re-armed when
-  // the joint passes the velocity check again).
-  std::set<std::string> velocity_warned_;
+  // Joints in a velocity-violation hold episode -> (timestamp of the first held
+  // sample, samples held): logged at its start and, with the duration, at its
+  // end (the joint passes the check again). Python _violation_hold.
+  std::map<std::string, std::pair<double, int>> violation_hold_;
+  // Joints dropped for having no limits (warned once each).
+  std::set<std::string> unlimited_warned_;
 };
 
 // Build a JointLimiterConfig from per-joint mechanical (min,max) bounds.

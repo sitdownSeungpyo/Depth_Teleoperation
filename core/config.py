@@ -16,6 +16,7 @@ no ``include:`` key loads exactly as before — backward compatible.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,10 @@ def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
         lo, hi = float(v[0]), float(v[1])
         if lo > hi:
             raise ValueError(f"{where}.{joint}: lo > hi ({lo} > {hi})")
+        # Non-finite bounds are no limit at all (hw-safety re-review #8 F2);
+        # NaN also fails every comparison above.
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise ValueError(f"{where}.{joint} must be finite, got [{lo!r}, {hi!r}]")
         return lo, hi
 
     ik = {_canonical(str(k)): _pair("robot.joint_limits", k, v)

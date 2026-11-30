@@ -1,6 +1,7 @@
 #include "itu/filter.hpp"
 
 #include "golden_common.hpp"
+#include "log_capture.hpp"
 
 #include <gtest/gtest.h>
 
@@ -38,6 +39,7 @@ TEST(Filter, FilterAndLimiterClampsPosition) {
 
 TEST(Filter, FilterAndLimiterHoldsOnNonFinite) {
   JointLimiterConfig cfg;
+  cfg.limits["j"] = JointLimits{-10.0, 10.0, 100.0};  // unlimited joints are never output
   FilterAndLimiter fl(OneEuroParams{}, cfg);
   fl({{"j", 0.3}}, 0.0, 0.0);
   JointCommand cmd = fl({{"j", std::nan("")}}, 0.1, 0.1);
@@ -239,4 +241,31 @@ TEST(Filter, CoordinatedLimiterContinuousAtLimitAndReseed) {
                            1.0 + 1.0 / 30.0, 1.0);
   // From rest: step <= a dt^2 = 30 / 900.
   EXPECT_NEAR(c.positions.at("l_shoulder_yaw"), 1.0 + 30.0 / 900.0, 1e-9);
+}
+
+// hw-safety re-review #8 F1 (Python test_hw_safety_rr9 test_f1_*): a joint with
+// no limits is never output (before: passed unclamped, e.g. Mode A torso_yaw
+// with config/ubp.yaml), warned once; a non-finite value of it still holds the
+// frame; reseed() ignores it.
+TEST(Filter, Rr9JointWithoutLimitsIsDroppedAndWarnedOnce) {
+  itu::test_support::LogCapture cap;
+  JointLimiterConfig cfg;
+  cfg.limits["a"] = JointLimits{-1.0, 1.0, 10.0};
+  FilterAndLimiter fl(OneEuroParams{1e6, 0.0, 1.0}, cfg);
+  constexpr double kCycle = 1.0 / 30.0;
+  for (int i = 0; i < 5; ++i) {
+    const JointCommand c = fl({{"a", 0.1 * i}, {"torso_yaw", 3.0}}, i * kCycle, i * kCycle);
+    ASSERT_EQ(c.positions.size(), 1u) << i;
+    EXPECT_TRUE(c.positions.count("a")) << i;
+  }
+  const JointCommand held =
+      fl({{"a", 0.9}, {"torso_yaw", std::nan("")}}, 5 * kCycle, 5 * kCycle);
+  ASSERT_EQ(held.positions.size(), 1u);
+  EXPECT_NEAR(held.positions.at("a"), 0.4, 1e-5);  // the last command
+  EXPECT_EQ(cap.count(LogLevel::Warn, "torso_yaw has no filter limits"), 1);
+
+  FilterAndLimiter f2(OneEuroParams{1e6, 0.0, 1.0}, cfg);
+  f2.reseed({{"a", 0.2}, {"torso_yaw", 1.0}}, 0.0);  // e.g. pose feedback with an extra joint
+  const JointCommand c = f2({{"a", 0.2}}, kCycle, kCycle);
+  EXPECT_EQ(c.positions.size(), 1u);  // before: torso_yaw held at 1.0
 }

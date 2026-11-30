@@ -173,7 +173,9 @@ class FilterAndLimiter:
     """Per-joint OneEuro + soft limits + per-step velocity clamp + NaN guard.
 
     Every joint ever output stays in the command: one missing from the input is
-    held at its last output value (see ``__call__``).
+    held at its last output value (see ``__call__``). A joint with no entry in
+    ``limiter.limits`` is never output (dropped, warned once per joint;
+    hw-safety re-review #8 F1): it would otherwise pass unclamped.
 
     Capsule self-collision (FR-4.5) is left as :meth:`check_self_collision` — a no-op
     here so the interface is stable when a real check lands.
@@ -190,6 +192,11 @@ class FilterAndLimiter:
     _prev: dict[str, tuple[float, float]] = field(default_factory=dict)
     # Per-joint velocity of the last output step (rad/s; 0 when held/reseeded).
     _vel: dict[str, float] = field(default_factory=dict)
+    # Joints dropped for having no limits (warned once each).
+    _unlimited_warned: set[str] = field(default_factory=set)
+    # Joints in a velocity-violation hold episode -> (timestamp of the first
+    # held sample, samples held): logged once at the start and once at the end.
+    _violation_hold: dict[str, tuple[float, int]] = field(default_factory=dict)
 
     def _filter_for(self, joint: str) -> OneEuroFilter:
         f = self._filters.get(joint)
@@ -212,9 +219,10 @@ class FilterAndLimiter:
         sent to the robot after a D8 ramp or an E-stop): reference = that value
         at ``timestamp``, velocity 0, One-Euro state reset. The next command
         moves from there (velocity + acceleration limited) instead of from the
-        pre-interruption filter state."""
+        pre-interruption filter state. A joint without limits is ignored (it
+        is never output)."""
         for joint, value in positions.items():
-            if not math.isfinite(value):
+            if not math.isfinite(value) or joint not in self.limiter.limits:
                 continue
             self._prev[joint] = (float(value), timestamp)
             self._vel[joint] = 0.0
@@ -241,6 +249,19 @@ class FilterAndLimiter:
                 return self._last
             # No prior command yet — substitute zeros (clamp will pull into limits below).
             raw_positions = {j: 0.0 for j in raw_positions}
+
+        # A joint without limits would pass with no position / velocity clamp:
+        # never output it (hw-safety re-review #8 F1; e.g. Mode A torso_yaw
+        # with config/ubp.yaml).
+        if any(j not in self.limiter.limits for j in raw_positions):
+            for j in raw_positions:
+                if j not in self.limiter.limits and j not in self._unlimited_warned:
+                    log.warning(
+                        "joint %s has no filter limits (filter.mechanical_limits); "
+                        "dropped from the command", j,
+                    )
+                    self._unlimited_warned.add(j)
+            raw_positions = {j: v for j, v in raw_positions.items() if j in self.limiter.limits}
 
         prev = self._prev
 
@@ -273,17 +294,31 @@ class FilterAndLimiter:
 
             # 5x velocity violation → drop *this joint's* update and hold its previous
             # value; let the other joints flow (an arm joint holds its whole arm).
+            # Logged once per hold episode: at its start, and at its end with
+            # the duration (a hold can last as long as the target stays far
+            # away, e.g. after a reseed; see config/default.yaml).
             if ref is not None and limits is not None:
                 if abs(target - ref[0]) > limits.max_velocity * dt * (
                     self.limiter.velocity_violation_factor
                 ):
-                    log.warning("velocity violation on %s, holding that joint", joint)
+                    episode = self._violation_hold.get(joint)
+                    if episode is None:
+                        log.warning("velocity violation on %s, holding that joint", joint)
+                        self._violation_hold[joint] = (timestamp, 1)
+                    else:
+                        self._violation_hold[joint] = (episode[0], episode[1] + 1)
                     if in_group:
                         grouped[joint] = (ref[0], ref[0], dt, limits, True)
                     else:
                         out_positions[joint] = ref[0]
                         self._vel[joint] = 0.0
                     continue
+            episode = self._violation_hold.pop(joint, None)
+            if episode is not None:
+                log.warning(
+                    "velocity violation on %s ended after %.2f s (%d samples held)",
+                    joint, timestamp - episode[0], episode[1],
+                )
 
             smoothed = self._filter_for(joint).update(target, timestamp)
 

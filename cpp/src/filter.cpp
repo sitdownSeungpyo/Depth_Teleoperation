@@ -3,6 +3,7 @@
 #include <Eigen/Core>
 #include <algorithm>  // std::max, std::min
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <vector>
@@ -106,6 +107,20 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     for (auto& [j, v] : raw_positions) v = 0.0;
   }
 
+  // A joint without limits would pass with no position / velocity clamp: never
+  // output it (hw-safety re-review #8 F1; e.g. Mode A torso_yaw with ubp.yaml).
+  for (auto it = raw_positions.begin(); it != raw_positions.end();) {
+    if (limiter_.limits.count(it->first)) {
+      ++it;
+      continue;
+    }
+    if (unlimited_warned_.insert(it->first).second)
+      log_message(LogLevel::Warn, "joint " + it->first +
+                                      " has no filter limits (filter.mechanical_limits); "
+                                      "dropped from the command");
+    it = raw_positions.erase(it);
+  }
+
   // Unwrap atan2-style discontinuities against the previous output of each joint.
   // ... but never into a value outside the soft range when the original one is
   // inside it (Python _unwrap_in_range).
@@ -148,12 +163,15 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
                 : 1e-6;
 
     // 5x velocity violation -> drop this joint's update, hold its previous value.
+    // Logged once per hold episode: at its start, and at its end with the
+    // duration (a hold lasts as long as the target stays far away, e.g. after
+    // a reseed; see config/default.yaml). Python FilterAndLimiter.__call__.
     if (has_ref && limits != nullptr) {
       if (std::abs(target - pit->second.first) >
           limits->max_velocity * dt * limiter_.velocity_violation_factor) {
-        // Python logs on every violating sample; at control rate that floods a
-        // blocking stderr sink, so warn once per joint per violation episode.
-        if (velocity_warned_.insert(joint).second)
+        auto [hit, started] = violation_hold_.try_emplace(joint, timestamp, 0);
+        ++hit->second.second;
+        if (started)
           log_message(LogLevel::Warn, "velocity violation on " + joint + ", holding that joint");
         if (in_group)
           grouped[joint] = {pit->second.first, pit->second.first, dt, limits, true};
@@ -164,7 +182,13 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
         continue;
       }
     }
-    velocity_warned_.erase(joint);  // in-limit sample ends the violation episode
+    if (auto hit = violation_hold_.find(joint); hit != violation_hold_.end()) {
+      char tail[96];
+      std::snprintf(tail, sizeof(tail), " ended after %.2f s (%d samples held)",
+                    timestamp - hit->second.first, hit->second.second);
+      log_message(LogLevel::Warn, "velocity violation on " + joint + tail);
+      violation_hold_.erase(hit);  // in-limit sample ends the episode
+    }
 
     double smoothed = filter_for(joint).update(target, timestamp);
 
@@ -245,7 +269,7 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
 
 void FilterAndLimiter::reseed(const JointMap& positions, double timestamp) {
   for (const auto& [joint, value] : positions) {
-    if (!std::isfinite(value)) continue;
+    if (!std::isfinite(value) || !limiter_.limits.count(joint)) continue;
     prev_[joint] = {value, timestamp};
     vel_[joint] = 0.0;
     if (auto it = filters_.find(joint); it != filters_.end()) it->second.reset();

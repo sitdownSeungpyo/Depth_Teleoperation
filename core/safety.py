@@ -180,6 +180,16 @@ class SafetyConfig:
     # ramp starts from rest). Braking is not limited. Same value as
     # filter.max_acceleration_rad_s2 (required for non-sim publishers).
     max_output_acceleration_rad_s2: float | None = None
+    # Final per-joint position bound of what is sent, joint -> (lo, hi) rad
+    # (hw-safety re-review #8 F6; build_safety_config: filter.mechanical_limits,
+    # the robot's hard range). Each target — tracked command and D8 ramp alike —
+    # is clamped into it BEFORE the slew stage, so the slewed output lies
+    # between the reference and an in-range target: it never jumps, and it is
+    # in range whenever the reference is (a pose-feedback reference outside the
+    # range slews back in). A joint with no entry is not sent (error logged
+    # once). safe_pose must lie inside it (SafetyLayer refuses to start
+    # otherwise). Empty = no position bound.
+    position_limits: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -225,6 +235,19 @@ class SafetyLayer:
         hotkey: HotkeyBackend | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
+        for joint, (lo, hi) in config.position_limits.items():
+            if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+                raise ValueError(
+                    f"safety position limit of {joint} must be finite with lo < hi, "
+                    f"got [{lo!r}, {hi!r}]"
+                )
+        for joint, v in config.safe_pose.items():
+            lim = config.position_limits.get(joint)
+            if lim is not None and not lim[0] <= v <= lim[1]:  # NaN fails too
+                raise ValueError(
+                    f"safety.safe_pose.{joint} = {v!r} is outside its joint limits "
+                    f"[{lim[0]!r}, {lim[1]!r}]; refusing to ramp to it"
+                )
         self._pub = publisher
         self._cfg = config
         self._hotkey = hotkey
@@ -250,6 +273,7 @@ class SafetyLayer:
         self._last_sent: JointCommand | None = None  # snapshot of _sent_pose
         self._last_send_time: float | None = None
         self._noref_logged: set[str] = set()
+        self._clamp_logged: set[str] = set()  # position clamp engaged (once per joint)
         self._feedback_retry_at: float | None = None
         self._feedback_logged_at: float | None = None
         self._nonfinite_logged_at: float | None = None
@@ -573,8 +597,10 @@ class SafetyLayer:
         """Slew-limit ``cmd`` against each joint's reference. Lock held.
 
         Returns the positions to merge into the sent pose; joints without a
-        reference are omitted under ``require_reference``.
+        reference are omitted under ``require_reference``. Targets are first
+        clamped to ``position_limits`` (see SafetyConfig).
         """
+        cmd = self._clamp_to_limits(cmd)
         vmax = self._cfg.max_output_velocity_rad_s
         if vmax is None or vmax <= 0.0:
             return dict(cmd.positions)
@@ -640,6 +666,32 @@ class SafetyLayer:
                     ref, value, _step = stepped[j]
                     out[j] = ref + frac * (value - ref)
         return out
+
+    def _clamp_to_limits(self, cmd: JointCommand) -> JointCommand:
+        """``cmd`` with every target clamped to its position limit and joints
+        without one removed (no-op without position_limits). Lock held."""
+        limits = self._cfg.position_limits
+        if not limits:
+            return cmd
+        positions: dict[str, float] = {}
+        for joint, value in cmd.positions.items():
+            lim = limits.get(joint)
+            if lim is None:
+                if joint not in self._clamp_logged:
+                    log.error("no position limit for %s; not sending it", joint)
+                    self._clamp_logged.add(joint)
+                continue
+            v = min(max(value, lim[0]), lim[1])
+            if v != value and math.isfinite(value) and joint not in self._clamp_logged:
+                log.error(
+                    "position clamp engaged on %s: %.4f -> [%.4f, %.4f]",
+                    joint, value, lim[0], lim[1],
+                )
+                self._clamp_logged.add(joint)
+            positions[joint] = v
+        return JointCommand(
+            timestamp=cmd.timestamp, positions=positions, source_frame_ts=cmd.source_frame_ts
+        )
 
     def _hold(self, now: float) -> None:
         """Re-send the accumulated last-sent pose (nothing if none). Lock held."""

@@ -1062,3 +1062,98 @@ TEST(Safety, Rr7ResetRefusedWhileTheEstopKeyIsHeld) {
   s.watchdog_tick();
   EXPECT_FALSE(s.estopped());
 }
+
+// --- hw-safety re-review #8 F6 (Python test_hw_safety_rr9 test_f6_*) --------
+// Every sent target is clamped to position_limits BEFORE the slew stage (no
+// jump), a joint without a limit is not sent, the D8 ramp stays in range, and a
+// safe_pose outside the limits refuses to start.
+namespace {
+constexpr double kRr9Cycle = 1.0 / 30.0;
+
+SafetyConfig rr9_cfg() {
+  SafetyConfig c;
+  c.cycle_dt_s = kRr9Cycle;
+  c.watchdog_thread = false;
+  c.allow_without_deadman = true;
+  c.safe_pose = {{"a", 0.0}, {"b", 0.5}};
+  c.max_output_velocity_rad_s = 3.0;
+  c.position_limits = {{"a", {-1.0, 1.0}}, {"b", {0.0, 2.0}}};
+  return c;
+}
+}  // namespace
+
+TEST(Safety, Rr9SentTargetsAreClampedWithoutAJump) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  double t = 0.0;
+  SafetyLayer s(&pub, rr9_cfg(), nullptr, [&t] { return t; });
+  s.start();
+  s.update(cmd({{"a", 0.0}, {"b", 0.0}}));
+  JointMap prev = pub.sent().back();
+  for (int i = 1; i < 40; ++i) {
+    t = i * kRr9Cycle;
+    s.update(cmd({{"a", 5.0}, {"b", -3.0}}, t));
+    const JointMap cur = pub.sent().back();
+    for (const char* j : {"a", "b"})
+      EXPECT_LE(std::abs(cur.at(j) - prev.at(j)), 3.0 * kRr9Cycle + 1e-12) << i << " " << j;
+    prev = cur;
+  }
+  EXPECT_EQ(prev.at("a"), 1.0);  // before: 5.0
+  EXPECT_EQ(prev.at("b"), 0.0);  // before: -3.0
+  EXPECT_EQ(cap.count(LogLevel::Error, "position clamp engaged on a"), 1);
+  EXPECT_EQ(cap.count(LogLevel::Error, "position clamp engaged on b"), 1);
+}
+
+TEST(Safety, Rr9ReferenceOutsideTheRangeSlewsBackIn) {
+  RecordingPublisher pub(JointMap{{"a", 1.5}});  // feedback outside the hard range
+  double t = 0.0;
+  SafetyConfig c = rr9_cfg();
+  c.require_reference = true;
+  SafetyLayer s(&pub, c, nullptr, [&t] { return t; });
+  s.start();
+  s.update(cmd({{"a", 1.5}}));
+  EXPECT_NEAR(pub.sent().back().at("a"), 1.5 - 3.0 * kRr9Cycle, 1e-12);  // no jump to 1.0
+  for (int i = 1; i < 10; ++i) {
+    t = i * kRr9Cycle;
+    s.update(cmd({{"a", 1.5}}, t));
+  }
+  EXPECT_EQ(pub.sent().back().at("a"), 1.0);
+}
+
+TEST(Safety, Rr9D8RampStaysWithinLimitsAndUnlimitedJointIsNotSent) {
+  LogCapture cap;
+  RecordingPublisher pub;
+  double t = 0.0;
+  SafetyLayer s(&pub, rr9_cfg(), nullptr, [&t] { return t; });
+  s.start();
+  const JointMap target = {{"a", 0.9}, {"b", 1.9}, {"x", 0.3}};
+  s.update(cmd(target));
+  for (int i = 1; i < 90; ++i) {  // confidence 0: grace 0.5 s, then the ramp to safe_pose
+    t = i * kRr9Cycle;
+    s.update(cmd(target, t), /*mean_confidence=*/0.0);
+    const JointMap p = pub.sent().back();
+    EXPECT_TRUE(p.at("a") >= -1.0 && p.at("a") <= 1.0) << i;
+    EXPECT_TRUE(p.at("b") >= 0.0 && p.at("b") <= 2.0) << i;
+  }
+  EXPECT_TRUE(s.debug_state().ramping);
+  EXPECT_NEAR(pub.sent().back().at("a"), 0.0, 1e-12);
+  EXPECT_NEAR(pub.sent().back().at("b"), 0.5, 1e-12);
+  for (const auto& p : pub.sent()) EXPECT_FALSE(p.count("x"));
+  EXPECT_EQ(cap.count(LogLevel::Error, "no position limit for x"), 1);
+}
+
+TEST(Safety, Rr9SafePoseOutsideTheLimitsRefusesToStart) {
+  RecordingPublisher pub;
+  for (double bad : {2.5, -0.1, kNaN}) {
+    SafetyConfig c = rr9_cfg();
+    c.safe_pose["b"] = bad;
+    EXPECT_THROW(SafetyLayer layer(&pub, c), std::invalid_argument) << bad;
+  }
+  for (const std::pair<double, double>& bad :
+       {std::pair<double, double>{-kInf, kInf}, {kNaN, 1.0}, {0.5, 0.5}}) {
+    SafetyConfig c = rr9_cfg();
+    c.position_limits["a"] = bad;
+    EXPECT_THROW(SafetyLayer layer(&pub, c), std::invalid_argument);
+  }
+  EXPECT_NO_THROW(SafetyLayer layer(&pub, rr9_cfg()));
+}

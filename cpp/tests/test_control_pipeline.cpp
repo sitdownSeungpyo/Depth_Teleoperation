@@ -697,10 +697,12 @@ class NullPublisher : public Publisher {
 
 struct RealSafetyRig {
   // violation_factor: filter.velocity_violation_factor override (default.yaml: 5).
+  // config: repo-relative config file (default config/default.yaml).
   explicit RealSafetyRig(const std::string& fixture,
-                         std::optional<double> violation_factor = std::nullopt)
+                         std::optional<double> violation_factor = std::nullopt,
+                         const std::string& config = "config/default.yaml")
       : yaml([&] {
-          YAML::Node y = default_cfg();
+          YAML::Node y = load_config(kRepo + "/" + config);
           if (violation_factor) y["filter"]["velocity_violation_factor"] = *violation_factor;
           return y;
         }()),
@@ -905,5 +907,124 @@ TEST(ControlPipeline, Rr8ReseedAfterDeadmanPressKeepsShoulderYawLimited) {
   for (std::size_t i = 60; i < 90; ++i) {
     EXPECT_GE(sent[i].at("r_shoulder_yaw"), lo - 1e-9) << i;  // before: -3.629
     EXPECT_LE(sent[i].at("r_shoulder_yaw"), hi + 1e-9) << i;
+  }
+}
+
+// ---- hw-safety re-review #8 minor findings (Python test_hw_safety_rr9) -----
+
+// F1: Mode A computes torso_yaw, config/ubp.yaml does not limit it -> never
+// commanded (before: filtered and sent unclamped).
+TEST(ControlPipeline, Rr9ModeAUbpNeverCommandsTorsoYaw) {
+  LogCapture logs;
+  RealSafetyRig rig("arm_circle.jsonl", std::nullopt, "config/ubp.yaml");
+  ASSERT_FALSE(rig.yaml["filter"]["mechanical_limits"]["torso_yaw"]);
+  int n_cmd = 0;
+  for (std::size_t i = 0; i < 90; ++i) {
+    const StepResult r = rig.frame(i);
+    if (r.stage != Stage::Cmd) continue;
+    ++n_cmd;
+    ASSERT_TRUE(r.raw && r.filtered);
+    EXPECT_TRUE(r.raw->count("torso_yaw")) << i;  // computed ...
+    EXPECT_FALSE(r.filtered->positions.count("torso_yaw")) << i;  // ... never commanded
+  }
+  EXPECT_GT(n_cmd, 30);
+  EXPECT_FALSE(rig.safety.sent_pose().count("torso_yaw"));
+  EXPECT_TRUE(rig.safety.sent_pose().count("r_shoulder_yaw"));
+  EXPECT_EQ(logs.count(LogLevel::Warn, "torso_yaw has no filter limits"), 1);
+}
+
+// F2: non-finite / empty mechanical limits and a bad joint_limits_factor
+// refuse to start (startup guard: from_yaml and build_safety_config share
+// mechanical_limits()); load_config's joint-limit policy refuses non-finite.
+TEST(ControlPipelineConfig, Rr9NonFiniteOrEmptyLimitsRefuseToStart) {
+  const double inf = std::numeric_limits<double>::infinity();
+  for (const std::pair<double, double>& bad :
+       {std::pair<double, double>{-inf, inf}, {kNaN, 1.0}, {0.0, kNaN}, {0.5, 0.5}, {1.0, -1.0}}) {
+    YAML::Node y = load_config(kRepo + "/config/ubp.yaml");
+    YAML::Node pair(YAML::NodeType::Sequence);
+    pair.push_back(bad.first);
+    pair.push_back(bad.second);
+    y["filter"]["mechanical_limits"]["r_elbow"] = pair;
+    try {
+      ControlPipelineConfig::from_yaml(y);
+      ADD_FAILURE() << "no throw " << bad.first << " " << bad.second;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("mechanical_limits.r_elbow must be finite with lo < hi"),
+                std::string::npos)
+          << e.what();
+    }
+    EXPECT_THROW(build_safety_config(y, 1.0 / 60.0, false, "mock"), std::runtime_error);
+  }
+  // A YAML file's .inf / .nan parse as numbers and reach the same check.
+  for (const char* text : {"filter: {mechanical_limits: {a: [-.inf, .inf]}}",
+                           "filter: {mechanical_limits: {a: [0.0, .nan]}}"}) {
+    try {
+      mechanical_limits(YAML::Load(text));
+      ADD_FAILURE() << "no throw " << text;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("must be finite with lo < hi"), std::string::npos)
+          << e.what();
+    }
+  }
+  EXPECT_EQ(mechanical_limits(YAML::Load("filter: {mechanical_limits: {a: [-1, 2]}}")).at("a"),
+            (std::pair<double, double>{-1.0, 2.0}));
+  for (double factor : {kNaN, inf, 0.0, -0.9}) {
+    YAML::Node d = default_cfg();
+    d["filter"]["joint_limits_factor"] = factor;
+    EXPECT_THROW(ControlPipelineConfig::from_yaml(d), std::runtime_error) << factor;
+  }
+  for (const char* sec : {"filter", "robot"}) {
+    YAML::Node y = load_config(kRepo + "/config/ubp.yaml");
+    YAML::Node pair(YAML::NodeType::Sequence);
+    pair.push_back(std::string(sec) == "robot" ? 0.0 : kNaN);
+    pair.push_back(std::string(sec) == "robot" ? inf : 2.0);
+    y[sec][std::string(sec) == "robot" ? "joint_limits" : "mechanical_limits"]["l_elbow"] = pair;
+    EXPECT_THROW(apply_joint_limit_policy(y), std::runtime_error) << sec;
+  }
+}
+
+// F3: default.yaml (factor 5 x 6 rad/s x one 30 fps frame = 1.0 rad): after a
+// reseed with the target 1.2 rad away the joint is held for as long as that
+// lasts (rule unchanged), logged once at the start and once at the end.
+TEST(ControlPipelineConfig, Rr9DefaultYamlHoldAfterReseedLoggedOnce) {
+  LogCapture logs;
+  const ControlPipelineConfig c = ControlPipelineConfig::from_yaml(default_cfg());
+  FilterAndLimiter fl(c.one_euro, c.limiter);
+  constexpr double kCycle = 1.0 / 30.0;
+  fl.reseed({{"neck_yaw", 0.0}}, -kCycle);
+  for (int i = 0; i < 300; ++i)
+    ASSERT_EQ(fl({{"neck_yaw", 1.2}}, i * kCycle, i * kCycle).positions.at("neck_yaw"), 0.0) << i;
+  EXPECT_GT(fl({{"neck_yaw", 0.9}}, 300 * kCycle, 300 * kCycle).positions.at("neck_yaw"), 0.0);
+  EXPECT_EQ(logs.count(LogLevel::Warn, "velocity violation on neck_yaw, holding"), 1);
+  EXPECT_EQ(logs.count(LogLevel::Warn,
+                       "velocity violation on neck_yaw ended after 10.00 s (300 samples held)"),
+            1);
+}
+
+// F6: build_safety_config bounds what is sent by the MECHANICAL limits; every
+// shipped safe_pose is inside them; a safe_pose outside refuses to start.
+TEST(ControlPipelineConfig, Rr9SafetyPositionLimitsAreTheMechanicalLimits) {
+  for (const char* name :
+       {"ubp.yaml", "default.yaml", "bench_first_teleop.yaml", "loose_visibility.yaml"}) {
+    const YAML::Node cfg = load_config(kRepo + "/config/" + name);
+    const SafetyConfig sc = build_safety_config(cfg, 1.0 / 60.0, false, "mock");
+    const YAML::Node mech = cfg["filter"]["mechanical_limits"];
+    ASSERT_EQ(sc.position_limits.size(), mech.size()) << name;
+    for (const auto& kv : mech) {
+      const auto& lim = sc.position_limits.at(kv.first.as<std::string>());
+      EXPECT_EQ(lim.first, kv.second[0].as<double>()) << name;
+      EXPECT_EQ(lim.second, kv.second[1].as<double>()) << name;
+    }
+    NullPublisher pub;
+    EXPECT_NO_THROW(SafetyLayer layer(&pub, sc)) << name;
+  }
+  YAML::Node cfg = load_config(kRepo + "/config/ubp.yaml");
+  cfg["safety"]["safe_pose"]["r_elbow"] = 3.0;  // mechanical r_elbow: [0, 2.79]
+  NullPublisher pub;
+  try {
+    SafetyLayer layer(&pub, build_safety_config(cfg, 1.0 / 60.0, false, "mock"));
+    ADD_FAILURE() << "no throw";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_NE(std::string(e.what()).find("safe_pose.r_elbow"), std::string::npos) << e.what();
   }
 }

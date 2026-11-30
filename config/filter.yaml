@@ -23,6 +23,10 @@ filter:
     d_cutoff: 1.0
   joint_limits_factor: 0.9
   max_velocity_rad_s: 8.0   # 4.0 → 8.0 (빠른 motion 허용)
+  # Velocity-violation hold (core/filter.py, see config/default.yaml): a target
+  # > factor x max_velocity x dt from the last output holds the joint until it
+  # comes back within that (50 x 8 rad/s / 30 fps = 13.3 rad: never in
+  # practice). Logged once at the start and once, with the duration, at the end.
   velocity_violation_factor: 50.0
   # Arm speed-up limit (rad/s^2, core/filter.py JointLimiterConfig.max_acceleration):
   # a released / reseeded / reversing arm accelerates from rest instead of

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 using namespace itu;
@@ -98,6 +99,31 @@ TEST(NumIK, BadBodyNameThrowsWithoutLeak) {
   // ArmPositionIK throws after the model is loaded; the ctor must free it and
   // rethrow (leak itself is not observable here; this pins the error path).
   EXPECT_THROW(RobotModel rm(cfg), std::invalid_argument);
+}
+
+// hw-safety re-review #8 F4 (Python test_hw_safety_rr9 test_f4_*): a zero
+// link length (elbow body = shoulder body, or wrist = elbow) is refused at init
+// (before: accepted; the sphere limiter then divided by it).
+TEST(NumIK, Rr9ZeroLengthLinkIsRefused) {
+  LOAD_GOLDEN_OR_SKIP("numik.json", data);
+  const RobotConfig good = config_from_json(data["config"]);
+  ASSERT_FALSE(good.arms.empty());
+  EXPECT_NO_THROW(RobotModel rm(good));
+  for (const char* which : {"upper arm", "forearm"}) {
+    RobotConfig cfg = good;
+    ArmConfig& arm = cfg.arms.begin()->second;
+    if (std::string(which) == "upper arm")
+      arm.elbow_body = arm.shoulder_body;
+    else
+      arm.wrist_body = arm.elbow_body;
+    try {
+      RobotModel rm(cfg);
+      ADD_FAILURE() << "no throw: " << which;
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find(std::string(which) + " length"), std::string::npos)
+          << e.what();
+    }
+  }
 }
 
 TEST(MuJoCoPublisher, DoubleStartIsIdempotentAndRestartReloads) {

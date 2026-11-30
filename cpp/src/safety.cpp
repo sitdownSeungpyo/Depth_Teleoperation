@@ -1,5 +1,7 @@
 #include "itu/safety.hpp"
 
+#include <sstream>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -32,6 +34,26 @@ SafetyLayer::SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBacken
                          std::function<double()> clock)
     : pub_(publisher), cfg_(std::move(config)), hotkey_(hotkey),
       clock_(clock ? std::move(clock) : std::function<double()>(&perf_counter_seconds)) {
+  // Python SafetyLayer.__init__ (hw-safety re-review #8 F6).
+  for (const auto& [joint, lim] : cfg_.position_limits) {
+    if (!(std::isfinite(lim.first) && std::isfinite(lim.second) && lim.first < lim.second)) {
+      std::ostringstream o;
+      o.precision(17);
+      o << "safety position limit of " << joint << " must be finite with lo < hi, got ["
+        << lim.first << ", " << lim.second << "]";
+      throw std::invalid_argument(o.str());
+    }
+  }
+  for (const auto& [joint, v] : cfg_.safe_pose) {
+    const auto it = cfg_.position_limits.find(joint);
+    if (it != cfg_.position_limits.end() && !(it->second.first <= v && v <= it->second.second)) {
+      std::ostringstream o;  // NaN fails the comparison too
+      o.precision(17);
+      o << "safety.safe_pose." << joint << " = " << v << " is outside its joint limits ["
+        << it->second.first << ", " << it->second.second << "]; refusing to ramp to it";
+      throw std::invalid_argument(o.str());
+    }
+  }
   last_update_ = clock_();
 }
 
@@ -359,7 +381,34 @@ JointMap SafetyLayer::feedback_with_backoff_locked(const JointCommand& cmd, doub
   return pose;
 }
 
-JointMap SafetyLayer::slew_locked(const JointCommand& cmd, double now) {
+JointCommand SafetyLayer::clamp_to_limits_locked(const JointCommand& cmd) {
+  if (cfg_.position_limits.empty()) return cmd;
+  JointCommand out;
+  out.timestamp = cmd.timestamp;
+  out.source_frame_ts = cmd.source_frame_ts;
+  for (const auto& [joint, value] : cmd.positions) {
+    const auto it = cfg_.position_limits.find(joint);
+    if (it == cfg_.position_limits.end()) {
+      if (clamp_logged_.insert(joint).second)
+        log_message(LogLevel::Error, "no position limit for " + joint + "; not sending it");
+      continue;
+    }
+    const auto [lo, hi] = it->second;
+    const double v = std::min(std::max(value, lo), hi);
+    if (v != value && std::isfinite(value) && clamp_logged_.insert(joint).second) {
+      char msg[160];
+      std::snprintf(msg, sizeof(msg), "position clamp engaged on %s: %.4f -> [%.4f, %.4f]",
+                    joint.c_str(), value, lo, hi);
+      log_message(LogLevel::Error, msg);
+    }
+    out.positions[joint] = v;
+  }
+  return out;
+}
+
+JointMap SafetyLayer::slew_locked(const JointCommand& cmd_in, double now) {
+  // Targets first clamped to position_limits (SafetyConfig; re-review #8 F6).
+  const JointCommand cmd = clamp_to_limits_locked(cmd_in);
   const double vmax = cfg_.max_output_velocity_rad_s;
   if (!(vmax > 0.0)) return cmd.positions;  // disabled (also catches NaN)
   const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;

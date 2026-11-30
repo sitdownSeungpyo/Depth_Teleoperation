@@ -46,6 +46,10 @@ struct RobotConfig {
 // Throws std::runtime_error on a missing / malformed key.
 RobotConfig robot_config_from_yaml(const YAML::Node& robot);
 
+// Shortest link (shoulder->elbow, elbow->wrist at the rest pose) RobotModel
+// accepts (Python core/robot_model.py MIN_LINK_LENGTH_M).
+inline constexpr double kMinLinkLengthM = 1e-6;
+
 class RobotModel final : public ArmIkSolver {
  public:
   explicit RobotModel(const RobotConfig& cfg);

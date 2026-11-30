@@ -7,7 +7,9 @@
 #include <cmath>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace itu {
 
@@ -149,7 +151,21 @@ void RobotModel::build_arms(const RobotConfig& cfg) {
     const Eigen::Vector3d sh = ik.body_pos(data_, "shoulder");
     const Eigen::Vector3d el = ik.body_pos(data_, "elbow");
     const Eigen::Vector3d wr = ik.body_pos(data_, "wrist");
-    arms_.emplace(side, Arm{std::move(ik), (el - sh).norm(), (wr - el).norm()});
+    const double upper_len = (el - sh).norm(), lower_len = (wr - el).norm();
+    // A zero-length link has no direction to place a target along and divides
+    // by its length in limit_step_on_sphere (hw-safety re-review #8 F4): refuse
+    // the model (wrong body names, or bodies at the same rest position).
+    for (const auto& [what, len] : {std::pair<const char*, double>{"upper arm", upper_len},
+                                    std::pair<const char*, double>{"forearm", lower_len}}) {
+      if (!(len > kMinLinkLengthM)) {
+        std::ostringstream o;
+        o.precision(17);
+        o << "robot arm '" << side << "': " << what << " length " << len << " m <= "
+          << kMinLinkLengthM << " m (check shoulder/elbow/wrist_body)";
+        throw std::invalid_argument(o.str());
+      }
+    }
+    arms_.emplace(side, Arm{std::move(ik), upper_len, lower_len});
   }
 }
 

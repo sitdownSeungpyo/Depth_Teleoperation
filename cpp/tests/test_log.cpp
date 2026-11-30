@@ -10,6 +10,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace itu;
 using itu::test_support::LogCapture;
@@ -101,4 +102,34 @@ TEST(Log, VelocityViolationWarnsOncePerEpisode) {
   step(0.0);  // back in limit -> episode ends, re-armed
   step(5.0);  // new episode
   EXPECT_EQ(cap.count(LogLevel::Warn, msg), 2);
+}
+
+// hw-safety re-review #8 F3 (Python test_hw_safety_rr9 test_f3_*): one warning
+// at the start of a hold episode and one, with its duration, at its end; the
+// hold rule itself is unchanged.
+TEST(Log, Rr9VelocityViolationHoldLogsStartAndEnd) {
+  LogCapture cap;
+  JointLimiterConfig cfg;
+  cfg.limits["j"] = JointLimits{-10.0, 10.0, 1.0};
+  cfg.velocity_violation_factor = 5.0;
+  FilterAndLimiter fl(OneEuroParams{1e6, 0.0, 1.0}, cfg);
+  fl({{"j", 0.0}}, 0.0, 0.0);
+  double t = 0.0;
+  for (int i = 0; i < 10; ++i) {
+    t += 0.1;
+    EXPECT_EQ(fl({{"j", 5.0}}, t, t).positions.at("j"), 0.0) << i;  // held
+  }
+  t += 0.1;
+  fl({{"j", 0.2}}, t, t);  // within the check again -> the episode ends
+  t += 0.1;
+  fl({{"j", 5.0}}, t, t);  // a new episode
+  std::vector<std::string> msgs;
+  for (const auto& [lv, m] : cap.entries())
+    if (lv == LogLevel::Warn && m.find("velocity violation on j") != std::string::npos)
+      msgs.push_back(m);
+  const std::vector<std::string> want = {
+      "velocity violation on j, holding that joint",
+      "velocity violation on j ended after 1.00 s (10 samples held)",
+      "velocity violation on j, holding that joint"};
+  EXPECT_EQ(msgs, want);
 }

@@ -879,7 +879,7 @@ def gen_filter() -> dict:
         b = b + float(rng.normal(0.0, 0.02))
         c = math.pi + 0.4 * math.sin(i / 3.0)
         c = (c + math.pi) % (2.0 * math.pi) - math.pi              # oscillates across ±π
-        d = 0.5 * math.sin(i / 4.0)
+        d = 0.5 * math.sin(i / 4.0)                                # no limits: never output
         pos = {"a": a, "b": b, "c": c, "d": d}
         if i == 10:
             pos["a"] = a + 1.5          # 5x velocity violation -> a held
@@ -892,14 +892,14 @@ def gen_filter() -> dict:
         if i == 28:
             pos["b"] = 0.45
         if i >= 40:
-            pos["e"] = 0.1 * (i - 40)   # new joint without limits mid-sequence
+            pos["e"] = 0.1 * (i - 40)   # new joint without limits mid-sequence (dropped)
         frames.append((t, pos))
     scenarios = [run("main", (1.5, 0.3, 1.0), lim_json, cfg, frames)]
 
     lim2 = {"x": (0.2, 1.0, 1.0)}
     cfg2 = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim2.items()},
                               velocity_violation_factor=3.0, max_dt_s=0.1)
-    frames2 = [(0.0, {"x": nan, "y": 0.3})]  # no prior command -> zeros, clamped
+    frames2 = [(0.0, {"x": nan, "y": 0.3})]  # no prior command -> zeros, clamped; y unlimited
     frames2 += [(0.03 * i, {"x": 0.5 + 0.01 * i, "y": 0.3 - 0.02 * i}) for i in range(1, 12)]
     scenarios.append(run("nan_first", (1.0, 0.05, 1.0),
                          {"limits": {k: list(v) for k, v in lim2.items()},

@@ -32,6 +32,14 @@ filter:
     d_cutoff: 1.0
   joint_limits_factor: 0.9
   max_velocity_rad_s: 6.0
+  # Velocity-violation hold: a joint whose target is more than
+  # factor x max_velocity x dt from its last output (dt = time since that
+  # output, capped at max_dt_s) is HELD there (an arm joint holds its arm).
+  # While held its output, and so its reference, does not move and dt stays
+  # one frame, so the hold lasts as long as the target stays more than
+  # 5 x 6 rad/s / 30 fps = 1.0 rad away -- indefinitely, e.g. after a reseed
+  # (deadman press, E-stop reset, D8 ramp) with the operator > 1 rad from the
+  # sent pose. Logged once at its start and once, with the duration, at its end.
   velocity_violation_factor: 5.0
   # Speed-up limit (rad/s^2; required for non-sim publishers, re-review #4 F7).
   max_acceleration_rad_s2: 30.0

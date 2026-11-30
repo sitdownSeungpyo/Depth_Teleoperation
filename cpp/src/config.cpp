@@ -1,6 +1,7 @@
 #include "itu/config.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -122,6 +123,9 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
       const std::pair<double, double> v{kv.second[0].as<double>(), kv.second[1].as<double>()};
       if (v.first > v.second)
         throw std::runtime_error("config: robot.joint_limits." + name + ": lo > hi");
+      // Non-finite bounds are no limit at all (re-review #8 F2; Python _pair).
+      if (!(std::isfinite(v.first) && std::isfinite(v.second)))
+        throw std::runtime_error("config: robot.joint_limits." + name + " must be finite");
       if (!lim.count(name)) order.push_back(name);
       lim[name] = v;
       ik_lim[name] = v;
@@ -133,6 +137,8 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
       throw std::runtime_error("config: filter.mechanical_limits." + name + " must be [lo, hi]");
     const double lo = kv.second[0].as<double>(), hi = kv.second[1].as<double>();
     if (lo > hi) throw std::runtime_error("config: filter.mechanical_limits." + name + ": lo > hi");
+    if (!(std::isfinite(lo) && std::isfinite(hi)))
+      throw std::runtime_error("config: filter.mechanical_limits." + name + " must be finite");
     std::pair<double, double> soft{lo * factor, hi * factor};
     if (const auto it = ik_lim.find(name); it != ik_lim.end())
       soft = {std::max(it->second.first, soft.first), std::min(it->second.second, soft.second)};
