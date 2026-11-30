@@ -102,14 +102,22 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
             + "; refusing to command a joint without position / velocity limits"
         )
     factor = float(f_cfg["joint_limits_factor"])
-    if not (math.isfinite(factor) and factor > 0.0):
-        raise ValueError(f"filter.joint_limits_factor must be finite and > 0, got {factor!r}")
+    # (0, 1]: a factor > 1 would put the soft limit past the mechanical one
+    # (hw-safety re-review #9 F1).
+    if not (math.isfinite(factor) and 0.0 < factor <= 1.0):
+        raise ValueError(f"filter.joint_limits_factor must be finite and in (0, 1], got {factor!r}")
     max_v = float(f_cfg["max_velocity_rad_s"])
-    mech = mechanical_limits(cfg)
-    limits = {
-        joint: JointLimits(soft_min=lo * factor, soft_max=hi * factor, max_velocity=max_v)
-        for joint, (lo, hi) in mech.items()
-    }
+    limits: dict[str, JointLimits] = {}
+    for joint, (lo, hi) in mechanical_limits(cfg).items():
+        # Intersected with the mechanical range: x factor alone moves a bound of
+        # a range that excludes 0 outward (elbow [0.05, ...] x 0.9 -> 0.045).
+        soft_lo, soft_hi = max(lo * factor, lo), min(hi * factor, hi)
+        if not soft_lo < soft_hi:
+            raise ValueError(
+                f"filter.mechanical_limits.{joint} x joint_limits_factor {factor!r} leaves "
+                f"an empty soft range [{soft_lo!r}, {soft_hi!r}]"
+            )
+        limits[joint] = JointLimits(soft_min=soft_lo, soft_max=soft_hi, max_velocity=max_v)
     return FilterAndLimiter(
         one_euro=one_euro,
         limiter=JointLimiterConfig(
@@ -172,6 +180,14 @@ def build_safety_config(
             f"filter.max_acceleration_rad_s2 is required (finite > 0) for publisher "
             f"{publisher_kind!r} (not a sim)"
         )
+    position_limits = mechanical_limits(cfg)
+    missing = [j for j in REQUIRED_LIMIT_JOINTS if j not in position_limits]
+    if missing and publisher_kind not in SIM_PUBLISHERS:
+        # Re-review #9 F2: no position bound on hardware (empty = none at all).
+        raise ValueError(
+            f"filter.mechanical_limits has no entry for {', '.join(missing)}: the final "
+            f"position bound is required for publisher {publisher_kind!r} (not a sim)"
+        )
     return SafetyConfig(
         deadman_key=str(s_cfg["deadman"]["key"]),
         estop_key=str(s_cfg["estop_key"]),
@@ -192,9 +208,9 @@ def build_safety_config(
         # Final position bound of what is sent = the MECHANICAL limits (not
         # x joint_limits_factor): the filter already clamps to the soft limits,
         # so this never engages in normal operation; it bounds what bypasses
-        # or follows the filter (D8 ramp, a factor > 1) by the robot's hard
+        # or follows the filter (D8 ramp) by the robot's hard
         # range (hw-safety re-review #8 F6).
-        position_limits=mechanical_limits(cfg),
+        position_limits=position_limits,
     )
 
 

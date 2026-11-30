@@ -4,6 +4,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -109,6 +110,14 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
   if (!mech.IsDefined() || !mech.IsMap() || mech.size() == 0) return;
   const YAML::Node fac = filt["joint_limits_factor"];
   const double factor = (fac.IsDefined() && !fac.IsNull()) ? fac.as<double>() : 1.0;
+  // Same rule as from_yaml / Python (re-review #9 F1): a NaN factor wrote NaN
+  // IK limits, a factor > 1 IK limits past the mechanical range.
+  if (!(std::isfinite(factor) && factor > 0.0 && factor <= 1.0)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "config: filter.joint_limits_factor must be finite and in (0, 1], got " << factor;
+    throw std::runtime_error(o.str());
+  }
 
   // Insertion-ordered like the Python dict: IK keys first, then filter keys.
   std::vector<std::string> order;
@@ -139,7 +148,16 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
     if (lo > hi) throw std::runtime_error("config: filter.mechanical_limits." + name + ": lo > hi");
     if (!(std::isfinite(lo) && std::isfinite(hi)))
       throw std::runtime_error("config: filter.mechanical_limits." + name + " must be finite");
-    std::pair<double, double> soft{lo * factor, hi * factor};
+    // Soft limit = mechanical x factor intersected with the mechanical range
+    // (same as from_yaml): never wider than the robot's hard range.
+    std::pair<double, double> soft{std::max(lo * factor, lo), std::min(hi * factor, hi)};
+    if (!(soft.first < soft.second)) {
+      std::ostringstream o;
+      o.precision(17);
+      o << "config: filter.mechanical_limits." << name << " x joint_limits_factor " << factor
+        << " leaves an empty soft range [" << soft.first << ", " << soft.second << "]";
+      throw std::runtime_error(o.str());
+    }
     if (const auto it = ik_lim.find(name); it != ik_lim.end())
       soft = {std::max(it->second.first, soft.first), std::min(it->second.second, soft.second)};
     if (soft.first > soft.second)

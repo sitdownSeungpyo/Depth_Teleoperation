@@ -261,9 +261,18 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
                                 "publisher '" + publisher_kind + "' (not a sim)");
   // Final position bound of what is sent = the MECHANICAL limits: the filter
   // already clamps to the soft limits, so this never engages in normal
-  // operation; it bounds what bypasses or follows the filter (D8 ramp, a
-  // factor > 1) by the robot's hard range (re-review #8 F6).
+  // operation; it bounds what bypasses or follows the filter (D8 ramp) by the
+  // robot's hard range (re-review #8 F6).
   c.position_limits = mechanical_limits(cfg);
+  if (!sim) {  // Re-review #9 F2: no position bound on hardware (empty = none at all).
+    std::string missing;
+    for (const auto& j : required_limit_joints())
+      if (!c.position_limits.count(j)) missing += (missing.empty() ? "" : ", ") + j;
+    if (!missing.empty())
+      throw std::invalid_argument("filter.mechanical_limits has no entry for " + missing +
+                                  ": the final position bound is required for publisher '" +
+                                  publisher_kind + "' (not a sim)");
+  }
   if (!(c.max_output_velocity_rad_s > 0.0)) {  // <= 0 or NaN: slew limiter disabled
     // The output slew limiter is the last bound on step jumps (e.g. after a
     // new-session filter reset); a non-sim publisher must not run without it.
@@ -310,10 +319,12 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
   c.one_euro = one_euro_params(require(f, "one_euro", "filter.one_euro"), OneEuroParams{1.0, 0.05, 1.0},
                                /*required=*/true, "filter.one_euro");
   const double factor = get_double(f, "joint_limits_factor", "filter.joint_limits_factor");
-  if (!(std::isfinite(factor) && factor > 0.0)) {
+  // (0, 1]: a factor > 1 would put the soft limit past the mechanical one
+  // (hw-safety re-review #9 F1).
+  if (!(std::isfinite(factor) && factor > 0.0 && factor <= 1.0)) {
     std::ostringstream o;
     o.precision(17);
-    o << "config: filter.joint_limits_factor must be finite and > 0, got " << factor;
+    o << "config: filter.joint_limits_factor must be finite and in (0, 1], got " << factor;
     throw std::runtime_error(o.str());
   }
   const double max_v = get_double(f, "max_velocity_rad_s", "filter.max_velocity_rad_s");
@@ -327,8 +338,20 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
   if (!missing.empty())
     throw std::runtime_error("config: filter.mechanical_limits has no entry for " + missing +
                              "; refusing to command a joint without position / velocity limits");
-  for (const auto& [joint, lohi] : mechanical_limits(cfg))  // finite, lo < hi (F2)
-    c.limiter.limits[joint] = JointLimits{lohi.first * factor, lohi.second * factor, max_v};
+  for (const auto& [joint, lohi] : mechanical_limits(cfg)) {  // finite, lo < hi (F2)
+    // Intersected with the mechanical range: x factor alone moves a bound of a
+    // range that excludes 0 outward (elbow [0.05, ...] x 0.9 -> 0.045).
+    const double soft_lo = std::max(lohi.first * factor, lohi.first);
+    const double soft_hi = std::min(lohi.second * factor, lohi.second);
+    if (!(soft_lo < soft_hi)) {
+      std::ostringstream o;
+      o.precision(17);
+      o << "config: filter.mechanical_limits." << joint << " x joint_limits_factor " << factor
+        << " leaves an empty soft range [" << soft_lo << ", " << soft_hi << "]";
+      throw std::runtime_error(o.str());
+    }
+    c.limiter.limits[joint] = JointLimits{soft_lo, soft_hi, max_v};
+  }
   c.limiter.velocity_violation_factor =
       get_double_or(f, "velocity_violation_factor", 5.0, "filter.velocity_violation_factor");
   c.limiter.max_dt_s = get_double_or(f, "max_dt_s", 0.15, "filter.max_dt_s");

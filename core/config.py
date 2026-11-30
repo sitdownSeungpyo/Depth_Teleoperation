@@ -69,6 +69,10 @@ def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
         return cfg
     f = filt.get("joint_limits_factor")
     factor = 1.0 if f is None else float(f)
+    # Same rule as build_filter (hw-safety re-review #9 F1): a NaN factor wrote
+    # NaN IK limits, a factor > 1 IK limits past the mechanical range.
+    if not (math.isfinite(factor) and 0.0 < factor <= 1.0):
+        raise ValueError(f"filter.joint_limits_factor must be finite and in (0, 1], got {factor!r}")
 
     def _pair(where: str, joint: Any, v: Any) -> tuple[float, float]:
         if not isinstance(v, (list, tuple)) or len(v) != 2:
@@ -87,7 +91,14 @@ def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, list[float]] = {k: [lo, hi] for k, (lo, hi) in ik.items()}
     for joint, v in mech.items():
         lo, hi = _pair("filter.mechanical_limits", joint, v)
-        soft = (lo * factor, hi * factor)
+        # Soft limit = mechanical x factor intersected with the mechanical range
+        # (same as build_filter): never wider than the robot's hard range.
+        soft = (max(lo * factor, lo), min(hi * factor, hi))
+        if not soft[0] < soft[1]:
+            raise ValueError(
+                f"filter.mechanical_limits.{joint} x joint_limits_factor {factor!r} leaves "
+                f"an empty soft range [{soft[0]!r}, {soft[1]!r}]"
+            )
         if joint in ik:
             soft = (max(ik[joint][0], soft[0]), min(ik[joint][1], soft[1]))
         if soft[0] > soft[1]:

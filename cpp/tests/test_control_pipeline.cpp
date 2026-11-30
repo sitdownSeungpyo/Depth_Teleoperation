@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -1026,5 +1027,135 @@ TEST(ControlPipelineConfig, Rr9SafetyPositionLimitsAreTheMechanicalLimits) {
     ADD_FAILURE() << "no throw";
   } catch (const std::invalid_argument& e) {
     EXPECT_NE(std::string(e.what()).find("safe_pose.r_elbow"), std::string::npos) << e.what();
+  }
+}
+
+// ---- hw-safety re-review #9 (tests/test_hw_safety_rr10.py) ----------------
+
+namespace {
+YAML::Node lohi(double lo, double hi) {
+  YAML::Node p(YAML::NodeType::Sequence);
+  p.push_back(lo);
+  p.push_back(hi);
+  return p;
+}
+
+void expect_runtime_error(const std::function<void()>& fn, const std::string& needle) {
+  try {
+    fn();
+    ADD_FAILURE() << "no throw, expected: " << needle;
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find(needle), std::string::npos) << e.what();
+  }
+}
+}  // namespace
+
+// F1: joint_limits_factor must be finite and in (0, 1] at both sites
+// (from_yaml = Python build_filter; apply_joint_limit_policy read it unchecked).
+TEST(ControlPipelineConfig, Rr10BadLimitsFactorRefusedAtBothSites) {
+  for (double factor : {1.1, kNaN, 0.0}) {
+    SCOPED_TRACE(factor);
+    YAML::Node y = load_config(kRepo + "/config/ubp.yaml");
+    y["filter"]["joint_limits_factor"] = factor;
+    expect_runtime_error([&] { ControlPipelineConfig::from_yaml(y); },
+                         "joint_limits_factor must be finite and in (0, 1]");
+    expect_runtime_error([&] { apply_joint_limit_policy(y); },
+                         "joint_limits_factor must be finite and in (0, 1]");
+  }
+  YAML::Node one = load_config(kRepo + "/config/ubp.yaml");
+  one["filter"]["joint_limits_factor"] = 1.0;
+  apply_joint_limit_policy(one);
+  const JointLimits l = ControlPipelineConfig::from_yaml(one).limiter.limits.at("r_elbow");
+  EXPECT_EQ(l.soft_min, 0.0);
+  EXPECT_EQ(l.soft_max, 2.79);
+}
+
+// F1: a range that excludes 0 is intersected with the mechanical range (before:
+// elbow [0.05, 2.79] x 0.9 -> soft_min 0.045 < 0.05); the IK limits follow.
+TEST(ControlPipelineConfig, Rr10ZeroExcludingRangeStaysInsideMechanicalRange) {
+  YAML::Node y = load_config(kRepo + "/config/ubp.yaml");
+  ASSERT_EQ(y["filter"]["joint_limits_factor"].as<double>(), 0.9);
+  y["filter"]["mechanical_limits"]["r_elbow"] = lohi(0.05, 2.79);
+  y["filter"]["mechanical_limits"]["l_wrist_pitch"] = lohi(-1.57, -0.05);
+  const auto limits = ControlPipelineConfig::from_yaml(y).limiter.limits;
+  EXPECT_EQ(limits.at("r_elbow").soft_min, 0.05);
+  EXPECT_EQ(limits.at("r_elbow").soft_max, 2.79 * 0.9);
+  EXPECT_EQ(limits.at("l_wrist_pitch").soft_min, -1.57 * 0.9);
+  EXPECT_EQ(limits.at("l_wrist_pitch").soft_max, -0.05);
+  for (const auto& [joint, lim] : mechanical_limits(y)) {
+    EXPECT_LE(lim.first, limits.at(joint).soft_min) << joint;
+    EXPECT_LT(limits.at(joint).soft_min, limits.at(joint).soft_max) << joint;
+    EXPECT_LE(limits.at(joint).soft_max, lim.second) << joint;
+  }
+  apply_joint_limit_policy(y);
+  EXPECT_EQ(y["robot"]["joint_limits"]["r_elbow"][0].as<double>(), 0.05);
+  EXPECT_EQ(y["robot"]["joint_limits"]["r_elbow"][1].as<double>(), 2.79 * 0.9);
+  EXPECT_EQ(y["robot"]["joint_limits"]["l_wrist_pitch"][0].as<double>(), -1.57 * 0.9);
+  EXPECT_EQ(y["robot"]["joint_limits"]["l_wrist_pitch"][1].as<double>(), -0.05);
+}
+
+// F1: x factor past the other bound leaves an empty soft range: refused.
+TEST(ControlPipelineConfig, Rr10EmptySoftRangeRefused) {
+  for (const auto& [lo, hi] : {std::pair<double, double>{0.05, 0.055}, {-0.055, -0.05}}) {
+    SCOPED_TRACE(lo);
+    YAML::Node y = load_config(kRepo + "/config/ubp.yaml");
+    y["filter"]["mechanical_limits"]["r_elbow"] = lohi(lo, hi);
+    expect_runtime_error([&] { ControlPipelineConfig::from_yaml(y); },
+                         "filter.mechanical_limits.r_elbow x joint_limits_factor");
+    expect_runtime_error([&] { apply_joint_limit_policy(y); }, "empty soft range");
+  }
+}
+
+// F1: every shipped range has lo <= 0 <= hi with factor <= 1, so the soft
+// limits stay exactly mechanical x factor (golden data unchanged).
+TEST(ControlPipelineConfig, Rr10ShippedConfigsUnchanged) {
+  for (const char* name :
+       {"default.yaml", "ubp.yaml", "bench_first_teleop.yaml", "loose_visibility.yaml"}) {
+    SCOPED_TRACE(name);
+    const YAML::Node y = load_config(kRepo + "/config/" + name);
+    const double factor = y["filter"]["joint_limits_factor"].as<double>();
+    const auto limits = ControlPipelineConfig::from_yaml(y).limiter.limits;
+    for (const auto& [joint, lim] : mechanical_limits(y)) {
+      EXPECT_TRUE(lim.first <= 0.0 && 0.0 <= lim.second && factor <= 1.0) << joint;
+      EXPECT_EQ(limits.at(joint).soft_min, lim.first * factor) << joint;
+      EXPECT_EQ(limits.at(joint).soft_max, lim.second * factor) << joint;
+    }
+  }
+}
+
+// F2: an empty / incomplete position_limits is refused for a non-sim publisher
+// (like max_acceleration_rad_s2); sim and mock keep accepting it.
+TEST(ControlPipelineConfig, Rr10PositionLimitsRequiredForNonSim) {
+  const double loop_dt = 1.0 / 60.0;
+  const YAML::Node base = load_config(kRepo + "/config/ubp.yaml");
+  const SafetyConfig ok = build_safety_config(base, loop_dt, true, "dynamixel");
+  for (const auto& j : required_limit_joints()) EXPECT_TRUE(ok.position_limits.count(j)) << j;
+
+  YAML::Node empty = YAML::Clone(base);
+  empty["filter"]["mechanical_limits"] = YAML::Node(YAML::NodeType::Map);
+  YAML::Node partial = YAML::Clone(base);
+  partial["filter"]["mechanical_limits"].remove("head_pitch");
+  for (const char* hw : {"dynamixel", "udp"}) {
+    SCOPED_TRACE(hw);
+    try {
+      build_safety_config(empty, loop_dt, true, hw);
+      ADD_FAILURE() << "no throw (empty)";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find("position bound is required"), std::string::npos)
+          << e.what();
+    }
+    try {
+      build_safety_config(partial, loop_dt, true, hw);
+      ADD_FAILURE() << "no throw (partial)";
+    } catch (const std::invalid_argument& e) {
+      EXPECT_NE(std::string(e.what()).find("no entry for head_pitch"), std::string::npos)
+          << e.what();
+    }
+  }
+  for (const char* sim : {"mock", "mujoco", "pybullet"}) {
+    SCOPED_TRACE(sim);
+    EXPECT_TRUE(build_safety_config(empty, loop_dt, false, sim).position_limits.empty());
+    EXPECT_FALSE(
+        build_safety_config(partial, loop_dt, false, sim).position_limits.count("head_pitch"));
   }
 }
