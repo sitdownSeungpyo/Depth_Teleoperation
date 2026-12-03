@@ -3,8 +3,10 @@
 Extracted verbatim from the per-frame body of ``app/main.py::run`` (P4.1,
 cpp/docs/APP_LOOP_AND_IPC.md §3.2): keypoint smoothing -> torso alignment ->
 calibration -> retarget -> output gain -> filter -> ``safety.update`` /
-``safety.note_alive``. No clock reads and no I/O besides logging: the caller
-passes ``now`` and the resolved gravity-up vector.
+``safety.note_alive``; since then: self-collision avoidance before the filter
+(:meth:`TeleopStep._avoid_self_collision`, both modes). No clock reads and no
+I/O besides logging: the caller passes ``now`` and the resolved gravity-up
+vector.
 
 ``tests/test_teleop_step.py`` pins this against a per-stage golden dumped from
 the pre-refactor loop body (tests/tools/dump_prerefactor_stages.py).
@@ -12,7 +14,7 @@ the pre-refactor loop body (tests/tools/dump_prerefactor_stages.py).
 Mode N (``mode="numik"``, APP_LOOP_AND_IPC.md D6 / P6) is ``app/sim_teleop.py
 --ik numeric`` plus safety: keypoint smoothing -> torso alignment -> per-arm
 numerical IK (core.robot_model / core.numik, no calibration) -> non-finite
-check (``nan_hold``) -> filter -> ``safety.update``. sim_teleop couples the
+check (``nan_hold``) -> self-collision avoidance -> filter -> ``safety.update``. sim_teleop couples the
 IK warm start to the filter by writing the FILTERED angles back to qpos; here
 that coupling is explicit: before each frame's IK every arm joint's qpos is set
 to the last filtered command (model ``qpos0`` for joints never commanded).
@@ -46,6 +48,15 @@ from core.retarget import (
     retarget_full_upper_body,
 )
 from core.safety import SafetyConfig, SafetyLayer
+from core.self_collision import (
+    MAX_HW_GATE_TOLERANCE_M,
+    STALL_CLEAR,
+    AvoidanceConfig,
+    CollisionModel,
+    SelfCollisionGateConfig,
+    avoid_arms,
+    resolve_model_path,
+)
 from core.types import REQUIRED_LIMIT_JOINTS, JointCommand, SkeletonFrame
 
 log = logging.getLogger(__name__)
@@ -165,12 +176,83 @@ def source_loss_limits(cfg: dict[str, Any], cycle_dt: float) -> tuple[float, flo
     return timeout_s, estop_s
 
 
+def self_collision_gate_config(
+    cfg: dict[str, Any], publisher_kind: str, mode: str | None = None
+) -> SelfCollisionGateConfig | None:
+    """The SafetyLayer self-collision backstop for ``publisher_kind``: the
+    collision model (``self_collision.models``) of the robot it drives
+    (:func:`publisher_model_name`; ``mock`` drives nothing: the model the
+    command is computed for when ``mode`` is given, else no backstop). Required
+    (ValueError) for every non-sim publisher; a sim robot without a model gets
+    no backstop."""
+    robot = publisher_model_name(cfg, publisher_kind)
+    if robot is None and mode is not None:
+        robot = command_model_name(cfg, mode)
+    sc = cfg.get("self_collision") or {}
+    path = (sc.get("models") or {}).get(robot) if robot is not None else None
+    if path is None:
+        if publisher_kind not in SIM_PUBLISHERS:
+            raise ValueError(
+                f"self_collision.models has no collision model for robot {robot!r}: the "
+                f"self-collision backstop is required for publisher {publisher_kind!r} (not a sim)"
+            )
+        return None
+    gate = sc.get("gate") or {}
+    if "tolerance_m" not in gate:
+        raise ValueError("self_collision.gate.tolerance_m is required with self_collision.models")
+    hardware = publisher_kind not in SIM_PUBLISHERS
+    tolerance = float(gate["tolerance_m"])
+    if hardware and not tolerance <= MAX_HW_GATE_TOLERANCE_M:
+        raise ValueError(
+            f"self_collision.gate.tolerance_m {tolerance!r} exceeds {MAX_HW_GATE_TOLERANCE_M} m: "
+            f"refused for publisher {publisher_kind!r} (not a sim)"
+        )
+    if hardware and not (sc.get("avoidance") or {}).get("enabled", False):
+        # No opt-out: on hardware the backstop alone holds arms at contact
+        # (gate-only replay: ubp holds 3.6 / 6.1 % of frames, up to 1 s).
+        raise ValueError(
+            f"self_collision.avoidance.enabled must be true for publisher {publisher_kind!r} "
+            "(not a sim)"
+        )
+    return SelfCollisionGateConfig(
+        robot=str(robot), model_path=str(path), tolerance_m=tolerance,
+        inflation_m=float(sc.get("inflation_m", 0.0)), verify_source=hardware,
+        check_first_pose=True,
+    )
+
+
+def build_avoidance(
+    cfg: dict[str, Any], robot: str
+) -> tuple[CollisionModel, AvoidanceConfig] | None:
+    """IK-side self-collision avoidance for ``robot`` (the model the command is
+    computed for): None when ``self_collision.avoidance.enabled`` is false or
+    the robot has no collision model."""
+    sc = cfg.get("self_collision") or {}
+    a = sc.get("avoidance") or {}
+    path = (sc.get("models") or {}).get(robot)
+    if not a.get("enabled", False) or path is None:
+        return None
+    acfg = AvoidanceConfig(
+        margin_m=float(a["margin_m"]), max_iters=int(a["max_iters"]),
+        damping_m=float(a["damping_m"]), max_step_rad=float(a["max_step_rad"]),
+    )
+    model = CollisionModel.load(resolve_model_path(path), float(sc.get("inflation_m", 0.0)))
+    if model.robot != robot:
+        raise ValueError(f"self_collision.models.{robot} ({path}) is the collision model of "
+                         f"robot {model.robot!r}")
+    return model, acfg
+
+
 def build_safety_config(
     cfg: dict[str, Any],
     loop_dt: float,
     with_hotkey: bool,
     publisher_kind: str = "mock",
+    mode: str | None = None,
 ) -> SafetyConfig:
+    """``mode`` (analytic / numik): the mode the commands are computed in;
+    only used to pick the self-collision model for ``mock``
+    (:func:`self_collision_gate_config`)."""
     s_cfg = cfg["safety"]
     cycle_dt = cycle_dt_from_cfg(cfg, loop_dt)
     acc = _optional_positive(cfg["filter"], "max_acceleration_rad_s2")
@@ -211,6 +293,9 @@ def build_safety_config(
         # or follows the filter (D8 ramp) by the robot's hard
         # range (hw-safety re-review #8 F6).
         position_limits=position_limits,
+        self_collision=self_collision_gate_config(cfg, publisher_kind, mode),
+        # A D8 ramp the backstop keeps blocking ends like a source loss does.
+        ramp_blocked_estop_s=source_loss_limits(cfg, cycle_dt)[1],
     )
 
 
@@ -257,6 +342,14 @@ def publisher_model_name(cfg: dict[str, Any], publisher_kind: str) -> str | None
     return HARDWARE_ROBOT_MODEL
 
 
+def command_model_name(cfg: dict[str, Any], mode: str) -> str:
+    """Robot model the command is computed for: Mode N ``robot.model_path``
+    (file stem), Mode A ``retarget.robot.kinematics`` (default ubp)."""
+    if mode == "numik":
+        return Path(str(cfg["robot"]["model_path"])).stem
+    return str(((cfg.get("retarget") or {}).get("robot") or {}).get("kinematics", "ubp"))
+
+
 def check_publisher_model(cfg: dict[str, Any], publisher_kind: str, mode: str) -> None:
     """Refuse (ValueError) to drive a publisher whose robot is not the model the
     command is computed for: Mode A = ``retarget.robot.kinematics``, Mode N =
@@ -267,10 +360,10 @@ def check_publisher_model(cfg: dict[str, Any], publisher_kind: str, mode: str) -
     target = publisher_model_name(cfg, publisher_kind)
     if target is None:
         return
+    model = command_model_name(cfg, mode)
     if mode == "numik":
-        model, what = Path(str(cfg["robot"]["model_path"])).stem, "Mode N IK model (robot.model_path)"
+        what = "Mode N IK model (robot.model_path)"
     else:
-        model = str(((cfg.get("retarget") or {}).get("robot") or {}).get("kinematics", "ubp"))
         what = "Mode A kinematics (retarget.robot.kinematics)"
     if model != target:
         raise ValueError(
@@ -422,15 +515,55 @@ class TeleopStep:
         self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
         self.calibration: Calibration | None = None
 
-        # Mode N: robot model + IK warm-start seed (= last filtered command).
-        self._rm: Any = None
+        # Last filtered command per joint (reseeded to the sent pose / pose
+        # feedback after an interruption): Mode N's IK warm start, and where
+        # the self-collision avoidance tracks from (both modes).
         self.ik_seed: dict[str, float] = {}
+        # Mode N: robot model.
+        self._rm: Any = None
         if mode == "numik":
             if robot_model is None:
                 from core.robot_model import RobotModel  # needs mujoco
 
                 robot_model = RobotModel(dict(cfg["robot"]))
             self._rm = robot_model
+
+        # Self-collision avoidance (self_collision.avoidance) on the model the
+        # command is computed for, before the filter; the SafetyLayer backstop
+        # must check the same robot.
+        robot = command_model_name(cfg, mode)
+        gate_robot = getattr(safety, "self_collision_robot", None)
+        if gate_robot is not None and gate_robot != robot:
+            raise ValueError(
+                f"the SafetyLayer self-collision backstop checks robot {gate_robot!r} but the "
+                f"commands are computed for {robot!r}"
+            )
+        self._avoid = build_avoidance(cfg, robot)
+        # Joint limits the avoidance keeps: Mode A the filter's soft limits,
+        # Mode N the IK limits (robot.joint_limits / model ranges).
+        self._avoid_limits: dict[str, tuple[float, float]] = {
+            j: (lim.soft_min, lim.soft_max) for j, lim in self._filt.limiter.limits.items()
+        }
+        if self._rm is not None:
+            for arm in self._rm.arms.values():
+                for n, lo, hi in zip(arm.ik.joint_names, arm.ik.lo, arm.ik.hi):
+                    self._avoid_limits[_canonical(n)] = (float(lo), float(hi))
+        # Arms the avoidance keeps stalled (avoid_arms: arm -> kind) as of the
+        # last commanding frame, and per arm the start (first STALL_CLEAR frame)
+        # of its stall episode; the operator HOLD latches once an episode
+        # reaches the backstop's tracked-hold window (ramp_blocked_estop_s =
+        # source_estop_s, C1b).
+        self._avoid_stalled: dict[str, str] = {}
+        self._avoid_stalled_since: dict[str, float] = {}
+        self._avoid_stall_hold_s = self.source_estop_s
+
+    def avoidance_stalled(self) -> dict[str, str]:
+        """Arms the self-collision avoidance kept at their last command on the
+        last commanding frame although their targets differ, -> kind
+        (STALL_CLEAR: target clear, HOLD if it persists; STALL_INSIDE: target
+        inside the margin, resting against an obstacle, shown only). Status
+        line; read-only."""
+        return dict(self._avoid_stalled)
 
     def start(self, now: float) -> None:
         """Start the D8 source-loss timer at ``now`` (call when frames may flow)."""
@@ -500,6 +633,7 @@ class TeleopStep:
         paused = st["estopped"] or not held or self._safety.hold_pending(held)
         if paused or st["ramping"]:
             self._resync = True
+            self._avoid_stalled, self._avoid_stalled_since = {}, {}  # not commanding
         if not self._resync or paused:
             return held
         sent = self._safety.sent_pose()
@@ -686,6 +820,7 @@ class TeleopStep:
                 smoothed=frame, aligned=aligned, calibration_done=calibration_done,
             )
 
+        joint_targets = self._avoid_self_collision(joint_targets, now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
             # Not tracked although the resync sample said held (e.g. update()'s
@@ -695,10 +830,48 @@ class TeleopStep:
             self._resync = True
         self._remember_filtered(cmd)
         self._last_usable_t = now
+        self.ik_seed.update(cmd.positions)  # self-collision avoidance tracks from it
         return StepResult(
             "cmd", joint_targets, cmd, mean_conf,
             smoothed=frame, aligned=aligned, calibration_done=calibration_done,
         )
+
+    def _avoid_self_collision(self, targets: dict[str, float], now: float) -> dict[str, float]:
+        """Self-collision avoidance (core/self_collision.avoid_arms) of the
+        finite joint targets, before the filter: each arm with all four
+        position joints in ``targets`` keeps ``margin_m`` clearance from the
+        body and the other arm, tracking from its last filtered command
+        (``ik_seed``); the arms are solved in turn, each clear of where the
+        other still is. An arm it keeps stalled at its last command does not
+        move, so the backstop never reports it: every stall is shown
+        (avoidance_stalled()). Per arm, a stall episode starts on a frame it is
+        stalled with a CLEAR target (no clear path toward it) and ends only on
+        a frame it is not stalled; frames stalled with the target inside the
+        margin (resting against an obstacle) neither start nor end one, so a
+        raw clearance flickering around margin_m cannot keep it from
+        escalating. An episode reaching source_estop_s (the backstop's C1b
+        window) from its first CLEAR frame latches the operator HOLD with the
+        reason. Resting alone never does. No-op when disabled."""
+        if self._avoid is None:
+            return targets
+        model, acfg = self._avoid
+        out, stalled = avoid_arms(model, targets, self.ik_seed, acfg, self._avoid_limits)
+        self._avoid_stalled = stalled
+        since = self._avoid_stalled_since
+        for arm in [a for a in since if a not in stalled]:
+            del since[arm]  # a frame without a stall ends the episode
+        for arm, kind in stalled.items():
+            if kind == STALL_CLEAR and arm not in since:
+                since[arm] = now
+        due = sorted(a for a, t0 in since.items() if now - t0 >= self._avoid_stall_hold_s)
+        if due:
+            reason = (f"self-collision avoidance kept {', '.join(due)} at its last command for "
+                      f"{now - min(since[a] for a in due):.2f} s (target clear, no clear path to it)")
+            log.warning("%s: operator HOLD", reason)
+            self._safety.latch_hold(reason)
+            since.clear()
+            self._resync = True
+        return out
 
     # ------------------------------------------------------------------ Mode N
     def _seed_ik(self) -> None:
@@ -764,6 +937,7 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
+        joint_targets = self._avoid_self_collision(joint_targets, now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
             # Not tracked although the resync sample said held (e.g. update()'s

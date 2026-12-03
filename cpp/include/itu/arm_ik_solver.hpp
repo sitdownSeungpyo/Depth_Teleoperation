@@ -7,8 +7,10 @@
 #include "itu/types.hpp"
 
 #include <Eigen/Core>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace itu {
 
@@ -31,6 +33,11 @@ class ArmIkSolver {
                                             const Eigen::Vector3d& op_shoulder,
                                             const Eigen::Vector3d& op_elbow,
                                             const Eigen::Vector3d& op_wrist) = 0;
+
+  // IK joint limits by canonical joint name -> (lo, hi) (robot.joint_limits /
+  // model ranges): what the self-collision avoidance keeps in Mode N
+  // (TeleopStep._avoid_limits). Default (test fakes): none.
+  virtual std::map<std::string, std::pair<double, double>> joint_limits() const { return {}; }
 };
 
 }  // namespace itu

@@ -1,0 +1,943 @@
+{
+ "arms": {
+  "left": {
+   "elbow_body": "l_elbow_link",
+   "joints": [
+    "l_shoulder_pitch",
+    "l_shoulder_roll",
+    "l_shoulder_yaw",
+    "l_elbow",
+    "l_wrist_yaw",
+    "l_wrist_pitch"
+   ],
+   "self_pairs": [
+    [
+     "l_hand_link",
+     "l_shoulder_pr_link"
+    ],
+    [
+     "l_hand_link",
+     "l_upper_arm_link"
+    ],
+    [
+     "l_hand_link",
+     "l_elbow_link"
+    ],
+    [
+     "l_forearm_link",
+     "l_shoulder_pr_link"
+    ]
+   ],
+   "wrist_body": "l_hand_link"
+  },
+  "right": {
+   "elbow_body": "r_elbow_link",
+   "joints": [
+    "r_shoulder_pitch",
+    "r_shoulder_roll",
+    "r_shoulder_yaw",
+    "r_elbow",
+    "r_wrist_yaw",
+    "r_wrist_pitch"
+   ],
+   "self_pairs": [
+    [
+     "r_hand_link",
+     "r_shoulder_pr_link"
+    ],
+    [
+     "r_hand_link",
+     "r_upper_arm_link"
+    ],
+    [
+     "r_hand_link",
+     "r_elbow_link"
+    ],
+    [
+     "r_forearm_link",
+     "r_shoulder_pr_link"
+    ]
+   ],
+   "wrist_body": "r_hand_link"
+  }
+ },
+ "bodies": [
+  {
+   "joint": null,
+   "name": "base_link",
+   "parent": null,
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "name": "neck_yaw",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "neck_link",
+   "parent": "base_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.6
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     -1.0,
+     0.0
+    ],
+    "name": "head_pitch",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "head_link",
+   "parent": "neck_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.05
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     -1.0,
+     0.0
+    ],
+    "name": "r_shoulder_pitch",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_shoulder_pr_link",
+   "parent": "base_link",
+   "pos": [
+    0.0,
+    -0.18,
+    0.6
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     -1.0,
+     0.0,
+     0.0
+    ],
+    "name": "r_shoulder_roll",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_shoulder_ry_link",
+   "parent": "r_shoulder_pr_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "name": "r_shoulder_yaw",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_upper_arm_link",
+   "parent": "r_shoulder_ry_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "name": "r_elbow",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_elbow_link",
+   "parent": "r_upper_arm_link",
+   "pos": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "name": "r_wrist_yaw",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_forearm_link",
+   "parent": "r_elbow_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "name": "r_wrist_pitch",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "r_hand_link",
+   "parent": "r_forearm_link",
+   "pos": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     -1.0,
+     0.0
+    ],
+    "name": "l_shoulder_pitch",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_shoulder_pr_link",
+   "parent": "base_link",
+   "pos": [
+    0.0,
+    0.18,
+    0.6
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     1.0,
+     0.0,
+     0.0
+    ],
+    "name": "l_shoulder_roll",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_shoulder_ry_link",
+   "parent": "l_shoulder_pr_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "name": "l_shoulder_yaw",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_upper_arm_link",
+   "parent": "l_shoulder_ry_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "name": "l_elbow",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_elbow_link",
+   "parent": "l_upper_arm_link",
+   "pos": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "name": "l_wrist_yaw",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_forearm_link",
+   "parent": "l_elbow_link",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "joint": {
+    "axis": [
+     0.0,
+     1.0,
+     0.0
+    ],
+    "name": "l_wrist_pitch",
+    "pos": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "qpos0": 0.0
+   },
+   "name": "l_hand_link",
+   "parent": "l_forearm_link",
+   "pos": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  }
+ ],
+ "capsules": [
+  {
+   "a": [
+    -0.043333333333333335,
+    -0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    -0.043333333333333335,
+    -0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    -0.043333333333333335,
+    -0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    -0.043333333333333335,
+    -0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    -0.043333333333333335,
+    0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    -0.043333333333333335,
+    0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    -0.043333333333333335,
+    0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    -0.043333333333333335,
+    0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.0,
+    -0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    0.0,
+    -0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.0,
+    -0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    0.0,
+    -0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.0,
+    0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.0,
+    0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.043333333333333335,
+    -0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    0.043333333333333335,
+    -0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.043333333333333335,
+    -0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    0.043333333333333335,
+    -0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.043333333333333335,
+    0.024999999999999994,
+    0.0
+   ],
+   "b": [
+    0.043333333333333335,
+    0.024999999999999994,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.043333333333333335,
+    0.07500000000000001,
+    0.0
+   ],
+   "b": [
+    0.043333333333333335,
+    0.07500000000000001,
+    0.6
+   ],
+   "body": "base_link",
+   "group": "torso",
+   "radius": 0.033082388735465346
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.05
+   ],
+   "body": "neck_link",
+   "group": "head",
+   "radius": 0.025
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.08
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.08
+   ],
+   "body": "head_link",
+   "group": "head",
+   "radius": 0.08
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "r_shoulder_pr_link",
+   "group": "r_upper",
+   "radius": 0.035
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "r_upper_arm_link",
+   "group": "r_upper",
+   "radius": 0.03
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "r_elbow_link",
+   "group": "r_upper",
+   "radius": 0.028
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "r_forearm_link",
+   "group": "r_forearm",
+   "radius": 0.028
+  },
+  {
+   "a": [
+    -0.03,
+    0.0,
+    -0.0275
+   ],
+   "b": [
+    0.03,
+    0.0,
+    -0.0275
+   ],
+   "body": "r_hand_link",
+   "group": "r_hand",
+   "radius": 0.03020761493398643
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "l_shoulder_pr_link",
+   "group": "l_upper",
+   "radius": 0.035
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "l_upper_arm_link",
+   "group": "l_upper",
+   "radius": 0.03
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "l_elbow_link",
+   "group": "l_upper",
+   "radius": 0.028
+  },
+  {
+   "a": [
+    0.0,
+    0.0,
+    -0.25
+   ],
+   "b": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "body": "l_forearm_link",
+   "group": "l_forearm",
+   "radius": 0.028
+  },
+  {
+   "a": [
+    -0.03,
+    0.0,
+    -0.0275
+   ],
+   "b": [
+    0.03,
+    0.0,
+    -0.0275
+   ],
+   "body": "l_hand_link",
+   "group": "l_hand",
+   "radius": 0.03020761493398643
+  }
+ ],
+ "fit": {
+  "head": [
+   {
+    "body": "neck_link",
+    "capsules": 1,
+    "source": "cylinder (ends +25 mm)"
+   },
+   {
+    "body": "head_link",
+    "capsules": 1,
+    "source": "sphere (exact)"
+   }
+  ],
+  "l_forearm": [
+   {
+    "body": "l_forearm_link",
+    "capsules": 1,
+    "source": "cylinder (ends +28 mm)"
+   }
+  ],
+  "l_hand": [
+   {
+    "body": "l_hand_link",
+    "capsules": 1,
+    "source": "box 1 capsules (face overshoot <= 17.7 mm)"
+   }
+  ],
+  "l_upper": [
+   {
+    "body": "l_shoulder_pr_link",
+    "capsules": 1,
+    "source": "sphere (exact)"
+   },
+   {
+    "body": "l_upper_arm_link",
+    "capsules": 1,
+    "source": "cylinder (ends +30 mm)"
+   },
+   {
+    "body": "l_elbow_link",
+    "capsules": 1,
+    "source": "sphere (exact)"
+   }
+  ],
+  "r_forearm": [
+   {
+    "body": "r_forearm_link",
+    "capsules": 1,
+    "source": "cylinder (ends +28 mm)"
+   }
+  ],
+  "r_hand": [
+   {
+    "body": "r_hand_link",
+    "capsules": 1,
+    "source": "box 1 capsules (face overshoot <= 17.7 mm)"
+   }
+  ],
+  "r_upper": [
+   {
+    "body": "r_shoulder_pr_link",
+    "capsules": 1,
+    "source": "sphere (exact)"
+   },
+   {
+    "body": "r_upper_arm_link",
+    "capsules": 1,
+    "source": "cylinder (ends +30 mm)"
+   },
+   {
+    "body": "r_elbow_link",
+    "capsules": 1,
+    "source": "sphere (exact)"
+   }
+  ],
+  "torso": [
+   {
+    "body": "base_link",
+    "capsules": 12,
+    "source": "box 12 capsules (face overshoot <= 11.4 mm)"
+   }
+  ]
+ },
+ "format": "itu-self-collision/1",
+ "robot": "ubp",
+ "source": {
+  "box_cell_m": 0.03,
+  "generator": "tools/models/export_collision_model.py",
+  "mesh_cell": {},
+  "mesh_cell_m": 0.02,
+  "model": "models/ubp.xml",
+  "sha256_lf": "9a16ace46b84681671e28b781083ce6ad238793b949a36a9a2e322ca23b1864c"
+ }
+}

@@ -313,7 +313,8 @@ def run_teleop(cfg: dict[str, Any], frames: list[dict[str, Any]], mode: str) -> 
     """TeleopStep over the assembled frames, run_reference.py-style (lockstep)."""
     loop_dt = default_loop_dt(cfg)
     cycle_dt = cycle_dt_from_cfg(cfg, loop_dt)
-    safety_cfg = replace(build_safety_config(cfg, loop_dt, False, "mock"), watchdog_thread=False)
+    safety_cfg = replace(build_safety_config(cfg, loop_dt, False, "mock", mode=mode),
+                         watchdog_thread=False)
     vclock = replay_io.VirtualClock(0.0)
     pub = _TimedCapture(vclock)
     safety = SafetyLayer(publisher=pub, config=safety_cfg, hotkey=None, clock=vclock.now)

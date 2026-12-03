@@ -28,6 +28,8 @@ option(ITU_BUILD_TESTS     "Build unit + golden tests"               ON)
 
 find_package(Eigen3 CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
+# Self-collision models (models/collision/*.json) are read by itu_core.
+find_package(nlohmann_json CONFIG REQUIRED)
 # yaml-cpp's exported target name varies by version: newer exports
 # `yaml-cpp::yaml-cpp`, older just `yaml-cpp`. Normalize to the namespaced one.
 if(NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)
@@ -45,10 +47,15 @@ add_library(itu_core
   src/skeleton_assembler.cpp
   src/retarget.cpp
   src/safety.cpp
+  src/self_collision.cpp
   src/log.cpp
 )
 target_include_directories(itu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(itu_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp)
+target_link_libraries(itu_core PUBLIC Eigen3::Eigen yaml-cpp::yaml-cpp
+                      PRIVATE nlohmann_json::nlohmann_json)
+# Relative self-collision model paths resolve against the repository root, as in
+# Python (core/self_collision.resolve_model_path), not the working directory.
+target_compile_definitions(itu_core PRIVATE ITU_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 # ---- publisher library: interpolating base + mock + udp (no heavy deps) ----
 add_library(itu_publisher

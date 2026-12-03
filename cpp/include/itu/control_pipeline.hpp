@@ -3,7 +3,8 @@
 //
 //   keypoint smoother -> align_to_torso -> CalibrationCollector (until ready)
 //   -> retarget_full_upper_body -> output_gain -> [non-finite -> nan_hold]
-//   -> FilterAndLimiter -> safety.update / safety.note_alive
+//   -> self-collision avoidance (avoid_arms) -> FilterAndLimiter
+//   -> safety.update / safety.note_alive
 //
 // No threads, no clock reads, no I/O besides logging: the caller passes `now`
 // and the resolved gravity-up vector. The pipeline owns its safety calls and
@@ -21,7 +22,7 @@
 //   keypoint smoother -> align_to_torso -> [non-finite arm keypoint -> nan_hold]
 //   -> solver.set_seed(last filtered) -> solve_arm right, left
 //   -> [non-finite -> nan_hold] [none solved -> no_arms (NOT usable)]
-//   -> FilterAndLimiter -> safety.update; seed <- filtered
+//   -> self-collision avoidance -> FilterAndLimiter -> safety.update; seed <- filtered
 //
 // No calibration, no output_gain (app/sim_teleop.py --ik numeric). D8 unchanged.
 #pragma once
@@ -35,6 +36,8 @@
 #include <yaml-cpp/yaml.h>
 
 #include <Eigen/Core>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,6 +73,8 @@ class SafetyCalls {
   virtual std::optional<std::string> hold_latched() const { return std::nullopt; }
   virtual bool hold_pending(bool /*deadman_sample*/) { return false; }
   virtual JointMap initial_reference_pose() { return {}; }
+  // Robot the self-collision backstop checks (nullopt: none; test spies).
+  virtual std::optional<std::string> self_collision_robot() const { return std::nullopt; }
 };
 
 class SafetyLayerCalls final : public SafetyCalls {
@@ -90,6 +95,9 @@ class SafetyLayerCalls final : public SafetyCalls {
   std::optional<std::string> hold_latched() const override { return s_.hold_latched(); }
   bool hold_pending(bool deadman) override { return s_.hold_pending(deadman); }
   JointMap initial_reference_pose() override { return s_.initial_reference_pose(); }
+  std::optional<std::string> self_collision_robot() const override {
+    return s_.self_collision_robot();
+  }
 
  private:
   SafetyLayer& s_;
@@ -110,9 +118,32 @@ std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle
 // {mock, mujoco, pybullet}. max_output_velocity_rad_s <= 0 (slew limiter off)
 // throws std::invalid_argument for any other publisher kind (sim: warning).
 // position_limits = mechanical_limits(cfg) (the robot's hard range, not x
-// joint_limits_factor; hw-safety re-review #8 F6).
+// joint_limits_factor; hw-safety re-review #8 F6). self_collision =
+// self_collision_gate_config(cfg, publisher_kind, mode) (throws
+// std::invalid_argument for a non-sim publisher without a usable model);
+// ramp_blocked_estop_s = safety.source_estop_s.
 SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
-                                 const std::string& publisher_kind = "mock");
+                                 const std::string& publisher_kind = "mock",
+                                 const std::optional<std::string>& mode = std::nullopt);
+// The SafetyLayer self-collision backstop for publisher_kind: the collision
+// model (self_collision.models) of the robot it drives (publisher_model_name;
+// mock drives nothing: the model the command is computed for when `mode` is
+// given, else none). Non-sim publishers: required (model listed,
+// gate.tolerance_m <= kMaxHwGateToleranceM, avoidance.enabled true,
+// verify_source on), else std::invalid_argument. Mirrors
+// core/teleop_step.py self_collision_gate_config.
+std::optional<SelfCollisionGateConfig> self_collision_gate_config(
+    const YAML::Node& cfg, const std::string& publisher_kind,
+    const std::optional<std::string>& mode = std::nullopt);
+// Robot model the command is computed for: Mode N ("numik") robot.model_path
+// stem, Mode A retarget.robot.kinematics (default ubp).
+std::string command_model_name(const YAML::Node& cfg, const std::string& mode);
+// IK-side avoidance for `robot`: nullopt when self_collision.avoidance.enabled
+// is false or the robot has no model; throws std::invalid_argument when the
+// model file is another robot's or a value is out of range. Mirrors
+// core/teleop_step.py build_avoidance.
+std::optional<std::pair<std::shared_ptr<const CollisionModel>, AvoidanceConfig>> build_avoidance(
+    const YAML::Node& cfg, const std::string& robot);
 // filter.mechanical_limits as joint -> (lo, hi) ({} when absent); throws
 // std::runtime_error unless every pair is finite with lo < hi (hw-safety
 // re-review #8 F2). The one check every commanding path goes through
@@ -121,6 +152,11 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
 std::map<std::string, std::pair<double, double>> mechanical_limits(const YAML::Node& cfg);
 // tracker.realsense.gravity_up when it is a non-empty sequence (Python truthiness).
 std::optional<Eigen::Vector3d> config_gravity_up(const YAML::Node& cfg);
+
+// Sim publishers (mock, mujoco, pybullet; core/teleop_step.py SIM_PUBLISHERS):
+// the one definition every sim / hardware decision uses (require_reference,
+// the self-collision backstop requirement, the AppRunner deadman default).
+bool is_sim_publisher(const std::string& kind);
 
 // Hardware publishers drive the UBP (pinned; core/teleop_step.py HARDWARE_ROBOT_MODEL).
 inline constexpr const char* kHardwareRobotModel = "ubp";
@@ -154,6 +190,17 @@ struct ControlPipelineConfig {
   double fallback_arm_length = 0.55;
   int calibration_frames = 30;
   JointMap rest_offsets;  // retarget.rest_offsets (null/empty = none)
+  // Self-collision avoidance before the filter (both modes); null = off. The
+  // YAML constructor sets it (build_avoidance on command_model_name).
+  std::shared_ptr<const CollisionModel> avoid_model;
+  AvoidanceConfig avoid_cfg;
+  // Test seam (Python tests monkeypatch avoid_arms): when set, called instead
+  // of avoid_arms(*avoid_model, targets, prev, ...) — returns (targets after
+  // avoidance, stalled arm -> kind); the stall-episode HOLD logic is unchanged.
+  // Never set by from_yaml / the YAML constructor.
+  using AvoidFn = std::function<std::pair<JointMap, std::map<std::string, std::string>>(
+      const JointMap& targets, const JointMap& prev)>;
+  AvoidFn avoid_fn;
 
   // cycle_dt nullopt -> cycle_dt_from_cfg(cfg, default_loop_dt(cfg)).
   static ControlPipelineConfig from_yaml(const YAML::Node& cfg,
@@ -221,9 +268,14 @@ class ControlPipeline {
   const ControlPipelineConfig& config() const { return cfg_; }
   double cycle_dt() const { return cfg_.cycle_dt; }
   bool numik() const { return ik_ != nullptr; }
-  // Mode N warm-start seed: union of every filtered command so far (canonical
-  // joint names); handed to ArmIkSolver::set_seed before each frame's IK.
+  // Last filtered command per joint (reseeded to the sent pose / pose feedback
+  // after an interruption): Mode N's IK warm start (ArmIkSolver::set_seed) and
+  // where the self-collision avoidance tracks from (both modes).
   const JointMap& ik_seed() const { return ik_seed_; }
+  // Arms the avoidance kept at their last command on the last commanding frame
+  // although their targets differ -> kind (kStallClear / kStallInside).
+  // A copy: the status line may be built between frames.
+  std::map<std::string, std::string> avoidance_stalled() const { return avoid_stalled_; }
 
  private:
   // last_filtered_ = union(last_filtered_, cmd) per joint (D8 hold pose).
@@ -233,6 +285,10 @@ class ControlPipeline {
   // Returns this frame's single deadman sample (passed to its update()).
   bool resync_after_interruption(double now);
   void init_retarget_limits();
+  // TeleopStep._avoid_self_collision: avoid_arms from ik_seed_, stall
+  // episodes (a CLEAR stall starts one, a frame without a stall ends it) ->
+  // operator HOLD after source_estop_s. No-op when avoidance is off.
+  JointMap avoid_self_collision(const JointMap& targets, double now);
   StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
                          StepResult res, bool deadman);
 
@@ -256,6 +312,10 @@ class ControlPipeline {
   bool seeded_ = false;  // filter seeded from pose feedback before the first cmd
   // Retarget-unit soft limits (filter soft range / output_gain).
   std::map<std::string, std::pair<double, double>> retarget_limits_;
+  // Joint limits the avoidance keeps: the filter soft limits, Mode N the IK limits.
+  LimitMap avoid_limits_;
+  std::map<std::string, std::string> avoid_stalled_;
+  std::map<std::string, double> avoid_stalled_since_;  // arm -> first CLEAR stall frame
   static constexpr int kArmOmitFrames = 3;  // TeleopStep.ARM_OMIT_FRAMES
 };
 

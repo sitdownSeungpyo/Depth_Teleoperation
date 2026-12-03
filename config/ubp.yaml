@@ -10,6 +10,9 @@
 #   publisher.yaml     출력 publisher (sim / dynamixel / mock)
 #   safety.yaml        안전 레이어 (deadman/e-stop/safe pose)
 #   runtime.yaml       메인 루프 파라미터
+#   self_collision.yaml 팔 자기충돌 (캡슐 모델, IK 회피, safety 백스톱; 하드웨어 필수 —
+#                       Python 앱(app/main.py, core/teleop_step.build_safety_config)과
+#                       C++ 앱(itu_replay, cpp/src/control_pipeline.cpp build_safety_config)에서 강제)
 #
 # 한 값만 임시로 덮어쓰려면 이 파일 본문에 같은 키를 적으면 include 보다 우선한다.
 # 예) 잠깐 다른 모델로:  robot: { model_path: ./models/your_robot.urdf }
@@ -22,3 +25,4 @@ include:
   - publisher.yaml
   - safety.yaml
   - runtime.yaml
+  - self_collision.yaml

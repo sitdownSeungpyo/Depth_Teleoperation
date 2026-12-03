@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <sstream>
@@ -216,8 +217,127 @@ std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle
   return {timeout_s, estop_s};
 }
 
+namespace {
+std::string path_stem(const std::string& p) { return std::filesystem::path(p).stem().string(); }
+
+std::string scalar_or(const YAML::Node& n, const char* a, const char* b, const std::string& dflt) {
+  if (!n.IsDefined() || !n.IsMap()) return dflt;
+  const YAML::Node x = n[a];
+  if (!x.IsDefined() || !x.IsMap()) return dflt;
+  const YAML::Node y = x[b];
+  return (y.IsDefined() && y.IsScalar()) ? y.as<std::string>() : dflt;
+}
+
+// self_collision.models.<robot> (nullopt when absent / null).
+std::optional<std::string> collision_model_path(const YAML::Node& cfg, const std::string& robot) {
+  const YAML::Node p = child(child(child(cfg, "self_collision"), "models"), robot.c_str());
+  if (!present(p)) return std::nullopt;
+  return p.as<std::string>();
+}
+
+bool avoidance_enabled(const YAML::Node& cfg) {
+  const YAML::Node e = child(child(child(cfg, "self_collision"), "avoidance"), "enabled");
+  if (!present(e)) return false;
+  try {
+    return e.as<bool>();
+  } catch (const YAML::Exception&) {
+    throw std::runtime_error("config: self_collision.avoidance.enabled must be a boolean");
+  }
+}
+
+int as_int_trunc(const YAML::Node& n, const std::string& path) {
+  try {
+    return n.as<int>();
+  } catch (const YAML::Exception&) {
+    // Python int(float) truncates (and raises on NaN / inf); out of int range
+    // would be UB in the cast.
+    const double d = as_double(n, path);
+    if (!(std::isfinite(d) && d > static_cast<double>(std::numeric_limits<int>::min()) - 1.0 &&
+          d < static_cast<double>(std::numeric_limits<int>::max()) + 1.0))
+      throw std::invalid_argument("config: " + path + " must be a finite integer");
+    return static_cast<int>(d);
+  }
+}
+}  // namespace
+
+bool is_sim_publisher(const std::string& kind) {
+  return kind == "mock" || kind == "mujoco" || kind == "pybullet";
+}
+
+std::string command_model_name(const YAML::Node& cfg, const std::string& mode) {
+  if (mode == "numik") {
+    const YAML::Node robot = cfg["robot"];
+    if (!robot.IsDefined() || !robot.IsMap() || !robot["model_path"].IsDefined())
+      throw std::runtime_error("config: missing key robot.model_path");
+    return path_stem(robot["model_path"].as<std::string>());
+  }
+  return scalar_or(cfg["retarget"], "robot", "kinematics", "ubp");
+}
+
+std::optional<SelfCollisionGateConfig> self_collision_gate_config(
+    const YAML::Node& cfg, const std::string& publisher_kind, const std::optional<std::string>& mode) {
+  std::optional<std::string> robot = publisher_model_name(cfg, publisher_kind);
+  if (!robot && mode) robot = command_model_name(cfg, *mode);
+  const std::optional<std::string> path = robot ? collision_model_path(cfg, *robot) : std::nullopt;
+  const bool hardware = !is_sim_publisher(publisher_kind);
+  if (!path) {
+    if (hardware)
+      throw std::invalid_argument("self_collision.models has no collision model for robot " +
+                                  (robot ? "'" + *robot + "'" : std::string("None")) +
+                                  ": the self-collision backstop is required for publisher '" +
+                                  publisher_kind + "' (not a sim)");
+    return std::nullopt;
+  }
+  const YAML::Node sc = child(cfg, "self_collision");
+  const YAML::Node tol = child(child(sc, "gate"), "tolerance_m");
+  if (!present(tol))
+    throw std::invalid_argument("self_collision.gate.tolerance_m is required with self_collision.models");
+  SelfCollisionGateConfig g;
+  g.robot = *robot;
+  g.model_path = *path;
+  g.tolerance_m = as_double(tol, "self_collision.gate.tolerance_m");
+  if (hardware && !(g.tolerance_m <= kMaxHwGateToleranceM)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "self_collision.gate.tolerance_m " << g.tolerance_m << " exceeds " << kMaxHwGateToleranceM
+      << " m: refused for publisher '" << publisher_kind << "' (not a sim)";
+    throw std::invalid_argument(o.str());
+  }
+  if (hardware && !avoidance_enabled(cfg))
+    // No opt-out: on hardware the backstop alone holds arms at contact.
+    throw std::invalid_argument("self_collision.avoidance.enabled must be true for publisher '" +
+                                publisher_kind + "' (not a sim)");
+  g.inflation_m = get_double_or(sc, "inflation_m", 0.0, "self_collision.inflation_m");
+  g.verify_source = hardware;
+  g.check_first_pose = true;
+  g.validate();
+  return g;
+}
+
+std::optional<std::pair<std::shared_ptr<const CollisionModel>, AvoidanceConfig>> build_avoidance(
+    const YAML::Node& cfg, const std::string& robot) {
+  const std::optional<std::string> path = collision_model_path(cfg, robot);
+  if (!avoidance_enabled(cfg) || !path) return std::nullopt;
+  const YAML::Node sc = child(cfg, "self_collision");
+  const YAML::Node a = child(sc, "avoidance");
+  AvoidanceConfig acfg;
+  acfg.margin_m = get_double(a, "margin_m", "self_collision.avoidance.margin_m");
+  acfg.max_iters = as_int_trunc(require(a, "max_iters", "self_collision.avoidance.max_iters"),
+                                "self_collision.avoidance.max_iters");
+  acfg.damping_m = get_double(a, "damping_m", "self_collision.avoidance.damping_m");
+  acfg.max_step_rad = get_double(a, "max_step_rad", "self_collision.avoidance.max_step_rad");
+  acfg.validate();
+  auto model = std::make_shared<const CollisionModel>(CollisionModel::load(
+      resolve_collision_path(*path), get_double_or(sc, "inflation_m", 0.0, "self_collision.inflation_m")));
+  if (model->robot != robot)
+    throw std::invalid_argument("self_collision.models." + robot + " (" + *path +
+                                ") is the collision model of robot '" + model->robot + "'");
+  return std::make_pair(std::shared_ptr<const CollisionModel>(model), acfg);
+}
+
 SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
-                                 const std::string& publisher_kind) {
+                                 const std::string& publisher_kind,
+                                 const std::optional<std::string>& mode) {
   const YAML::Node s = require(cfg, "safety", "safety");
   SafetyConfig c;
   c.deadman_key = get_string(require(s, "deadman", "safety.deadman"), "key", "safety.deadman.key");
@@ -243,8 +363,7 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
   c.allow_without_deadman = !with_hotkey;
   c.max_output_velocity_rad_s =
       get_double_or(s, "max_output_velocity_rad_s", 3.0, "safety.max_output_velocity_rad_s");
-  const bool sim =
-      publisher_kind == "mock" || publisher_kind == "mujoco" || publisher_kind == "pybullet";
+  const bool sim = is_sim_publisher(publisher_kind);
   c.require_reference = !sim;
   // Same speed-up limit as the filter (hw-safety re-review #3, item 2);
   // required for non-sim publishers (re-review #4 F7).
@@ -287,6 +406,9 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
     log_message(LogLevel::Warn, "safety.max_output_velocity_rad_s <= 0: output slew limiter "
                                 "DISABLED (sim publisher '" + publisher_kind + "' only)");
   }
+  c.self_collision = self_collision_gate_config(cfg, publisher_kind, mode);
+  // A D8 ramp the backstop keeps blocking ends like a source loss does.
+  c.ramp_blocked_estop_s = source_loss_limits(cfg, c.cycle_dt_s).second;
   return c;
 }
 
@@ -397,6 +519,16 @@ ControlPipeline::ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
       filter_(cfg_.one_euro, cfg_.limiter),
       collector_(cfg_.calibration_frames),
       ik_(ik_solver) {
+  // Self-collision avoidance on the model the command is computed for; the
+  // SafetyLayer backstop must check the same robot (TeleopStep.__init__).
+  const std::string robot = command_model_name(cfg, ik_solver != nullptr ? "numik" : "analytic");
+  if (const auto gate_robot = safety_->self_collision_robot(); gate_robot && *gate_robot != robot)
+    throw std::invalid_argument("the SafetyLayer self-collision backstop checks robot '" + *gate_robot +
+                                "' but the commands are computed for '" + robot + "'");
+  if (auto avoid = build_avoidance(cfg, robot)) {
+    cfg_.avoid_model = std::move(avoid->first);
+    cfg_.avoid_cfg = avoid->second;
+  }
   init_retarget_limits();
 }
 
@@ -422,6 +554,42 @@ void ControlPipeline::init_retarget_limits() {
     const double lo = lim.soft_min / g, hi = lim.soft_max / g;
     retarget_limits_[j] = {std::min(lo, hi), std::max(lo, hi)};
   }
+  // Joint limits the avoidance keeps: Mode A the filter's soft limits, Mode N
+  // the IK limits (TeleopStep._avoid_limits).
+  for (const auto& [j, lim] : cfg_.limiter.limits) avoid_limits_[j] = {lim.soft_min, lim.soft_max};
+  if (ik_ != nullptr)
+    for (const auto& [j, lohi] : ik_->joint_limits()) avoid_limits_[j] = lohi;
+}
+
+JointMap ControlPipeline::avoid_self_collision(const JointMap& targets, double now) {
+  if (!cfg_.avoid_model && !cfg_.avoid_fn) return targets;
+  auto [out, stalled] = cfg_.avoid_fn
+                            ? cfg_.avoid_fn(targets, ik_seed_)
+                            : avoid_arms(*cfg_.avoid_model, targets, ik_seed_, cfg_.avoid_cfg, avoid_limits_);
+  avoid_stalled_ = stalled;
+  auto& since = avoid_stalled_since_;
+  for (auto it = since.begin(); it != since.end();)
+    it = stalled.count(it->first) ? std::next(it) : since.erase(it);  // a frame without a stall ends it
+  for (const auto& [arm, kind] : stalled)
+    if (kind == kStallClear && !since.count(arm)) since[arm] = now;
+  std::string due;
+  double t0 = std::numeric_limits<double>::infinity();
+  for (const auto& [arm, t] : since)
+    if (now - t >= cfg_.source_estop_s) {
+      due += (due.empty() ? "" : ", ") + arm;
+      t0 = std::min(t0, t);
+    }
+  if (!due.empty()) {
+    char held[32];
+    std::snprintf(held, sizeof held, "%.2f", now - t0);
+    const std::string reason = "self-collision avoidance kept " + due + " at its last command for " +
+                               held + " s (target clear, no clear path to it)";
+    log_message(LogLevel::Warn, reason + ": operator HOLD");
+    safety_->latch_hold(reason);
+    since.clear();
+    resync_ = true;
+  }
+  return out;
 }
 
 void ControlPipeline::remember_raw(const JointMap& raw) {
@@ -452,7 +620,11 @@ bool ControlPipeline::resync_after_interruption(double now) {
   // The HOLD-clearing press already counts (hold_pending() false): update()
   // clears the latch later in this frame (re-review #5 item 2).
   const bool paused = st.estopped || !held || safety_->hold_pending(held);
-  if (paused || st.ramping) resync_ = true;
+  if (paused || st.ramping) {
+    resync_ = true;
+    avoid_stalled_.clear();  // not commanding: no stall episode
+    avoid_stalled_since_.clear();
+  }
   if (!resync_ || paused) return held;
   const JointMap sent = safety_->sent_pose();
   if (!sent.empty()) {
@@ -675,6 +847,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
+  targets = avoid_self_collision(targets, now);
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   // Not tracked although the resync sample said held (e.g. update()'s own
   // deadman read saw a release): reseed on the next commanding frame
@@ -682,23 +855,12 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   if (!safety_->update_tracked(cmd, res.mean_confidence, deadman)) resync_ = true;
   remember_filtered(cmd);
   last_usable_t_ = now;
+  for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // the avoidance tracks from it
   res.stage = StepResult::Stage::Cmd;
   res.raw = std::move(targets);
   res.filtered = std::move(cmd);
   return res;
 }
-
-namespace {
-std::string path_stem(const std::string& p) { return std::filesystem::path(p).stem().string(); }
-
-std::string scalar_or(const YAML::Node& n, const char* a, const char* b, const std::string& dflt) {
-  if (!n.IsDefined() || !n.IsMap()) return dflt;
-  const YAML::Node x = n[a];
-  if (!x.IsDefined() || !x.IsMap()) return dflt;
-  const YAML::Node y = x[b];
-  return (y.IsDefined() && y.IsScalar()) ? y.as<std::string>() : dflt;
-}
-}  // namespace
 
 std::optional<std::string> publisher_model_name(const YAML::Node& cfg_in,
                                                 const std::string& publisher_kind) {
@@ -715,18 +877,9 @@ void check_publisher_model(const YAML::Node& cfg_in, const std::string& publishe
                            const std::string& mode) {
   const auto target = publisher_model_name(cfg_in, publisher_kind);
   if (!target) return;
-  const YAML::Node& cfg = cfg_in;
-  std::string model, what;
-  if (mode == "numik") {
-    const YAML::Node robot = cfg["robot"];
-    if (!robot.IsDefined() || !robot.IsMap() || !robot["model_path"].IsDefined())
-      throw std::runtime_error("config: missing key robot.model_path");
-    model = path_stem(robot["model_path"].as<std::string>());
-    what = "Mode N IK model (robot.model_path)";
-  } else {
-    model = scalar_or(cfg["retarget"], "robot", "kinematics", "ubp");
-    what = "Mode A kinematics (retarget.robot.kinematics)";
-  }
+  const std::string model = command_model_name(cfg_in, mode);
+  const std::string what = mode == "numik" ? "Mode N IK model (robot.model_path)"
+                                           : "Mode A kinematics (retarget.robot.kinematics)";
   if (model != *target)
     throw std::runtime_error("config: " + what + " '" + model + "' does not match the '" +
                              publisher_kind + "' publisher's robot '" + *target +
@@ -800,6 +953,7 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
     return res;
   }
 
+  targets = avoid_self_collision(targets, now);
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   // Not tracked although the resync sample said held (e.g. update()'s own
   // deadman read saw a release): reseed on the next commanding frame

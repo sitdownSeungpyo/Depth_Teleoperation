@@ -10,7 +10,11 @@ Wraps a Publisher with:
 - Watchdog thread (E-stop if the main loop misses > N cycles or the publisher
   reports a fault).
 - Tracking-loss policy (ramp to a configured safe pose when confidence drops).
-- Output slew limiter as the last stage (no step jumps on state transitions).
+- Output slew limiter (no step jumps on state transitions), then the
+  self-collision backstop (hold every arm / head group whose step makes a
+  capsule pair's penetration of the body or the other arm worse than in the
+  last sent pose; a D8 ramp it keeps blocking ends in an E-stop) as the last
+  stages.
 """
 
 from __future__ import annotations
@@ -22,6 +26,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from core.self_collision import (
+    CollisionModel,
+    SelfCollisionGateConfig,
+    check_model_source,
+    gate_check,
+    resolve_model_path,
+)
 from core.types import ARM_GROUPS, JointCommand
 from publisher.base import Publisher
 
@@ -190,6 +201,33 @@ class SafetyConfig:
     # once). safe_pose must lie inside it (SafetyLayer refuses to start
     # otherwise). Empty = no position bound.
     position_limits: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Self-collision backstop, last stage (after the slew; tracked command and
+    # D8 ramp alike; core/self_collision.gate_check): per capsule pair, the step
+    # from the last sent pose to the pose about to be sent (endpoint, plus
+    # joint-space sub-poses when it moves a capsule more than half the
+    # smallest combined radius). A pair that ends up below -tolerance_m and is
+    # newly below, deeper, or (deep inside, where the clearance saturates)
+    # longer in overlap / across the other's axis holds every group (right arm,
+    # left arm, head joints) with a changed joint that moves either of its
+    # capsules, at its last sent values (a joint never sent is not sent);
+    # repeated until no pair is worse. Last sent pose of a model joint never
+    # sent: the latest pose feedback read (start(), the slew stage's
+    # backed-off reads; no read of its own), else the value about to be
+    # sent, else the model's rest value (qpos0). Start reference: the first
+    # feedback read before anything was sent — with no feedback (mock / sim,
+    # self_collision.check_first_pose) the first pose that would be sent —
+    # must not penetrate (any pair below -tolerance_m): otherwise SafetyLayer
+    # refuses to arm (E-stop with the reason, every reset refused), as a
+    # penetrating safe_pose refuses to start. E-stop, deadman and HOLD keep re-sending the last sent pose (never
+    # gated). Required for non-sim publishers (build_safety_config). None = off.
+    self_collision: SelfCollisionGateConfig | None = None
+    # A D8 ramp the backstop keeps holding (some group held on every ramp send)
+    # for this long latches the E-stop; a tracked command it keeps holding
+    # (some group held on every tracked send) latches the operator HOLD (s;
+    # build_safety_config: the source-loss E-stop time safety.source_estop_s).
+    # Covers ramps no source-loss timer ends (low-confidence frames that still
+    # arrive). Finite > 0.
+    ramp_blocked_estop_s: float = 3.0
 
 
 @dataclass
@@ -198,9 +236,15 @@ class _LossState:
     ramping: bool = False
     ramp_start: float = 0.0
     ramp_from: dict[str, float] = field(default_factory=dict)
+    # Clock time since which every ramp send had a group held by the
+    # self-collision backstop (None: not blocked).
+    blocked_since: float | None = None
 
 
 NONFINITE_LOG_INTERVAL_S = 1.0
+# Self-collision hold episodes: at most one "holding" warning per group per
+# this interval (later episodes are counted and reported with the next one).
+COLLISION_LOG_INTERVAL_S = 1.0
 # While some joint still lacks a slew reference, pose feedback is re-read at most
 # this often (a dead servo makes every read hit SDK timeouts under the lock).
 FEEDBACK_RETRY_S = 0.5
@@ -215,7 +259,8 @@ class SafetyLayer:
     """Wraps a Publisher; can override or hold commands at any time.
 
     Per update(): E-stop hotkey -> non-finite hold -> E-stop / deadman hold ->
-    tracking-loss ramp -> output slew limiter -> publisher.set_target. What is
+    tracking-loss ramp -> output slew limiter -> self-collision backstop ->
+    publisher.set_target. What is
     sent is always the accumulated per-joint pose: joints missing from the
     current command are re-sent at their last value.
 
@@ -247,6 +292,28 @@ class SafetyLayer:
                 raise ValueError(
                     f"safety.safe_pose.{joint} = {v!r} is outside its joint limits "
                     f"[{lim[0]!r}, {lim[1]!r}]; refusing to ramp to it"
+                )
+        if not (math.isfinite(config.ramp_blocked_estop_s) and config.ramp_blocked_estop_s > 0.0):
+            raise ValueError(f"safety ramp_blocked_estop_s must be finite and > 0, "
+                             f"got {config.ramp_blocked_estop_s!r}")
+        self._collision: CollisionModel | None = None
+        sc = config.self_collision
+        if sc is not None:
+            self._collision = CollisionModel.load(resolve_model_path(sc.model_path), sc.inflation_m)
+            if self._collision.robot != sc.robot:
+                raise ValueError(
+                    f"self-collision model {sc.model_path} is for robot {self._collision.robot!r}, "
+                    f"not the publisher's {sc.robot!r}; refusing to start"
+                )
+            if sc.verify_source:
+                check_model_source(self._collision)
+            bad = {g: c for g, c in self._collision.group_clearance(config.safe_pose).items()
+                   if not c >= -sc.tolerance_m}
+            if bad:
+                raise ValueError(
+                    f"safety.safe_pose penetrates the {sc.robot} self-collision model "
+                    f"({', '.join(f'{g} {c * 1000:.1f} mm' for g, c in sorted(bad.items()))} < "
+                    f"-{sc.tolerance_m * 1000:.1f} mm); refusing to ramp into it"
                 )
         self._pub = publisher
         self._cfg = config
@@ -286,6 +353,26 @@ class SafetyLayer:
         self._hold_latched: str | None = None
         self._hold_release_seen = False
         self._hold_unenforced_logged = False
+        # Self-collision hold episodes: group -> consecutive gated sends held.
+        self._collision_hold: dict[str, int] = {}
+        self._collision_log_at: dict[str, float] = {}  # group -> last "holding" warning
+        self._collision_unlogged: dict[str, int] = {}  # group -> episodes not logged since
+        self._collision_logged: set[str] = set()  # current episodes whose start was logged
+        # Latest non-empty pose feedback read (_robot_pose): the backstop's last
+        # sent pose of joints never sent. None until a read returned any.
+        self._fb_snapshot: dict[str, float] | None = None
+        # Start reference check (hw-safety round 2, C1a): done on the first
+        # feedback read before anything was sent; a penetrating start pose
+        # refuses to arm (E-stop, reset refused) with this reason.
+        self._start_ref_checked = False
+        self._arm_refused: str | None = None
+        # Tracked-path self-collision hold: clock time since which every
+        # tracked send had a group held (C1b; HOLD latch after
+        # ramp_blocked_estop_s).
+        self._track_blocked_since: float | None = None
+        self._estop_reason: str | None = None
+        # E-stop reason raised under the lock, latched after it is released.
+        self._pending_estop: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -310,6 +397,9 @@ class SafetyLayer:
                     "require_reference=True but the publisher reports no pose feedback: "
                     "joints never sent before will NOT be sent (nothing will move)"
                 )
+            elif not self._cfg.require_reference and self._collision is not None:
+                self._robot_pose()  # the backstop's start reference (C1a)
+        self._flush_pending_estop()
         if self._wd_thread is not None:
             # A previous stop() could not join it; never run two watchdogs.
             raise RuntimeError("safety watchdog thread from a previous run is still alive")
@@ -398,11 +488,40 @@ class SafetyLayer:
             held = self._deadman_held() if deadman is None else deadman
             return not (self._hold_release_seen and held)
 
+    @property
+    def self_collision_robot(self) -> str | None:
+        """Robot whose collision model the backstop uses (None: no backstop)."""
+        sc = self._cfg.self_collision
+        return None if sc is None else sc.robot
+
+    def collision_held(self) -> tuple[str, ...]:
+        """Groups (right / left / head) the self-collision backstop is holding
+        (in a hold episode as of the last gated send). Read-only."""
+        with self._lock:
+            return tuple(sorted(self._collision_hold))
+
+    def status(self) -> dict[str, Any]:
+        """Operator-facing state (status log / UI): ``estopped``,
+        ``estop_reason`` (of the current latch), ``hold_latched`` (HOLD reason
+        or None), ``collision_held`` (groups the self-collision backstop holds)
+        and ``arm_refused`` (start-reference refusal reason or None). Read-only;
+        debug_state() stays the replay-record view."""
+        with self._lock:
+            return {
+                "estopped": self._estopped,
+                "estop_reason": self._estop_reason if self._estopped else None,
+                "hold_latched": self._hold_latched,
+                "collision_held": tuple(sorted(self._collision_hold)),
+                "arm_refused": self._arm_refused,
+            }
+
     def initial_reference_pose(self) -> dict[str, float]:
         """Finite pose feedback when ``require_reference`` (hardware), else {}:
         the pose the filter should start from before anything was sent."""
         with self._lock:
-            return self._robot_pose() if self._cfg.require_reference else {}
+            pose = self._robot_pose() if self._cfg.require_reference else {}
+        self._flush_pending_estop()  # a penetrating start reference (C1a)
+        return pose
 
     def latch_hold(self, reason: str) -> None:
         """Latch an operator HOLD (operator re-acquired, or source / lock lost
@@ -413,17 +532,21 @@ class SafetyLayer:
         (allow_without_deadman, sim / CI) there is no edge to clear it, so it
         is logged once and ignored."""
         with self._lock:
-            if self._hotkey is None:
-                if not self._hold_unenforced_logged:
-                    log.warning("operator HOLD (%s) not enforced: no deadman hotkey backend "
-                                "(sim/CI)", reason)
-                    self._hold_unenforced_logged = True
-                return
-            if self._hold_latched is None:
-                log.warning("operator HOLD latched (%s): release and press the deadman to resume",
-                            reason)
-            self._hold_latched = reason
-            self._hold_release_seen = False
+            self._latch_hold_locked(reason)
+
+    def _latch_hold_locked(self, reason: str) -> None:
+        """latch_hold() with the lock held."""
+        if self._hotkey is None:
+            if not self._hold_unenforced_logged:
+                log.warning("operator HOLD (%s) not enforced: no deadman hotkey backend "
+                            "(sim/CI)", reason)
+                self._hold_unenforced_logged = True
+            return
+        if self._hold_latched is None:
+            log.warning("operator HOLD latched (%s): release and press the deadman to resume",
+                        reason)
+        self._hold_latched = reason
+        self._hold_release_seen = False
 
     def trigger_estop(self, reason: str = "manual") -> None:
         """Latch E-stop: output holds the last sent pose from now on.
@@ -438,6 +561,7 @@ class SafetyLayer:
             self._estopped = True
             if not was_estopped:
                 self._estop_time = self._clock()
+                self._estop_reason = reason
         if was_estopped:
             return
         log.warning("E-STOP triggered (%s)", reason)
@@ -472,7 +596,9 @@ class SafetyLayer:
         with self._lock:
             if not self._estopped:
                 return True
-            if press_t is not None and self._estop_time is not None and press_t < self._estop_time:
+            if self._arm_refused is not None:
+                refused = f"E-stop reset refused: {self._arm_refused}"
+            elif press_t is not None and self._estop_time is not None and press_t < self._estop_time:
                 refused = ("E-stop reset refused: the reset was pressed before this E-stop "
                            "latched (press it again)")
             elif self._estop_key_active():
@@ -485,6 +611,7 @@ class SafetyLayer:
                 refused = ""
                 self._estopped = False
                 self._estop_time = None
+                self._estop_reason = None
                 self._loss = _LossState()
                 self._last_update = self._clock()
         if refused:
@@ -564,7 +691,46 @@ class SafetyLayer:
             log.exception("publisher current_joint_state failed")
             return {}
         # A non-finite feedback value counts as "no reference" for that joint.
-        return {j: float(v) for j, v in (pose or {}).items() if math.isfinite(v)}
+        out = {j: float(v) for j, v in (pose or {}).items() if math.isfinite(v)}
+        if out:
+            self._fb_snapshot = out
+            self._check_start_reference(out)
+        return out
+
+    def _check_start_reference(self, pose: dict[str, float]) -> None:
+        """hw-safety round 2, C1a: the first pose feedback read before anything
+        was sent is where the robot starts (round 3: without feedback, the
+        first pose that would be sent; _collision_gate). If any capsule pair of it (model
+        joints missing from the feedback at qpos0) is below -tolerance_m, the
+        backstop would hold most moves out of it forever (deep inside, the
+        clearance saturates and even steps toward safe_pose read as worse): refuse
+        to arm — latch the E-stop with the reason and refuse every reset
+        (restart after fixing the servo offsets / calibration), as a
+        penetrating safe_pose refuses to start. Lock held."""
+        model, sc = self._collision, self._cfg.self_collision
+        if self._start_ref_checked or self._sent_pose or model is None or sc is None:
+            return
+        self._start_ref_checked = True
+        lab = model.labelled_clearance({j: v for j, v in pose.items() if j in model.joint_body})
+        bad = sorted((c, k) for k, c in lab.items() if not c >= -sc.tolerance_m)
+        if not bad:
+            return
+        reason = (
+            "self-collision start reference: the robot's reported pose penetrates the "
+            f"{sc.robot} collision model ({', '.join(f'{k} {c * 1000:.1f} mm' for c, k in bad[:3])} "
+            f"< -{sc.tolerance_m * 1000:.1f} mm); refusing to arm: check servo zero offsets / "
+            "calibration and restart"
+        )
+        log.error("%s", reason)
+        self._arm_refused = reason
+        self._pending_estop = reason
+
+    def _flush_pending_estop(self) -> None:
+        """Latch an E-stop raised under the lock (lock NOT held)."""
+        with self._lock:
+            reason, self._pending_estop = self._pending_estop, None
+        if reason is not None:
+            self.trigger_estop(reason)
 
     def _feedback_with_backoff(self, cmd: JointCommand, now: float) -> dict[str, float]:
         """Pose feedback, re-read at most every FEEDBACK_RETRY_S while it does not
@@ -693,9 +859,115 @@ class SafetyLayer:
             timestamp=cmd.timestamp, positions=positions, source_frame_ts=cmd.source_frame_ts
         )
 
+    def _gate_feedback(self) -> dict[str, float]:
+        """Pose feedback of the collision model's joints for the backstop's last
+        sent pose of joints never sent: the latest non-empty read (start(),
+        or the slew stage's _feedback_with_backoff); no read of its own. Lock held."""
+        model = self._collision
+        if model is None or self._fb_snapshot is None:
+            return {}
+        return {j: v for j, v in self._fb_snapshot.items() if j in model.joint_body}
+
+    def _collision_gate(self, out: dict[str, float], now: float) -> dict[str, float]:
+        """Self-collision backstop (SafetyConfig.self_collision) on the slewed,
+        finite ``out``. Returns ``out`` with the held groups' joints at their
+        last sent values (never-sent ones removed). Lock held."""
+        model = self._collision
+        sc = self._cfg.self_collision
+        if model is None or sc is None:
+            return out
+        sent = self._sent_pose
+        fb = {j: v for j, v in self._gate_feedback().items() if j not in sent}
+        prev = {**fb, **{j: v for j, v in out.items() if j not in sent and j not in fb}, **sent}
+        if sc.check_first_pose and self._fb_snapshot is None and out:
+            # No pose feedback: the first pose that would be sent is the start
+            # reference (round 3 MINOR-1; no-op once checked or anything sent).
+            # Not gated against qpos0: the unslewed rest -> target path could
+            # cross the body, and a hold would drop the never-sent joints.
+            self._check_start_reference(prev)
+            if self._arm_refused is not None:
+                return {}
+        res = gate_check(model, prev, {**prev, **out}, sc.tolerance_m)
+        cand = dict(out)
+        for g in res.held:
+            for j in model.group_joints[g]:
+                if j in cand:
+                    if j in sent:
+                        cand[j] = sent[j]
+                    else:
+                        del cand[j]
+            if g in self._collision_hold:
+                continue
+            # Episode start: one warning per group per COLLISION_LOG_INTERVAL_S.
+            last = self._collision_log_at.get(g)
+            if last is not None and now - last < COLLISION_LOG_INTERVAL_S:
+                self._collision_unlogged[g] = self._collision_unlogged.get(g, 0) + 1
+                continue
+            label, c_prev, c_cand = res.worst[g]
+            unlogged = self._collision_unlogged.pop(g, 0)
+            log.warning(
+                "self-collision backstop: holding %s joints (pair %s %.1f mm, last sent %.1f mm; "
+                "tolerance -%.1f mm)%s",
+                g, label, c_cand * 1000.0, c_prev * 1000.0, sc.tolerance_m * 1000.0,
+                f"; {unlogged} more hold episode(s) since the last report" if unlogged else "",
+            )
+            self._collision_log_at[g] = now
+            self._collision_logged.add(g)
+        for g in list(self._collision_hold):
+            if g not in res.held:
+                n = self._collision_hold.pop(g)
+                if g in self._collision_logged:
+                    self._collision_logged.discard(g)
+                    log.warning("self-collision backstop: %s released after %d held command(s)", g, n)
+        for g in res.held:
+            self._collision_hold[g] = self._collision_hold.get(g, 0) + 1
+        return cand
+
+    def _note_track_gate(self, now: float) -> None:
+        """After a tracked (non-ramp) send, hw-safety round 2 C1b: a group the
+        backstop has held on every tracked send for ramp_blocked_estop_s
+        escalates to the operator HOLD latch (release + press the deadman to
+        resume; TeleopStep then resyncs from the sent pose). HOLD, not E-stop:
+        the robot is already static at the last sent pose, which is safe; what
+        is lost is tracking, and the operator must notice and re-engage
+        deliberately — the HOLD latch's meaning for re-acquisition and source
+        loss. Without a hotkey backend (sim / CI) the latch is not enforced
+        (latch_hold); the warning is logged regardless. Lock held."""
+        if self._loss.ramping or not self._collision_hold:
+            self._track_blocked_since = None
+            return
+        if self._track_blocked_since is None:
+            self._track_blocked_since = now
+            return
+        held_for = now - self._track_blocked_since
+        if held_for >= self._cfg.ramp_blocked_estop_s:
+            reason = (f"self-collision backstop held {', '.join(sorted(self._collision_hold))} "
+                      f"for {held_for:.2f} s")
+            log.warning("%s on the tracked path: operator HOLD", reason)
+            self._latch_hold_locked(reason)
+            self._track_blocked_since = None
+
+    def _note_ramp_gate(self, now: float) -> None:
+        """After a gated send: a D8 ramp whose sends the backstop has kept
+        holding (some group held each time) for ramp_blocked_estop_s raises
+        the E-stop (latched by update() after the lock). Lock held."""
+        loss = self._loss
+        if not loss.ramping or not self._collision_hold:
+            loss.blocked_since = None
+            return
+        if loss.blocked_since is None:
+            loss.blocked_since = now
+        elif now - loss.blocked_since >= self._cfg.ramp_blocked_estop_s:
+            self._pending_estop = (
+                f"D8 ramp blocked by the self-collision backstop "
+                f"({', '.join(sorted(self._collision_hold))}) for "
+                f"{now - loss.blocked_since:.2f} s"
+            )
+
     def _hold(self, now: float) -> None:
         """Re-send the accumulated last-sent pose (nothing if none). Lock held."""
         self._sent_vel.clear()  # holding: the output is at rest
+        self._track_blocked_since = None  # not tracking: no tracked-path hold episode
         if self._last_sent is not None:
             self._pub.set_target(self._last_sent)
             self._last_send_time = now
@@ -720,72 +992,100 @@ class SafetyLayer:
         honoured now (re-review #6 item 2). None = this call's read only.
 
         Returns True when this call TRACKED ``command`` (the teleop path: held,
-        not E-stopped, no HOLD; also when no joint had a slew reference yet and
-        nothing was ever sent — there is nothing to reseed from); False when it
-        held or ramped under a HOLD. On False the pipeline resyncs on its next
+        not E-stopped, no HOLD, no group held by the self-collision backstop;
+        also when no joint had a slew reference yet and nothing was ever sent —
+        there is nothing to reseed from); False when it held, ramped under a
+        HOLD or the backstop held a group. On False the pipeline resyncs on its next
         commanding frame, also when its own deadman sample said held
         (re-review #7 F3)."""
         self._check_estop_key()
-        with self._lock:
-            now = self._clock()
-            if not _all_finite(command.positions):
-                # Not a valid command: hold, and do NOT refresh liveness.
-                self._log_nonfinite(now)
-                self._hold(now)
-                return False
-            self._last_update = now
-            self._armed = True
-            held = self._deadman_held() and (deadman is None or deadman)
-            if self._hold_latched is not None:
-                if not held:
-                    self._hold_release_seen = True
-                elif self._hold_release_seen:
-                    log.warning("operator HOLD (%s) cleared by deadman press", self._hold_latched)
-                    self._hold_latched = None
-            if self._estopped or not held:
-                # Hold the last command actually sent; never synthesise a pose.
-                self._hold(now)
-                return False
-            if self._hold_latched is not None:
-                # Operator HOLD: no teleop tracking — but the D8 grace -> ramp ->
-                # E-stop sequence still runs (re-review #4 F6, user-approved D8):
-                # while tracking is lost the robot ramps to safe_pose from the
-                # sent pose; otherwise it holds the sent pose.
-                conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
-                ramped = self._maybe_ramp(
-                    JointCommand(timestamp=command.timestamp, positions=dict(self._sent_pose),
-                                 source_frame_ts=command.source_frame_ts),
-                    conf, now,
-                )
-                if not self._loss.ramping:
-                    self._hold(now)
-                    return False
-                command = ramped
-                out = self._slew(command, now)
-                if not _all_finite(out):
-                    self._log_nonfinite(now)
-                    self._hold(now)
-                    return False
-                if not out and not self._sent_pose:
-                    return False  # nothing ever sent: no pose to ramp from (re-review #5 item 3)
-                self._send_locked(out, command, now)
-                return False
+        try:
+            with self._lock:
+                tracked = self._update_locked(command, mean_confidence, deadman)
+                raised = self._pending_estop is not None
+        finally:
+            # Also when _update_locked raised (e.g. the publisher): latch what it
+            # raised, outside the lock (on_estop hook).
+            self._flush_pending_estop()
+        return False if raised else tracked
 
+    def _update_locked(
+        self, command: JointCommand, mean_confidence: float, deadman: bool | None
+    ) -> bool:
+        """update() under the lock (see there)."""
+        now = self._clock()
+        if not _all_finite(command.positions):
+            # Not a valid command: hold, and do NOT refresh liveness.
+            self._log_nonfinite(now)
+            self._hold(now)
+            return False
+        self._last_update = now
+        self._armed = True
+        held = self._deadman_held() and (deadman is None or deadman)
+        if self._hold_latched is not None:
+            if not held:
+                self._hold_release_seen = True
+            elif self._hold_release_seen:
+                log.warning("operator HOLD (%s) cleared by deadman press", self._hold_latched)
+                self._hold_latched = None
+        if self._estopped or not held:
+            # Hold the last command actually sent; never synthesise a pose.
+            self._hold(now)
+            return False
+        if self._hold_latched is not None:
+            # Operator HOLD: no teleop tracking — but the D8 grace -> ramp ->
+            # E-stop sequence still runs (re-review #4 F6, user-approved D8):
+            # while tracking is lost the robot ramps to safe_pose from the
+            # sent pose; otherwise it holds the sent pose.
             conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
-            out = self._slew(self._maybe_ramp(command, conf, now), now)
-            if not _all_finite(out):  # e.g. a non-finite safe_pose
+            ramped = self._maybe_ramp(
+                JointCommand(timestamp=command.timestamp, positions=dict(self._sent_pose),
+                             source_frame_ts=command.source_frame_ts),
+                conf, now,
+            )
+            if not self._loss.ramping:
+                self._hold(now)
+                return False
+            command = ramped
+            out = self._slew(command, now)
+            if not _all_finite(out):
                 self._log_nonfinite(now)
                 self._hold(now)
                 return False
+            out = self._collision_gate(out, now)
+            self._note_ramp_gate(now)
             if not out and not self._sent_pose:
-                # no joint has a reference and nothing was ever sent: the
-                # tracking path, with nothing a resync could reseed from
-                return True
+                return False  # nothing ever sent: no pose to ramp from (re-review #5 item 3)
             self._send_locked(out, command, now)
+            return False
+
+        conf = mean_confidence if math.isfinite(mean_confidence) else 0.0
+        out = self._slew(self._maybe_ramp(command, conf, now), now)
+        if not _all_finite(out):  # e.g. a non-finite safe_pose
+            self._log_nonfinite(now)
+            self._hold(now)
+            return False
+        gated = self._collision_gate(out, now)
+        self._note_ramp_gate(now)
+        if not gated and not self._sent_pose:
+            # no joint has a reference and nothing was ever sent: the
+            # tracking path, with nothing a resync could reseed from
             return True
+        self._send_locked(gated, command, now)
+        self._note_track_gate(now)
+        # An arm held by the self-collision backstop did not track: the
+        # pipeline resyncs from the sent pose, so its next target leads
+        # out of the contact from where the arm is (a filter state that
+        # kept tracking past the obstacle would keep the slew path into it).
+        return not self._collision_hold
 
     def _send_locked(self, out: dict[str, float], command: JointCommand, now: float) -> None:
-        """Merge ``out`` into the sent pose and send it. Lock held."""
+        """Merge ``out`` into the sent pose and send it. Lock held. Refused to
+        arm (C1a; possibly detected by this cycle's first feedback read): hold
+        instead."""
+        if self._arm_refused is not None:
+            self._hold(now)
+            return
         dt_v = self._slew_dt(now)
         for j, v in out.items():
             ref = self._sent_pose.get(j)

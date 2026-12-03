@@ -1,0 +1,6 @@
+# ctest app.realtime_udp_wrong_collision_model: the ubp entry points at another
+# robot's collision model; SafetyLayer refuses it (robot mismatch).
+include: ../../../config/default.yaml
+self_collision:
+  models:
+    ubp: models/collision/upperbody_sim.json

@@ -1,0 +1,93 @@
+# Unitree G1 SIMULATION profile for the numerical IK (Mode N, --ik numeric / run_eval --mode numik).
+# 실행: `--config .\config\g1.yaml`. 모델: models/g1/g1_upperbody.xml (mujoco_menagerie unitree_g1
+# 파생, 고정 베이스 상체 — models/g1/README.md, tools/models/make_g1_upperbody.py).
+#
+# ubp.yaml 과 같은 파일들을 include 하고 로봇 모델/관절 한계/퍼블리셔/safe_pose 만 덮어쓴다.
+# 하드웨어 경로는 그대로: dynamixel/udp 퍼블리셔는 HARDWARE_ROBOT_MODEL("ubp") 로 고정이라
+# 이 프로필(robot.model_path = g1_upperbody)과 짝지으면 시작 거부(core/teleop_step.py
+# check_publisher_model). pybullet 퍼블리셔(ubp.urdf)도 같은 이유로 거부. 사용 가능한
+# 퍼블리셔: mock, mujoco(아래 g1_upperbody.xml).
+# Mode A(해석 IK)는 G1 용 운동학 표가 없다. 아래 retarget.robot.kinematics 를 upperbody_sim
+# 으로 두어, 이 프로필의 Mode A 가 하드웨어(ubp)·mujoco(g1_upperbody) 퍼블리셔와 짝지어지면
+# 가드가 거부하게 한다(ubp 로 두면 app.main 기본 Mode A + --publisher dynamixel 이 G1 한계로
+# UBP 를 구동하는 조합이 통과함). mock 에서는 upperbody_sim 해석 IK 가 돌지만 아무것도 구동 안 함.
+include:
+  - tracker.yaml
+  - retarget.yaml
+  - robot.yaml
+  - filter.yaml
+  - joint_limit.yaml
+  - publisher.yaml
+  - safety.yaml
+  - runtime.yaml
+  - self_collision.yaml
+
+retarget:
+  robot:
+    kinematics: upperbody_sim
+
+robot:
+  model_path: ./models/g1/g1_upperbody.xml
+  # 운영자 torso 프레임 T(+x right, +y up, +z fwd; core/aligner.py: 왼손 좌표계 라벨) →
+  # G1 world(+x 전방, +y 왼쪽, +z 위, 오른손 좌표계): (x,y,z)_G1 = (z_T, -x_T, y_T).
+  # det = -1 인 것은 T 가 왼손 좌표계라서이며, 물리적으로는 항등(미러 아님): 운영자 오른팔
+  # → G1 오른팔(right_*, -y 쪽), 앞으로 뻗기 → G1 +x(팔꿈치가 굽는 쪽).
+  operator_to_robot_R: [[0, 0, 1], [-1, 0, 0], [0, 1, 0]]
+  arms:
+    right:
+      joints: [r_shoulder_pitch_joint, r_shoulder_roll_joint, r_shoulder_yaw_joint, r_elbow_joint]
+      # shoulder_roll_link 원점: 어깨 3축 중 |elbow - shoulder| 가 자세에 거의 무관(±0.5 mm).
+      shoulder_body: right_shoulder_roll_link
+      elbow_body: right_elbow_link
+      wrist_body: right_wrist_pitch_link     # 손목 pitch 축 = 손목 중심
+    left:
+      joints: [l_shoulder_pitch_joint, l_shoulder_roll_joint, l_shoulder_yaw_joint, l_elbow_joint]
+      shoulder_body: left_shoulder_roll_link
+      elbow_body: left_elbow_link
+      wrist_body: left_wrist_pitch_link
+
+# G1 기계 한계 = models/g1/g1_upperbody.xml jnt_range (menagerie g1.xml 값, 바깥으로 넘지
+# 않게 반올림). elbow 는 정규 규약(0 = 편 팔, + = 굽힘)으로 재매개화: elbow = pi/2 - q_G1,
+# G1 [-1.0472, 2.0944] → [-0.523603, 2.617996]. wrist_yaw = G1 wrist_roll(전완 비틀림 축).
+# IK 전용 좁힘(joint_limit.yaml robot.joint_limits: shoulder_yaw ±1.57, elbow 0~)은 그대로
+# 상속되고 load_config 가 soft limit(x joint_limits_factor)와 교집합.
+# neck_yaw / head_pitch: G1 에는 관절이 없음(머리는 torso 에 고정). Mode N 은 이 둘을 명령하지
+# 않으며, build_filter(REQUIRED_LIMIT_JOINTS)가 항목을 요구하므로 joint_limit.yaml 값을
+# 그대로 상속한다(mujoco 퍼블리셔는 액추에이터 없는 관절을 무시).
+filter:
+  mechanical_limits:
+    r_shoulder_pitch: [-3.0892, 2.6704]
+    r_shoulder_roll:  [-2.2515, 1.5882]
+    r_shoulder_yaw:   [-2.618, 2.618]
+    r_elbow:          [-0.523603, 2.617996]
+    r_wrist_yaw:      [-1.97222, 1.97222]
+    r_wrist_pitch:    [-1.61443, 1.61443]
+    l_shoulder_pitch: [-3.0892, 2.6704]
+    l_shoulder_roll:  [-1.5882, 2.2515]
+    l_shoulder_yaw:   [-2.618, 2.618]
+    l_elbow:          [-0.523603, 2.617996]
+    l_wrist_yaw:      [-1.97222, 1.97222]
+    l_wrist_pitch:    [-1.61443, 1.61443]
+
+publisher:
+  type: mujoco
+  mujoco:
+    model_path: ./models/g1/g1_upperbody.xml
+
+# safe_pose 팔 = menagerie g1.xml `stand` keyframe 의 팔 자세(shoulder pitch 0.2, roll ±0.2,
+# yaw 0, elbow 1.28 → 정규 pi/2 - 1.28 = 0.290796, 손목 0). safety.yaml 의 1.4 rad pitch 는
+# G1 에서 팔을 뒤로 80° 젖히는 자세라 덮어씀. neck/head/torso_yaw 는 상속(0).
+safety:
+  safe_pose:
+    r_shoulder_pitch: 0.2
+    r_shoulder_roll: -0.2
+    r_shoulder_yaw: 0.0
+    r_elbow: 0.290796
+    r_wrist_yaw: 0.0
+    r_wrist_pitch: 0.0
+    l_shoulder_pitch: 0.2
+    l_shoulder_roll: 0.2
+    l_shoulder_yaw: 0.0
+    l_elbow: 0.290796
+    l_wrist_yaw: 0.0
+    l_wrist_pitch: 0.0

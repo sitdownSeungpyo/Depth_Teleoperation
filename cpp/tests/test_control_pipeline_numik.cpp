@@ -23,6 +23,8 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -305,7 +307,11 @@ TEST(ControlPipelineNumik, OneArmThenLossHoldsBothArms) {
 // (no_arms) -> ramp (both arms reach safe_pose) -> E-stop at 3 s.
 TEST(ControlPipelineNumik, OcclusionAfterOneArmRampsBothArmsToSafePoseThenEstops) {
   LogCapture logs;
-  const YAML::Node ycfg = load_config(kRepo + "/config/default.yaml");
+  YAML::Node ycfg = load_config(kRepo + "/config/default.yaml");
+  // Mode N names its robot by robot.model_path (the self-collision avoidance
+  // model, TeleopStep command_model_name: KeyError in Python without it);
+  // default.yaml has no robot: section, the fake solver ignores the file.
+  ycfg["robot"]["model_path"] = "./models/ubp.xml";
   constexpr double dt = 1.0 / 30.0;
   SafetyConfig scfg = build_safety_config(ycfg, default_loop_dt(ycfg), false, "mock");
   scfg.watchdog_thread = false;
@@ -350,6 +356,171 @@ TEST(ControlPipelineNumik, OcclusionAfterOneArmRampsBothArmsToSafePoseThenEstops
   ASSERT_TRUE(estop_at);
   EXPECT_GE(*estop_at - t_last, 3.0);
   EXPECT_LE(*estop_at - t_last, 3.0 + dt + 1e-9);
+}
+
+// ---- Self-collision avoidance stall episodes -> operator HOLD (TeleopStep.
+// _avoid_self_collision; Python test_teleop_step_latches_hold_on_a_persistent_
+// avoidance_stall). Stalls are injected through ControlPipelineConfig::avoid_fn
+// (Python monkeypatches avoid_arms): a natural STALL_CLEAR (an arm kept exactly
+// at its previous command with a clear target) could not be generated.
+namespace {
+
+class StallSpy : public SafetyCalls {
+ public:
+  void update(const JointCommand&, double, std::optional<bool>) override {}
+  void note_alive() override {}
+  void trigger_estop(const std::string&) override {}
+  SafetyLayer::DebugState debug_state() const override {
+    SafetyLayer::DebugState d;
+    d.ramping = ramping;
+    return d;
+  }
+  JointMap sent_pose() const override {
+    ++sent_pose_calls;
+    return {{"l_elbow", 0.3}};
+  }
+  bool deadman_held() override { return held; }
+  void latch_hold(const std::string& reason) override { reasons.push_back(reason); }
+  std::vector<std::string> reasons;
+  bool held = true;
+  bool ramping = false;
+  mutable int sent_pose_calls = 0;
+};
+
+using Stalls = std::map<std::string, std::string>;
+
+struct StallRig {
+  StallRig() {
+    ik.answer = moving;
+    ControlPipelineConfig cfg = ControlPipelineConfig::from_yaml(load_config(kRepo + "/config/default.yaml"));
+    cfg.avoid_fn = [this](const JointMap& targets, const JointMap&) { return std::make_pair(targets, stalls); };
+    pipe = std::make_unique<ControlPipeline>(cfg, spy, &ik);
+    window = pipe->config().source_estop_s;
+    dt = pipe->cycle_dt();
+    pipe->start(0.0);
+    frames = frames_of("/tests/fixtures/arm_circle.jsonl");
+  }
+  // One commanding frame at t (then t += dt).
+  void frame() {
+    ik.frame = k;
+    const StepResult r = pipe->on_frame(frames[static_cast<std::size_t>(k) % frames.size()], t, std::nullopt);
+    ASSERT_EQ(r.stage, Stage::Cmd);
+    ++k;
+    t += dt;
+  }
+  StallSpy spy;
+  FakeSolver ik;
+  std::unique_ptr<ControlPipeline> pipe;
+  std::vector<SkeletonFrame> frames;
+  Stalls stalls;
+  double window = 0.0, dt = 0.0, t = 0.0;
+  int k = 0;
+};
+
+const Stalls kClear{{"left", kStallClear}};
+const Stalls kInside{{"left", kStallInside}};
+
+}  // namespace
+
+TEST(ControlPipelineAvoidStall, ClearStallLatchesHoldAtTheWindowAndResyncs) {
+  LogCapture logs;
+  StallRig r;
+  ASSERT_GT(r.window, 0.0);
+  r.stalls = kClear;
+  const double t0 = r.t;
+  while (r.spy.reasons.empty()) {
+    const double now = r.t;
+    r.frame();
+    if (r.spy.reasons.empty()) {
+      EXPECT_LT(now - t0, r.window) << "no HOLD at " << now;
+      EXPECT_EQ(r.pipe->avoidance_stalled(), kClear);
+    } else {
+      EXPECT_GE(now - t0, r.window);  // same arithmetic as the pipeline: exact
+      EXPECT_LT(now - t0, r.window + r.dt);
+    }
+    ASSERT_LT(now - t0, r.window + 2 * r.dt);
+  }
+  ASSERT_EQ(r.spy.reasons.size(), 1u);
+  EXPECT_EQ(r.spy.reasons[0].rfind("self-collision avoidance kept left at its last command for ", 0), 0u)
+      << r.spy.reasons[0];
+  EXPECT_NE(r.spy.reasons[0].find(" s (target clear, no clear path to it)"), std::string::npos);
+  EXPECT_EQ(logs.count(LogLevel::Warn, "operator HOLD"), 1);
+  // resync_: the next commanding frame reseeds from the sent pose.
+  const int before = r.spy.sent_pose_calls;
+  r.stalls = {};
+  r.frame();
+  EXPECT_EQ(r.spy.sent_pose_calls, before + 1);
+  EXPECT_EQ(r.pipe->ik_seed().count("l_elbow"), 1u);
+  EXPECT_TRUE(r.pipe->avoidance_stalled().empty());
+}
+
+TEST(ControlPipelineAvoidStall, InsideOnlyNeverLatchesButIsShown) {
+  LogCapture logs;
+  StallRig r;
+  r.stalls = kInside;
+  while (r.t < 2.0 * r.window) r.frame();
+  EXPECT_TRUE(r.spy.reasons.empty());
+  EXPECT_EQ(r.pipe->avoidance_stalled(), kInside);
+}
+
+TEST(ControlPipelineAvoidStall, ClearInsideFlickerLatchesFromTheFirstClearFrame) {
+  LogCapture logs;
+  StallRig r;
+  r.stalls = kInside;  // inside frames before the first clear one start nothing
+  for (int n = 0; n < 10; ++n) r.frame();
+  const double t0 = r.t;
+  for (int n = 0; r.spy.reasons.empty(); ++n) {
+    r.stalls = n % 2 == 0 ? kClear : kInside;
+    const double now = r.t;
+    r.frame();
+    if (r.spy.reasons.empty()) EXPECT_LT(now - t0, r.window);
+    else EXPECT_GE(now - t0, r.window);
+    ASSERT_LT(now - t0, r.window + 2 * r.dt);
+  }
+}
+
+TEST(ControlPipelineAvoidStall, AFrameWithoutAStallEndsTheEpisode) {
+  LogCapture logs;
+  StallRig r;
+  r.stalls = kClear;
+  while (r.t < r.window - 3 * r.dt) r.frame();
+  r.stalls = {};
+  r.frame();
+  EXPECT_TRUE(r.pipe->avoidance_stalled().empty());
+  r.stalls = kClear;
+  const double t0 = r.t;  // a new episode
+  while (r.spy.reasons.empty()) {
+    const double now = r.t;
+    r.frame();
+    if (r.spy.reasons.empty()) EXPECT_LT(now - t0, r.window);
+    else EXPECT_GE(now - t0, r.window);
+    ASSERT_LT(now - t0, r.window + 2 * r.dt);
+  }
+}
+
+TEST(ControlPipelineAvoidStall, PausedOrRampingClearsTheEpisode) {
+  for (const bool ramping : {false, true}) {
+    SCOPED_TRACE(ramping ? "ramping" : "deadman released");
+    LogCapture logs;
+    StallRig r;
+    r.stalls = kClear;
+    while (r.t < r.window - 3 * r.dt) r.frame();
+    if (ramping)
+      r.spy.ramping = true;
+    else
+      r.spy.held = false;
+    const double t_pause = r.t;
+    r.frame();  // cleared at the resync check; this frame's CLEAR stall starts a new one
+    r.spy.ramping = false;
+    r.spy.held = true;
+    while (r.spy.reasons.empty()) {
+      const double now = r.t;
+      r.frame();
+      if (r.spy.reasons.empty()) EXPECT_LT(now - t_pause, r.window);
+      else EXPECT_GE(now - t_pause, r.window);
+      ASSERT_LT(now - t_pause, r.window + 2 * r.dt);
+    }
+  }
 }
 
 TEST(ControlPipelineNumik, ModeAIsDefault) {

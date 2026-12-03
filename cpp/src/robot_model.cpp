@@ -268,6 +268,16 @@ void RobotModel::set_seed(const JointMap& seed) {
   mj_forward(model_, data_);
 }
 
+std::map<std::string, std::pair<double, double>> RobotModel::joint_limits() const {
+  std::map<std::string, std::pair<double, double>> out;
+  for (const auto& [side, arm] : arms_) {
+    const auto& names = arm.ik.joint_names();
+    for (std::size_t k = 0; k < names.size(); ++k)
+      out[canonical(names[k])] = {arm.ik.lo()[k], arm.ik.hi()[k]};
+  }
+  return out;
+}
+
 std::map<std::string, std::pair<double, double>> RobotModel::link_lengths() const {
   std::map<std::string, std::pair<double, double>> out;
   for (const auto& [side, arm] : arms_) out[side] = {arm.upper_len, arm.lower_len};

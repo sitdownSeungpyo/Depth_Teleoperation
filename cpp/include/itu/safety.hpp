@@ -3,12 +3,14 @@
 #pragma once
 
 #include "itu/publisher.hpp"
+#include "itu/self_collision.hpp"
 #include "itu/types.hpp"
 
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -71,9 +73,31 @@ struct SafetyConfig {
   // std::invalid_argument otherwise). Empty = no position bound. Python
   // SafetyConfig.position_limits.
   std::map<std::string, std::pair<double, double>> position_limits;
+  // Self-collision backstop, last stage (after the slew; tracked command and
+  // D8 ramp alike; gate_check, self_collision.hpp): a capsule pair the step
+  // from the last sent pose makes worse below -tolerance_m holds every group
+  // (right / left / head joints) with a changed joint that moves either
+  // capsule, at its last sent values (a joint never sent is not sent). Last
+  // sent pose of a model joint never sent: the latest pose feedback read,
+  // else the value about to be sent, else qpos0. Start reference (C1a): the
+  // first feedback read before anything was sent — with no feedback and
+  // check_first_pose, the first pose that would be sent — must not penetrate
+  // (any pair below -tolerance_m): otherwise SafetyLayer refuses to arm
+  // (E-stop with the reason, every reset refused). Required for non-sim
+  // publishers (build_safety_config). nullopt = off. Python
+  // SafetyConfig.self_collision.
+  std::optional<SelfCollisionGateConfig> self_collision;
+  // A D8 ramp the backstop keeps holding (some group held on every ramp send)
+  // for this long latches the E-stop; a tracked command it keeps holding
+  // latches the operator HOLD (s; build_safety_config: safety.source_estop_s).
+  // Finite > 0 (the constructor throws std::invalid_argument otherwise).
+  double ramp_blocked_estop_s = 3.0;
 };
 
 inline constexpr double kNonfiniteLogIntervalS = 1.0;
+// Self-collision hold episodes: at most one "holding" warning per group per
+// this interval (later episodes are counted and reported with the next one).
+inline constexpr double kCollisionLogIntervalS = 1.0;
 // While some joint still lacks a slew reference, pose feedback is re-read at most
 // this often (a dead servo makes every read hit bus timeouts under the lock).
 inline constexpr double kFeedbackRetryS = 0.5;
@@ -83,7 +107,7 @@ inline constexpr double kFeedbackLogIntervalS = 5.0;
 //
 // Per update(): E-stop hotkey -> non-finite hold (no liveness refresh) ->
 // E-stop / deadman hold -> tracking-loss ramp -> output slew limiter ->
-// publisher->set_target.
+// self-collision backstop -> publisher->set_target.
 //
 // Threading: mtx_ guards all mutable state and is held across
 // publisher->set_target(), and the E-stop latch is taken under the same mutex,
@@ -154,9 +178,10 @@ class SafetyLayer {
   // paused (it resyncs on the next one), and a release in between is still
   // honoured now (re-review #6 item 2). nullopt = this call's read only.
   // Returns true when this call TRACKED the command (the teleop path: held, not
-  // E-stopped, no HOLD; also when no joint had a slew reference yet and nothing
-  // was ever sent — nothing to reseed from); false when it held or ramped under
-  // a HOLD. On false the pipeline resyncs on its next commanding frame, also
+  // E-stopped, no HOLD, no group held by the self-collision backstop; also when
+  // no joint had a slew reference yet and nothing was ever sent — nothing to
+  // reseed from); false when it held, ramped under a HOLD, the backstop held a
+  // group or an E-stop was raised in this call (C1a / D8 ramp blocked). On false the pipeline resyncs on its next commanding frame, also
   // when its own deadman sample said held (re-review #7 F3; Python update()).
   bool update(const JointCommand& command, double mean_confidence = 1.0,
               std::optional<bool> deadman_sample = std::nullopt);
@@ -195,7 +220,23 @@ class SafetyLayer {
   // #6 item 2); nullopt = read it now.
   bool hold_pending(std::optional<bool> deadman_sample = std::nullopt);
   // Finite pose feedback when require_reference, else {} (filter start seed).
+  // A penetrating start reference read here latches the E-stop (C1a).
   JointMap initial_reference_pose();
+
+  // Robot whose collision model the backstop uses (nullopt: no backstop).
+  std::optional<std::string> self_collision_robot() const;
+  // Groups (right / left / head) the backstop is holding as of the last
+  // gated send, sorted. Read-only.
+  std::vector<std::string> collision_held() const;
+  // Operator-facing state (Python SafetyLayer.status()). Read-only.
+  struct Status {
+    bool estopped = false;
+    std::optional<std::string> estop_reason;  // of the current latch
+    std::optional<std::string> hold_latched;
+    std::vector<std::string> collision_held;
+    std::optional<std::string> arm_refused;  // start-reference refusal (C1a)
+  };
+  Status status() const;
 
  private:
   struct LossState {
@@ -203,6 +244,9 @@ class SafetyLayer {
     bool ramping = false;
     double ramp_start = 0.0;
     std::map<std::string, double> ramp_from;
+    // Clock time since which every ramp send had a group held by the
+    // self-collision backstop (nullopt: not blocked).
+    std::optional<double> blocked_since;
   };
 
   // All *_locked helpers require mtx_ to be held.
@@ -220,6 +264,19 @@ class SafetyLayer {
   // Merge out into sent_pose_ (velocities updated) and send it.
   void send_locked(const JointMap& out, const JointCommand& command, double now);
   void log_nonfinite_locked(double now);
+  bool update_locked(const JointCommand& command, double mean_confidence,
+                     std::optional<bool> deadman_sample);
+  void latch_hold_locked(const std::string& reason);
+  // C1a: the first feedback / first pose before anything was sent must not
+  // penetrate; otherwise arm_refused_ + pending_estop_.
+  void check_start_reference_locked(const JointMap& pose);
+  // Latch an E-stop raised under mtx_ (mtx_ NOT held).
+  void flush_pending_estop();
+  // Backstop on the slewed, finite `out`: held groups' joints at their last
+  // sent values (never-sent ones removed).
+  JointMap collision_gate_locked(const JointMap& out, double now);
+  void note_track_gate_locked(double now);
+  void note_ramp_gate_locked(double now);
   void watchdog_loop();
   void stop_watchdog();
   bool reset_estop_impl(const std::string* only_reason, const double* press_t);
@@ -249,6 +306,18 @@ class SafetyLayer {
   std::optional<std::string> hold_latched_;  // operator HOLD reason
   bool hold_release_seen_ = false;
   bool hold_unenforced_logged_ = false;
+
+  // Self-collision backstop (all guarded by mtx_).
+  std::unique_ptr<CollisionModel> collision_;
+  std::map<std::string, int> collision_hold_;       // group -> consecutive gated sends held
+  std::map<std::string, double> collision_log_at_;  // group -> last "holding" warning
+  std::map<std::string, int> collision_unlogged_;   // group -> episodes not logged since
+  std::set<std::string> collision_logged_;          // current episodes whose start was logged
+  std::optional<JointMap> fb_snapshot_;             // latest non-empty pose feedback read
+  bool start_ref_checked_ = false;
+  std::optional<std::string> arm_refused_;
+  std::optional<double> track_blocked_since_;  // C1b tracked-path hold start
+  std::optional<std::string> pending_estop_;    // raised under mtx_, latched after
 
   std::mutex wd_mtx_;
   std::condition_variable wd_cv_;

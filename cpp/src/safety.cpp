@@ -54,6 +54,36 @@ SafetyLayer::SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBacken
       throw std::invalid_argument(o.str());
     }
   }
+  if (!(std::isfinite(cfg_.ramp_blocked_estop_s) && cfg_.ramp_blocked_estop_s > 0.0)) {
+    std::ostringstream o;
+    o.precision(17);
+    o << "safety ramp_blocked_estop_s must be finite and > 0, got " << cfg_.ramp_blocked_estop_s;
+    throw std::invalid_argument(o.str());
+  }
+  if (cfg_.self_collision) {  // Python SafetyLayer.__init__
+    const SelfCollisionGateConfig& sc = *cfg_.self_collision;
+    sc.validate();
+    collision_ = std::make_unique<CollisionModel>(
+        CollisionModel::load(resolve_collision_path(sc.model_path), sc.inflation_m));
+    if (collision_->robot != sc.robot)
+      throw std::invalid_argument("self-collision model " + sc.model_path + " is for robot '" +
+                                  collision_->robot + "', not the publisher's '" + sc.robot +
+                                  "'; refusing to start");
+    if (sc.verify_source) check_model_source(*collision_);
+    std::string bad;
+    for (const auto& [g, c] : collision_->group_clearance(cfg_.safe_pose)) {
+      if (c >= -sc.tolerance_m) continue;
+      char buf[96];
+      std::snprintf(buf, sizeof buf, "%s %.1f mm", g.c_str(), c * 1000.0);
+      bad += (bad.empty() ? "" : ", ") + std::string(buf);
+    }
+    if (!bad.empty()) {
+      char tail[64];
+      std::snprintf(tail, sizeof tail, " < -%.1f mm); refusing to ramp into it", sc.tolerance_m * 1000.0);
+      throw std::invalid_argument("safety.safe_pose penetrates the " + sc.robot +
+                                  " self-collision model (" + bad + tail);
+    }
+  }
   last_update_ = clock_();
 }
 
@@ -80,7 +110,10 @@ void SafetyLayer::start() {
       log_message(LogLevel::Error,
                   "require_reference=True but the publisher reports no pose feedback: "
                   "joints never sent before will NOT be sent (nothing will move)");
+    else if (!cfg_.require_reference && collision_)
+      robot_pose_locked();  // the backstop's start reference (C1a)
   }
+  flush_pending_estop();
   if (cfg_.watchdog_thread && !wd_thread_.joinable()) {
     {
       std::lock_guard<std::mutex> lk(wd_mtx_);
@@ -184,6 +217,10 @@ bool SafetyLayer::deadman_held() {
 
 void SafetyLayer::latch_hold(const std::string& reason) {
   std::lock_guard<std::mutex> lk(mtx_);
+  latch_hold_locked(reason);
+}
+
+void SafetyLayer::latch_hold_locked(const std::string& reason) {
   if (hotkey_ == nullptr) {
     if (!hold_unenforced_logged_)
       log_message(LogLevel::Warn, "operator HOLD (" + reason +
@@ -211,8 +248,74 @@ bool SafetyLayer::hold_pending(std::optional<bool> deadman_sample) {
 }
 
 JointMap SafetyLayer::initial_reference_pose() {
+  JointMap pose;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (cfg_.require_reference) pose = robot_pose_locked();
+  }
+  flush_pending_estop();  // a penetrating start reference (C1a)
+  return pose;
+}
+
+std::optional<std::string> SafetyLayer::self_collision_robot() const {
+  if (!cfg_.self_collision) return std::nullopt;
+  return cfg_.self_collision->robot;
+}
+
+std::vector<std::string> SafetyLayer::collision_held() const {
   std::lock_guard<std::mutex> lk(mtx_);
-  return cfg_.require_reference ? robot_pose_locked() : JointMap{};
+  std::vector<std::string> out;
+  for (const auto& [g, n] : collision_hold_) out.push_back(g);
+  return out;
+}
+
+SafetyLayer::Status SafetyLayer::status() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  Status s;
+  s.estopped = estopped_.load();
+  if (s.estopped) s.estop_reason = estop_reason_;
+  s.hold_latched = hold_latched_;
+  for (const auto& [g, n] : collision_hold_) s.collision_held.push_back(g);
+  s.arm_refused = arm_refused_;
+  return s;
+}
+
+void SafetyLayer::flush_pending_estop() {
+  std::optional<std::string> reason;
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    reason.swap(pending_estop_);
+  }
+  if (reason) trigger_estop(*reason);
+}
+
+void SafetyLayer::check_start_reference_locked(const JointMap& pose) {
+  if (start_ref_checked_ || !sent_pose_.empty() || !collision_ || !cfg_.self_collision) return;
+  const SelfCollisionGateConfig& sc = *cfg_.self_collision;
+  start_ref_checked_ = true;
+  JointMap model_pose;
+  for (const auto& [j, v] : pose)
+    if (collision_->joint_index(j) >= 0) model_pose[j] = v;
+  std::vector<std::pair<double, std::string>> bad;
+  for (const auto& [k, c] : collision_->labelled_clearance(model_pose))
+    if (!(c >= -sc.tolerance_m)) bad.emplace_back(c, k);
+  if (bad.empty()) return;
+  std::sort(bad.begin(), bad.end());
+  std::string pairs;
+  for (std::size_t i = 0; i < bad.size() && i < 3; ++i) {
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "%s %.1f mm", bad[i].second.c_str(), bad[i].first * 1000.0);
+    pairs += (i ? ", " : "") + std::string(buf);
+  }
+  char tol[32];
+  std::snprintf(tol, sizeof tol, "%.1f", sc.tolerance_m * 1000.0);
+  const std::string reason =
+      "self-collision start reference: the robot's reported pose penetrates the " + sc.robot +
+      " collision model (" + pairs + " < -" + tol +
+      " mm); refusing to arm: check servo zero offsets / calibration and restart";
+  log_message(LogLevel::Error, reason);
+  arm_refused_ = reason;
+  pending_estop_ = reason;
 }
 
 bool SafetyLayer::reset_estop() { return reset_estop_impl(nullptr, nullptr); }
@@ -245,7 +348,9 @@ bool SafetyLayer::reset_estop_impl(const std::string* only_reason, const double*
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!estopped_.load()) return true;
-    if (press_t != nullptr && estop_time_.has_value() && *press_t < *estop_time_) {
+    if (arm_refused_) {
+      refused = "E-stop reset refused: " + *arm_refused_;
+    } else if (press_t != nullptr && estop_time_.has_value() && *press_t < *estop_time_) {
       refused = "E-stop reset refused: the reset was pressed before this E-stop latched "
                 "(press it again)";
     } else if (hotkey_ != nullptr && hotkey_->is_pressed(cfg_.estop_key)) {
@@ -355,6 +460,10 @@ JointMap SafetyLayer::robot_pose_locked() {
   // A non-finite feedback value counts as "no reference" for that joint.
   for (const auto& [j, v] : *pose)
     if (std::isfinite(v)) out[j] = v;
+  if (!out.empty()) {
+    fb_snapshot_ = out;
+    check_start_reference_locked(out);
+  }
   return out;
 }
 
@@ -482,8 +591,128 @@ JointMap SafetyLayer::slew_locked(const JointCommand& cmd_in, double now) {
   return out;
 }
 
+JointMap SafetyLayer::collision_gate_locked(const JointMap& out, double now) {
+  if (!collision_ || !cfg_.self_collision) return out;
+  const SelfCollisionGateConfig& sc = *cfg_.self_collision;
+  const JointMap& sent = sent_pose_;
+  // Last sent pose; joints never sent: the latest feedback read, else `out`.
+  JointMap prev;
+  if (fb_snapshot_)
+    for (const auto& [j, v] : *fb_snapshot_)
+      if (collision_->joint_index(j) >= 0 && !sent.count(j)) prev[j] = v;
+  for (const auto& [j, v] : out)
+    if (!sent.count(j) && !prev.count(j)) prev[j] = v;
+  for (const auto& [j, v] : sent) prev[j] = v;
+  if (sc.check_first_pose && !fb_snapshot_ && !out.empty()) {
+    // No pose feedback: the first pose that would be sent is the start
+    // reference (no-op once checked or anything sent).
+    check_start_reference_locked(prev);
+    if (arm_refused_) return {};
+  }
+  JointMap cand = prev;
+  for (const auto& [j, v] : out) cand[j] = v;
+  const GateResult res = gate_check(*collision_, prev, cand, sc.tolerance_m);
+  JointMap result = out;
+  for (const std::string& g : res.held) {
+    for (int jk : collision_->group_joints.at(g)) {
+      const std::string& j = collision_->joints()[static_cast<std::size_t>(jk)];
+      if (!result.count(j)) continue;
+      if (const auto it = sent.find(j); it != sent.end())
+        result[j] = it->second;
+      else
+        result.erase(j);
+    }
+    if (collision_hold_.count(g)) continue;
+    // Episode start: one warning per group per kCollisionLogIntervalS.
+    const auto last = collision_log_at_.find(g);
+    if (last != collision_log_at_.end() && now - last->second < kCollisionLogIntervalS) {
+      ++collision_unlogged_[g];
+      continue;
+    }
+    const GateWorst& w = res.worst.at(g);
+    int unlogged = 0;
+    if (const auto u = collision_unlogged_.find(g); u != collision_unlogged_.end()) {
+      unlogged = u->second;
+      collision_unlogged_.erase(u);
+    }
+    char msg[320];
+    std::snprintf(msg, sizeof msg,
+                  "self-collision backstop: holding %s joints (pair %s %.1f mm, last sent %.1f mm; "
+                  "tolerance -%.1f mm)",
+                  g.c_str(), w.label.c_str(), w.c_cand * 1000.0, w.c_prev * 1000.0,
+                  sc.tolerance_m * 1000.0);
+    std::string text = msg;
+    if (unlogged)
+      text += "; " + std::to_string(unlogged) + " more hold episode(s) since the last report";
+    log_message(LogLevel::Warn, text);
+    collision_log_at_[g] = now;
+    collision_logged_.insert(g);
+  }
+  for (auto it = collision_hold_.begin(); it != collision_hold_.end();) {
+    if (std::find(res.held.begin(), res.held.end(), it->first) != res.held.end()) {
+      ++it;
+      continue;
+    }
+    const std::string g = it->first;
+    const int n = it->second;
+    it = collision_hold_.erase(it);
+    if (collision_logged_.erase(g))
+      log_message(LogLevel::Warn, "self-collision backstop: " + g + " released after " +
+                                      std::to_string(n) + " held command(s)");
+  }
+  for (const std::string& g : res.held) ++collision_hold_[g];
+  return result;
+}
+
+namespace {
+std::string joined(const std::map<std::string, int>& m) {
+  std::string s;
+  for (const auto& [g, n] : m) s += (s.empty() ? "" : ", ") + g;
+  return s;
+}
+}  // namespace
+
+void SafetyLayer::note_track_gate_locked(double now) {
+  // hw-safety round 2 C1b: a group held on every tracked send for
+  // ramp_blocked_estop_s escalates to the operator HOLD latch.
+  if (loss_.ramping || collision_hold_.empty()) {
+    track_blocked_since_.reset();
+    return;
+  }
+  if (!track_blocked_since_) {
+    track_blocked_since_ = now;
+    return;
+  }
+  const double held_for = now - *track_blocked_since_;
+  if (held_for >= cfg_.ramp_blocked_estop_s) {
+    char tail[48];
+    std::snprintf(tail, sizeof tail, " for %.2f s", held_for);
+    const std::string reason = "self-collision backstop held " + joined(collision_hold_) + tail;
+    log_message(LogLevel::Warn, reason + " on the tracked path: operator HOLD");
+    latch_hold_locked(reason);
+    track_blocked_since_.reset();
+  }
+}
+
+void SafetyLayer::note_ramp_gate_locked(double now) {
+  // A D8 ramp the backstop keeps holding for ramp_blocked_estop_s raises the
+  // E-stop (latched by update() after the lock).
+  if (!loss_.ramping || collision_hold_.empty()) {
+    loss_.blocked_since.reset();
+    return;
+  }
+  if (!loss_.blocked_since) {
+    loss_.blocked_since = now;
+  } else if (now - *loss_.blocked_since >= cfg_.ramp_blocked_estop_s) {
+    char tail[48];
+    std::snprintf(tail, sizeof tail, ") for %.2f s", now - *loss_.blocked_since);
+    pending_estop_ = "D8 ramp blocked by the self-collision backstop (" + joined(collision_hold_) + tail;
+  }
+}
+
 void SafetyLayer::hold_locked(double now) {
   sent_vel_.clear();  // holding: the output is at rest
+  track_blocked_since_.reset();  // not tracking: no tracked-path hold episode
   // Re-send the accumulated last-sent pose (nothing if none was ever sent).
   if (last_sent_.has_value()) {
     pub_->set_target(*last_sent_);
@@ -501,7 +730,23 @@ void SafetyLayer::log_nonfinite_locked(double now) {
 bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
                          std::optional<bool> deadman_sample) {
   check_estop_key();  // may latch (takes mtx_ itself) — must run before we lock
-  std::lock_guard<std::mutex> lk(mtx_);
+  bool tracked = false, raised = false;
+  try {
+    std::lock_guard<std::mutex> lk(mtx_);
+    tracked = update_locked(command, mean_confidence, deadman_sample);
+    raised = pending_estop_.has_value();
+  } catch (...) {
+    // Also when update_locked threw (e.g. the publisher): latch what it raised,
+    // outside the lock (on_estop hook).
+    flush_pending_estop();
+    throw;
+  }
+  flush_pending_estop();
+  return raised ? false : tracked;
+}
+
+bool SafetyLayer::update_locked(const JointCommand& command, double mean_confidence,
+                                std::optional<bool> deadman_sample) {
   const double now = clock_();
   if (!all_finite(command.positions)) {
     // Not a valid command: hold, and do NOT refresh liveness.
@@ -539,12 +784,14 @@ bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
       hold_locked(now);
       return false;
     }
-    const JointMap out = slew_locked(ramped, now);
+    JointMap out = slew_locked(ramped, now);
     if (!all_finite(out)) {
       log_nonfinite_locked(now);
       hold_locked(now);
       return false;
     }
+    out = collision_gate_locked(out, now);
+    note_ramp_gate_locked(now);
     if (out.empty() && sent_pose_.empty()) return false;  // nothing ever sent (re-review #5 item 3)
     send_locked(out, ramped, now);
     return false;  // ramped, not tracked
@@ -555,13 +802,22 @@ bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
     hold_locked(now);
     return false;
   }
+  const JointMap gated = collision_gate_locked(out, now);
+  note_ramp_gate_locked(now);
   // No reference, nothing ever sent: the tracking path, nothing to reseed from.
-  if (out.empty() && sent_pose_.empty()) return true;
-  send_locked(out, command, now);
-  return true;
+  if (gated.empty() && sent_pose_.empty()) return true;
+  send_locked(gated, command, now);
+  note_track_gate_locked(now);
+  // An arm held by the backstop did not track: the pipeline resyncs from the
+  // sent pose, so its next target leads out of the contact from where it is.
+  return collision_hold_.empty();
 }
 
 void SafetyLayer::send_locked(const JointMap& out, const JointCommand& command, double now) {
+  if (arm_refused_) {  // refused to arm (C1a; possibly found by this cycle's feedback read)
+    hold_locked(now);
+    return;
+  }
   {
     const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;
     const double dt_v = last_send_time_.has_value()

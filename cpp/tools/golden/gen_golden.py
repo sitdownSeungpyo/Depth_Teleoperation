@@ -1277,6 +1277,373 @@ def gen_assembler() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Self-collision (core/self_collision.py + the SafetyLayer backstop)
+# ---------------------------------------------------------------------------
+
+SC_ROBOTS = ("ubp", "upperbody_sim", "g1_upperbody")
+SC_IK = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
+
+
+def _jd(d) -> dict:
+    """Joint dict, key-sorted, non-finite values encoded (_enc)."""
+    return {str(k): _enc(float(v)) for k, v in sorted(d.items())}
+
+
+def _sc_limits(m) -> dict:
+    lim = {j: (-2.6, 2.6) for j in m.joints}
+    for p in "rl":
+        lim[f"{p}_elbow"] = (-0.2, 2.6)
+    return lim
+
+
+def _sc_model_summary(m) -> dict:
+    pairs = "\n".join(f"{int(i)},{int(j)},{lab}" for i, j, lab in zip(m.pair_i, m.pair_j, m.pair_label))
+    return {
+        "robot": m.robot,
+        "joints": list(m.joints),
+        "qpos0": [m.qpos0(j) for j in m.joints],
+        "cap_label": list(m.cap_label),
+        "cap_body": [int(b) for b in m.cap_body],
+        "cap_r": _v(m.cap_r),
+        "cap_cluster": [int(c) for c in m.cap_cluster],
+        "cl_body": [int(b) for b in m.cl_body],
+        "cl_radius": _v(m.cl_radius),
+        "n_pairs": int(len(m.pair_i)),
+        "n_cross_pairs": int(m.n_cross_pairs),
+        # sha256 of "i,j,label" lines (pair order is part of the contract).
+        "pairs_sha256": hashlib.sha256(pairs.encode("utf-8")).hexdigest(),
+        "gate_step_m": float(m.gate_step_m),
+        "groups": list(m.group_pairs),
+        "group_joints": {g: list(js) for g, js in m.group_joints.items()},
+        "arms": {side: {"joints": list(a.joints), "ik_joints": list(a.ik_joints),
+                        "elbow_body": int(a.elbow_body), "wrist_body": int(a.wrist_body),
+                        "bodies": [int(b) for b in a.bodies], "lever": _v(a.lever)}
+                 for side, a in sorted(m.arms.items())},
+    }
+
+
+def gen_self_collision() -> dict:
+    """Per robot (ubp, upperbody_sim, g1_upperbody): model summary, FK,
+    pair clearances (both broad phases), pair_state at the gate's near_m,
+    group / labelled clearance, gate_check on random steps (both tolerances,
+    missing joints, a non-finite pose), push_arm_clear / track_arm_clear cases
+    and avoid_arms sequences (outputs + stall kinds); plus scripted SafetyLayer
+    backstop scenarios on ubp (holds, C1a / C1b / D8 escalation, status)."""
+    from core.self_collision import (
+        BROAD_PHASE_M,
+        AvoidanceConfig,
+        CollisionModel,
+        avoid_arms,
+        check_model_source,
+        gate_check,
+        joint_group,
+        push_arm_clear,
+        track_arm_clear,
+    )
+
+    robots = {}
+    for ri, robot in enumerate(SC_ROBOTS):
+        path = f"models/collision/{robot}.json"
+        m = CollisionModel.load(ROOT / path)
+        check_model_source(m)  # golden data only from a model matching its source
+        big = robot == "g1_upperbody"
+        rng = np.random.default_rng(100 + ri)
+        lim = _sc_limits(m)
+        nc, npairs = len(m.cap_r), len(m.pair_i)
+        cap_stride = 7 if big else 1
+
+        # FK + capsule endpoints.
+        poses = [{}, {j: float(rng.uniform(-1.2, 1.2)) for j in m.joints},
+                 {j: float(rng.uniform(-1.0, 1.0)) for j in m.joints if j.startswith("r_")}]
+        fk = []
+        for pose in poses:
+            f = m.fk(pose)
+            A, B = m.capsules_world(f)
+            caps = list(range(0, nc, cap_stride))
+            fk.append({"pose": _jd(pose),
+                       "R": [_v(r) for r in f.R], "p": [_v(x) for x in f.p],
+                       "axis": [_v(x) for x in f.axis], "anchor": [_v(x) for x in f.anchor],
+                       "caps": caps, "A": [_v(A[k]) for k in caps], "B": [_v(B[k]) for k in caps]})
+
+        # Clearance: a random pose and a deeply penetrating one (deep regime).
+        deep_pose = None
+        for _ in range(4000):
+            cand = {j: float(rng.uniform(-2.0, 2.0)) for j in m.joints}
+            c = m.pair_clearance(m.fk(cand))[0]
+            if np.any(c < -0.5 * m.pair_r - 0.002):
+                deep_pose = cand
+                break
+        assert deep_pose is not None, robot
+        clear = []
+        for pose in (poses[1], deep_pose):
+            f = m.fk(pose)
+            c, ci, cj = m.pair_clearance(f)
+            stride = {"ubp": 1, "upperbody_sim": 2, "g1_upperbody": 61}[robot]
+            deepest = [int(k) for k in np.argsort(c / m.pair_r, kind="stable")[:24]]
+            sel = sorted({k for k in range(npairs) if k % stride == 0} | set(deepest))
+            near = [k for k in sel if c[k] < BROAD_PHASE_M][:30]
+            c0, ci0, cj0 = m.pair_clearance(f, np.array(sel, dtype=np.intp), 0.0)
+            st = m.pair_state(f, np.array(sel, dtype=np.intp), 0.0)
+            stb = m.pair_state(f, np.array(sel, dtype=np.intp))
+            clear.append({
+                "pose": _jd(pose), "pairs": sel,
+                "c": _v(c[sel]), "near": near,
+                "ci": [_v(ci[k]) for k in near], "cj": [_v(cj[k]) for k in near],
+                "c_near0": _v(c0),
+                "state0": {"c": _v(st[0]), "v": [_v(x) for x in st[1]], "overlap": _v(st[2])},
+                "state_broad": {"c": _v(stb[0]), "v": [_v(x) for x in stb[1]], "overlap": _v(stb[2])},
+                "group": {g: float(x) for g, x in m.group_clearance(pose).items()},
+                "labelled": {k: float(x) for k, x in sorted(m.labelled_clearance(pose).items())},
+                "min": float(m.min_clearance(pose)),
+            })
+        assert any(x > 0.0 for x in clear[1]["state0"]["overlap"]), robot  # deep regime covered
+
+        # gate_check on random steps (test_gate_check_equals_the_reference_on_random_steps).
+        gate = []
+        n_held = 0
+        for t in range(8 if big else 24):
+            prev = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
+            scale = (0.02, 0.15, 0.6)[t % 3]
+            moving = [j for j in m.joints if t % 4 == 0 or joint_group(j) == ("right", "left")[t % 2]]
+            cand = {**prev, **{j: prev[j] + float(rng.normal(0.0, scale)) for j in moving}}
+            if t % 5 == 4:  # joints missing from a pose are at qpos0; others pass through
+                prev.pop(m.joints[-1])
+                cand.pop(m.joints[0])
+                cand["torso_yaw"] = 0.25
+            tol = (0.005, 0.0)[t % 2]
+            r = gate_check(m, prev, cand, tol)
+            n_held += bool(r.held)
+            gate.append({"prev": _jd(prev), "cand": _jd(cand), "tol": tol, "held": list(r.held),
+                         "pose": _jd(r.pose), "substeps": r.substeps,
+                         "worst": {g: [w[0], _enc(w[1]), _enc(w[2])] for g, w in r.worst.items()}})
+        assert n_held >= 3, (robot, n_held)
+        prev = {j: 0.1 for j in m.joints}
+        r = gate_check(m, prev, {**prev, m.joints[1]: float("nan")}, 0.005)
+        gate.append({"prev": _jd(prev), "cand": _jd({**prev, m.joints[1]: float("nan")}), "tol": 0.005,
+                     "held": list(r.held), "pose": _jd(r.pose), "substeps": r.substeps,
+                     "worst": {g: [w[0], _enc(w[1]), _enc(w[2])] for g, w in r.worst.items()}})
+
+        # Avoidance.
+        cfgs = [AvoidanceConfig(margin_m=0.015, max_iters=6, damping_m=0.05, max_step_rad=0.3),
+                AvoidanceConfig(margin_m=-0.01, max_iters=3, damping_m=0.08, max_step_rad=0.2)]
+
+        def info(i) -> list:
+            return [_enc(i.clearance_in), _enc(i.clearance_out), i.evaluations, bool(i.changed)]
+
+        push, track = [], []
+        k = 0
+        while len(push) < (4 if big else 8):
+            pose = {j: float(rng.uniform(-1.6, 1.6)) for j in m.joints}
+            side = ("right", "left")[k % 2]
+            k += 1
+            if m.group_clearance(pose)[side] >= 0.015:
+                continue
+            ci_ = len(push) % 2
+            q, i = push_arm_clear(m, pose, side, cfgs[ci_], lim)
+            push.append({"pose": _jd(pose), "side": side, "cfg": ci_, "q": _jd(q), "info": info(i)})
+        for t in range(6 if big else 14):
+            side = ("right", "left")[t % 2]
+            p = side[0]
+            pose = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
+            prev_d = {j: v + float(rng.normal(0.0, 0.35)) if j.startswith(p + "_") else v
+                      for j, v in pose.items()}
+            if t % 7 == 6:
+                prev_d = None  # no previous command
+            other = []
+            if t % 3 == 1:  # extra instances of the other arm (avoid_arms' path)
+                o = "l" if p == "r" else "r"
+                other = [{j: v + float(rng.normal(0.0, 0.2)) for j, v in pose.items() if j.startswith(o + "_")}
+                         for _ in range(2)]
+            report = t % 4 != 3
+            ci_ = t % 2 if t % 5 == 4 else 0
+            q, i = track_arm_clear(m, pose, side, prev_d, cfgs[ci_], lim, tuple(other), report=report)
+            track.append({"pose": _jd(pose), "side": side, "prev": None if prev_d is None else _jd(prev_d),
+                          "other": [_jd(o) for o in other], "report": report, "cfg": ci_,
+                          "q": _jd(q), "info": info(i)})
+
+        # avoid_arms sequences: mean-reverting walks of both arms' targets.
+        seqs = []
+        for si_ in range(2):
+            base = {j: 0.0 for j in m.joints}
+            for p in "rl":
+                base[f"{p}_elbow"] = 1.2
+                base[f"{p}_shoulder_pitch"] = -0.4
+            tgt = dict(base)
+            prev_d: dict = {}
+            frames = []
+            for t in range(12 if big else 30):
+                for j in m.joints:
+                    if j.endswith(SC_IK):
+                        tgt[j] = float(np.clip(base[j] + 0.85 * (tgt[j] - base[j]) + rng.normal(0.0, 0.3), *lim[j]))
+                targets = dict(tgt)
+                if t % 9 == 8:  # left arm absent this frame: only the right arm is avoided
+                    for j in SC_IK:
+                        targets.pop(f"l_{j}")
+                if t == 5:
+                    targets["torso_yaw"] = 0.0  # a joint outside the model passes through
+                out, stalled = avoid_arms(m, targets, prev_d, cfgs[si_ % 2 if t % 6 else 0], lim)
+                frames.append({"targets": _jd(targets), "prev": _jd(prev_d),
+                               "cfg": si_ % 2 if t % 6 else 0, "out": _jd(out), "stalled": dict(stalled)})
+                prev_d = {**prev_d, **out}
+            seqs.append(frames)
+        bad = {**base, "r_elbow": float("nan")}
+        out, stalled = avoid_arms(m, bad, {}, cfgs[0], lim)
+        seqs.append([{"targets": _jd(bad), "prev": {}, "cfg": 0, "out": _jd(out), "stalled": dict(stalled)}])
+
+        robots[robot] = {
+            "model_path": path, "model": _sc_model_summary(m), "fk": fk, "clearance": clear,
+            "gate": gate, "limits": {j: list(v) for j, v in sorted(lim.items())},
+            "avoid_cfg": [{"margin_m": c.margin_m, "max_iters": c.max_iters, "damping_m": c.damping_m,
+                           "max_step_rad": c.max_step_rad} for c in cfgs],
+            "push": push, "track": track, "avoid_arms": seqs,
+        }
+    return {"robots": robots, "safety": _gen_sc_safety()}
+
+
+def _gen_sc_safety() -> dict:
+    """Scripted SafetyLayer scenarios with the self-collision backstop on ubp
+    (injected clock, no watchdog thread). Ops as gen_safety plus ["start"].
+    Per step: sent poses, update() results, estopped / on_estop count, reset
+    results and status() (estop_reason, hold_latched, collision_held,
+    arm_refused)."""
+    from core.safety import SafetyConfig, SafetyLayer
+    from core.self_collision import CollisionModel, SelfCollisionGateConfig
+    from core.types import JointCommand
+
+    m = CollisionModel.load(ROOT / "models" / "collision" / "ubp.json")
+    rng = np.random.default_rng(57)
+    tol = 0.005
+    rik = [f"r_{j}" for j in SC_IK]
+    S = {j: 0.0 for j in m.joints}
+    S.update({"r_elbow": 0.6, "l_elbow": 0.6, "r_shoulder_pitch": 0.3, "l_shoulder_pitch": 0.3})
+    assert min(m.group_clearance(S).values()) > 0.02
+
+    def right_c(pose: dict) -> float:
+        return m.group_clearance(pose)["right"]
+
+    def path_min(a: dict, b: dict, n: int = 24) -> float:
+        return min(right_c({j: a[j] + (u / n) * (b[j] - a[j]) for j in a}) for u in range(n + 1))
+
+    T = None  # S -> T ends penetrating the right arm
+    while T is None:
+        cand = {**S, **{j: S[j] + float(rng.uniform(-1.6, 1.6)) for j in rik}}
+        if right_c(cand) < -0.03:
+            T = cand
+    A = B = None  # both clear, straight path between them penetrates
+    while A is None:
+        a = {**S, **{j: float(rng.uniform(-1.6, 1.6)) for j in rik}}
+        b = {**S, **{j: float(rng.uniform(-1.6, 1.6)) for j in rik}}
+        if right_c(a) > 0.03 and right_c(b) > 0.03 and min(m.group_clearance(b).values()) > 0.0 \
+                and path_min(a, b) < -0.04:
+            A, B = a, b
+    P = None  # penetrating start pose (C1a)
+    while P is None:
+        cand = {**S, **{j: float(rng.uniform(-1.6, 1.6)) for j in rik}}
+        if right_c(cand) < -0.03:
+            P = cand
+
+    class Hot:
+        def __init__(self) -> None:
+            self.held: set[str] = set()
+
+        def is_pressed(self, key: str) -> bool:
+            return key in self.held
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class Pub:
+        def __init__(self, pose: dict[str, float]) -> None:
+            self.sent: list[dict[str, float]] = []
+            self.estop_calls = 0
+            self.pose = pose
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def set_target(self, c: JointCommand) -> None:
+            self.sent.append(dict(c.positions))
+
+        def on_estop(self) -> None:
+            self.estop_calls += 1
+
+        def current_joint_state(self) -> dict[str, float]:
+            return dict(self.pose)
+
+    def run(name: str, cfg_d: dict, pose: dict | None, use_hotkey: bool, script: list) -> dict:
+        t = [0.0]
+        pub, hot = Pub(pose or {}), Hot()
+        gate = SelfCollisionGateConfig(robot="ubp", model_path="models/collision/ubp.json",
+                                       tolerance_m=tol, check_first_pose=cfg_d["check_first_pose"])
+        kw = {k: v for k, v in cfg_d.items() if k != "check_first_pose"}
+        s = SafetyLayer(publisher=pub, config=SafetyConfig(watchdog_thread=False, self_collision=gate, **kw),
+                        hotkey=hot if use_hotkey else None, clock=lambda: t[0])
+        steps = []
+        for ops in script:
+            t[0] += 0.05
+            n0 = len(pub.sent)
+            resets, tracked = [], []
+            for op in ops:
+                kind = op[0]
+                if kind == "press":
+                    hot.held.add(op[1])
+                elif kind == "release":
+                    hot.held.discard(op[1])
+                elif kind == "start":
+                    s.start()
+                elif kind == "update":
+                    tracked.append(bool(s.update(JointCommand(timestamp=t[0], positions=dict(op[1]),
+                                                              source_frame_ts=t[0]), mean_confidence=op[2])))
+                elif kind == "reset":
+                    resets.append(bool(s.reset_estop()))
+            st = s.status()
+            steps.append({
+                "t": t[0],
+                "ops": [list(op) if op[0] != "update" else ["update", _jd(op[1]), op[2]] for op in ops],
+                "sent": [_jd(p) for p in pub.sent[n0:]],
+                "tracked": tracked, "resets": resets,
+                "estopped": bool(st["estopped"]), "estop_calls": pub.estop_calls,
+                "estop_reason": st["estop_reason"], "hold_latched": st["hold_latched"],
+                "collision_held": list(st["collision_held"]), "arm_refused": st["arm_refused"],
+            })
+        return {"name": name, "config": cfg_d, "pose": None if pose is None else _jd(pose),
+                "hotkey": use_hotkey, "steps": steps}
+
+    base = {"confidence_threshold": 0.5, "loss_grace_period_s": 0.1, "ramp_to_safe_s": 0.6,
+            "watchdog_factor": 3, "cycle_dt_s": 0.05, "max_output_velocity_rad_s": 1.5,
+            "safe_pose": dict(S), "require_reference": False, "allow_without_deadman": True,
+            "ramp_blocked_estop_s": 0.3, "check_first_pose": True}
+    U = lambda p, c=1.0: ["update", p, c]  # noqa: E731
+    L_move = {**S, "l_shoulder_roll": 0.4, "l_elbow": 0.9}  # the left arm moves freely meanwhile
+    scen = []
+    # 1) The right arm driven into the body is held (left arm keeps moving), then backs out.
+    script = [[["start"], U(S)]] + [[U({**L_move, **{j: T[j] for j in rik}})] for _ in range(30)]
+    script += [[U(S)] for _ in range(25)]
+    scen.append(run("gate_hold_release", dict(base, ramp_blocked_estop_s=30.0), None, False, script))
+    # 2) C1a: the pose feedback at start penetrates -> refuse to arm, resets refused.
+    script = [[["press", "space"], ["start"], U(S)]] + [[U(S)] for _ in range(3)]
+    script += [[["release", "space"], ["reset"], U(S)], [["press", "space"], U(S)]]
+    scen.append(run("c1a_feedback_refused", dict(base, allow_without_deadman=False), P, True, script))
+    # 3) No feedback: the first pose that would be sent penetrates -> refused, nothing sent.
+    script = [[["start"], U(P)]] + [[U(S)] for _ in range(3)]
+    scen.append(run("first_pose_refused", base, None, False, script))
+    # 4) C1b: a tracked hold that persists latches the operator HOLD; release + press clears it.
+    script = [[["press", "space"], ["start"], U(S)]] + [[U({**S, **{j: T[j] for j in rik}})] for _ in range(24)]
+    script += [[["release", "space"], U(S)], [["press", "space"], U(S)]] + [[U(S)] for _ in range(4)]
+    scen.append(run("c1b_tracked_hold_latch", dict(base, allow_without_deadman=False), None, True, script))
+    # 5) D8 ramp from A to safe_pose B through the body: held, then E-stop.
+    script = [[["start"], U(A)]] + [[U(A)] for _ in range(3)] + [[U(A, 0.0)] for _ in range(30)]
+    scen.append(run("d8_ramp_blocked_estop", dict(base, safe_pose=dict(B)), None, False, script))
+    return {"scenarios": scen}
+
+
+# ---------------------------------------------------------------------------
 # Generation, manifest, --check
 # ---------------------------------------------------------------------------
 
@@ -1297,6 +1664,7 @@ def generate_all() -> dict:
         "assembler.json": gen_assembler(),
         "publisher.json": gen_publisher(),
         "safety.json": gen_safety(),
+        "self_collision.json": gen_self_collision(),
         # Needs `mujoco` (same version as the C++ MuJoCo SDK). Golden data is
         # committed, so a partial regeneration is an error, not a skip.
         "numik.json": gen_numik(),

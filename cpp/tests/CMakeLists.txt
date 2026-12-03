@@ -40,6 +40,7 @@ if(ITU_BUILD_APPS)
     test_ipc_faults.cpp
     test_fault_safety.cpp
     test_win32_hotkey.cpp
+    test_self_collision.cpp
   )
   target_link_libraries(itu_tests PRIVATE itu_app itu_ipc itu_ipc_source)
   # P4.2 owns cpp/tools/e2e/schedule_vectors.json; until it exists the test uses
@@ -99,6 +100,31 @@ if(ITU_BUILD_APPS)
                    --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl" --log-level WARNING)
   set_tests_properties(app.realtime_udp_allow_no_deadman PROPERTIES
     PASS_REGULAR_EXPRESSION "sim publishers only" TIMEOUT 30)
+  # Self-collision backstop is required for a non-sim publisher (Python
+  # build_safety_config): no model -> refused before start; a model of another
+  # robot -> SafetyLayer refuses it. Both exit 2 with the reason (loopback only).
+  add_test(NAME app.realtime_udp_no_collision_model
+           COMMAND itu_replay --realtime --publisher udp --udp-host 127.0.0.1 --udp-port 39917
+                   --duration 1 --config "${CMAKE_CURRENT_SOURCE_DIR}/configs/udp_no_collision_model.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl")
+  set_tests_properties(app.realtime_udp_no_collision_model PROPERTIES
+    PASS_REGULAR_EXPRESSION "error: self_collision.models has no collision model for robot 'ubp'"
+    TIMEOUT 30)
+  add_test(NAME app.realtime_udp_wrong_collision_model
+           COMMAND itu_replay --realtime --publisher udp --udp-host 127.0.0.1 --udp-port 39917
+                   --duration 1 --config "${CMAKE_CURRENT_SOURCE_DIR}/configs/udp_wrong_collision_model.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl")
+  set_tests_properties(app.realtime_udp_wrong_collision_model PROPERTIES
+    PASS_REGULAR_EXPRESSION "error: self-collision model .* is for robot 'upperbody_sim', not the publisher's 'ubp'"
+    TIMEOUT 30)
+  add_test(NAME app.lockstep_udp_no_collision_model
+           COMMAND itu_replay --lockstep --publisher-kind udp
+                   --config "${CMAKE_CURRENT_SOURCE_DIR}/configs/udp_no_collision_model.yaml"
+                   --replay "${_itu_repo}/tests/fixtures/arm_circle.jsonl"
+                   --out "${CMAKE_CURRENT_BINARY_DIR}/lockstep_udp_no_collision_model.jsonl")
+  set_tests_properties(app.lockstep_udp_no_collision_model PROPERTIES
+    PASS_REGULAR_EXPRESSION "error: self_collision.models has no collision model for robot 'ubp'"
+    TIMEOUT 30)
   add_test(NAME app.realtime_udp_needs_host
            COMMAND itu_replay --realtime --publisher udp
                    --config "${_itu_repo}/config/default.yaml"

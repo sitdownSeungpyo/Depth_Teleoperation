@@ -177,8 +177,8 @@ class FilterAndLimiter:
     ``limiter.limits`` is never output (dropped, warned once per joint;
     hw-safety re-review #8 F1): it would otherwise pass unclamped.
 
-    Capsule self-collision (FR-4.5) is left as :meth:`check_self_collision` — a no-op
-    here so the interface is stable when a real check lands.
+    Capsule self-collision (FR-4.5) is not handled here: core/self_collision.py
+    (avoidance before this filter in TeleopStep, backstop in SafetyLayer).
     """
 
     one_euro: OneEuroParams
@@ -235,10 +235,6 @@ class FilterAndLimiter:
             positions={j: v for j, (v, _t) in self._prev.items()},
             source_frame_ts=timestamp,
         )
-
-    def check_self_collision(self, _positions: dict[str, float]) -> bool:
-        # Capsule check — to be implemented when robot geometry is wired up.
-        return False
 
     def __call__(
         self, raw_positions: dict[str, float], timestamp: float, source_frame_ts: float

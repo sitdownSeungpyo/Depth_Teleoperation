@@ -26,6 +26,7 @@ from core.teleop_step import (
     TeleopStep,
     build_filter,
     build_safety_config,
+    check_publisher_model,
     cycle_dt_from_cfg,
 )
 from core.types import JointCommand
@@ -272,7 +273,9 @@ def _build_safety(
 ) -> tuple[SafetyLayer, PynputHotkey | None, str]:
     """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key)."""
     reset_key = str(cfg["safety"].get("reset_key", "r"))
-    safety_cfg = build_safety_config(cfg, loop_dt, with_hotkey, publisher_kind)
+    # main.py runs Mode A (TeleopStep's default): with mock, the self-collision
+    # backstop checks the Mode A kinematics model.
+    safety_cfg = build_safety_config(cfg, loop_dt, with_hotkey, publisher_kind, mode="analytic")
     if not with_hotkey:
         log.warning(
             "!!! DEADMAN DISABLED: running without a deadman switch "
@@ -285,6 +288,29 @@ def _build_safety(
     )
     safety = SafetyLayer(publisher=publisher, config=safety_cfg, hotkey=hotkey)
     return safety, hotkey, reset_key
+
+
+def _safety_status(safety: Any, step: Any = None) -> str:
+    """Suffix of the periodic status log line: what the safety layer is
+    blocking and why (SafetyLayer.status(); hw-safety round 2 C1c), and the
+    arms the self-collision avoidance keeps stalled (TeleopStep
+    .avoidance_stalled()). "" when nothing is blocked."""
+    get = getattr(safety, "status", None)
+    st = get() if callable(get) else {}
+    parts = []
+    if st.get("arm_refused"):
+        parts.append(f"ARM REFUSED: {st['arm_refused']}")
+    elif st.get("estopped"):
+        parts.append(f"E-STOP: {st.get('estop_reason') or '?'}")
+    if st.get("hold_latched"):
+        parts.append(f"HOLD: {st['hold_latched']}")
+    if st.get("collision_held"):
+        parts.append("self-collision held: " + ",".join(st["collision_held"]))
+    get_stalled = getattr(step, "avoidance_stalled", None)
+    stalled = get_stalled() if callable(get_stalled) else {}
+    if stalled:
+        parts.append("avoidance stalled: " + ", ".join(f"{a} ({k})" for a, k in sorted(stalled.items())))
+    return "".join(f" | {x}" for x in parts)
 
 
 def _poll_reset_key(safety: SafetyLayer, hotkey: Any, reset_key: str, was_pressed: bool) -> bool:
@@ -436,6 +462,9 @@ def run(
     p95_budget = float(main_cfg.get("latency_p95_budget_s", 0.1))
 
     if dxl_jog_scripted:
+        # Same robot check as the TeleopStep paths (Mode A kinematics = the
+        # publisher's robot), before the publisher touches the bus.
+        check_publisher_model(cfg, publisher_kind, "analytic")
         publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
         safety, hotkey, reset_key = _build_safety(
             cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
@@ -548,15 +577,17 @@ def run(
                 l_sr = cmd.positions.get("l_shoulder_roll", 0.0)
                 r_elb = cmd.positions.get("r_elbow", 0.0)
                 l_elb = cmd.positions.get("l_elbow", 0.0)
-                log.info(
+                status = _safety_status(safety, step)
+                (log.warning if status else log.info)(
                     "loop %.1f Hz p95 %.0fms | "
                     "SP r=%+.2f l=%+.2f Δ=%+.2f | "
                     "SR r=%+.2f l=%+.2f Δ=%+.2f | "
-                    "ELB r=%+.2f l=%+.2f Δ=%+.2f",
+                    "ELB r=%+.2f l=%+.2f Δ=%+.2f%s",
                     rate, p95 * 1000,
                     r_sp, l_sp, r_sp - l_sp,
                     r_sr, l_sr, r_sr - l_sr,
                     r_elb, l_elb, r_elb - l_elb,
+                    status,
                 )
     except Exception as exc:
         # Any unexpected control-loop failure must latch the E-stop (log + on_estop

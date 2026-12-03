@@ -73,6 +73,9 @@ class RobotModel final : public ArmIkSolver {
   // or model qpos0, then mj_forward. Mirrors TeleopStep._seed_ik (Mode N).
   void set_seed(const JointMap& seed) override;
 
+  // Every arm's IK joint limits, canonical names (ArmPositionIK lo / hi).
+  std::map<std::string, std::pair<double, double>> joint_limits() const override;
+
   std::map<std::string, std::pair<double, double>> link_lengths() const;
 
   // The arm's solver (last_status / last_iters diagnostics); nullptr if absent.

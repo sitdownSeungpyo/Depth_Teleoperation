@@ -40,6 +40,7 @@ for _p in (str(REPO_ROOT), str(REPO_ROOT / "cpp" / "tools" / "e2e")):
 import numpy as np  # noqa: E402
 
 from core.config import load_config  # noqa: E402
+from core.self_collision import CollisionModel  # noqa: E402
 from core.types import SkeletonFrame  # noqa: E402
 
 try:
@@ -92,6 +93,9 @@ class Scene:
 
         self._mj = mujoco
         self.rm = RobotModel(dict(robot_cfg))
+        # Self-collision model of the GT robot (core/self_collision.py), if any.
+        cm_path = REPO_ROOT / "models" / "collision" / f"{Path(str(robot_cfg['model_path'])).stem}.json"
+        self.collision = CollisionModel.load(cm_path) if cm_path.is_file() else None
         self.qadr: dict[str, int] = {}
         self.limits: dict[str, tuple[float, float]] = {}
         for arm in self.rm.arms.values():
@@ -260,12 +264,17 @@ def frames_pixel2d(cfg: dict[str, Any], cams: list[dict[str, np.ndarray]],
 # canonical range (core/retarget.py: upperbody_sim roll = arccos in [0, pi],
 # ubp roll = arcsin in [-pi/2, pi/2]) so GT joints are the unique answer.
 ROLL_RANGE = {"ubp": (0.3, 1.4), "upperbody_sim": (0.5, 2.3)}
+# A GT config must be a pose the robot can take: its self-collision clearance
+# (core/self_collision.py) at least this, above config/self_collision.yaml's
+# avoidance margin, so the avoidance never alters a GT pose.
+GT_MIN_CLEARANCE_M = 0.03
 
 
 def random_configs(scene: Scene, n: int, seed: int,
                    roll: tuple[float, float] = ROLL_RANGE["upperbody_sim"]) -> list[dict[str, float]]:
     """Random arm configs away from documented singularities: upper arm >= 25 deg
-    from vertical, elbow flex in [0.35, 2.2] rad, inside the joint limits, and no
+    from vertical, elbow flex in [0.35, 2.2] rad, inside the joint limits, no
+    self-collision of the robot (clearance >= GT_MIN_CLEARANCE_M), and no
     two keypoint discs overlapping in the image (no self-occlusion), all
     keypoints >= 20 px inside the image."""
     rng = np.random.default_rng(seed)
@@ -278,6 +287,8 @@ def random_configs(scene: Scene, n: int, seed: int,
             q[f"{p}_shoulder_yaw"] = float(rng.uniform(-1.2, 1.2))
             q[f"{p}_elbow"] = float(rng.uniform(0.35, 2.2))
         if not all(scene.limits[j][0] < v < scene.limits[j][1] for j, v in q.items()):
+            continue
+        if scene.collision is not None and scene.collision.min_clearance(q) < GT_MIN_CLEARANCE_M:
             continue
         kp = scene.fk(q)
         ok = True

@@ -30,8 +30,28 @@ const char* to_string(StopReason r) {
   return "?";
 }
 
-bool is_sim_publisher(const std::string& kind) {
-  return kind == "mock" || kind == "mujoco" || kind == "pybullet";
+std::string safety_status_suffix(const SafetyLayer::Status& st,
+                                 const std::map<std::string, std::string>& stalled) {
+  std::vector<std::string> parts;
+  if (st.arm_refused)
+    parts.push_back("ARM REFUSED: " + *st.arm_refused);
+  else if (st.estopped)
+    parts.push_back("E-STOP: " + (st.estop_reason && !st.estop_reason->empty() ? *st.estop_reason
+                                                                                : std::string("?")));
+  if (st.hold_latched && !st.hold_latched->empty()) parts.push_back("HOLD: " + *st.hold_latched);
+  if (!st.collision_held.empty()) {
+    std::string g;
+    for (const auto& x : st.collision_held) g += (g.empty() ? "" : ",") + x;
+    parts.push_back("self-collision held: " + g);
+  }
+  if (!stalled.empty()) {
+    std::string a;
+    for (const auto& [arm, kind] : stalled) a += (a.empty() ? "" : ", ") + arm + " (" + kind + ")";
+    parts.push_back("avoidance stalled: " + a);
+  }
+  std::string out;
+  for (const auto& p : parts) out += " | " + p;
+  return out;
 }
 
 std::optional<std::string> nonsim_hotkey_env_refusal(bool real_remote, bool real_conhost,
@@ -141,6 +161,16 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
   const double cycle_dt = cycle_dt_from_cfg(config_.cfg, loop_dt);
   const bool sim = is_sim_publisher(config_.publisher_kind);
   sim_ = sim;
+  if (const YAML::Node m = config_.cfg["main"]; m && m.IsMap()) {
+    if (const YAML::Node e = m["latency_log_every"]; e && !e.IsNull()) {
+      try {
+        log_every_ = e.as<int>();
+      } catch (const YAML::Exception&) {
+        throw std::invalid_argument("main.latency_log_every must be an integer");
+      }
+      if (log_every_ <= 0) throw std::invalid_argument("main.latency_log_every must be > 0");
+    }
+  }
   // Python parity (re-review #4 F9): neither override exists for a non-sim
   // publisher — a file or nothing never stands in for a human deadman there.
   if (!sim && (config_.allow_no_deadman || config_.allow_scripted_operator))
@@ -161,8 +191,11 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
                                     "(--hotkey win32); pass --allow-no-deadman to override "
                                     "(bench only)");
   }
+  // Mode A (app/main.py's mode="analytic"): with mock, the self-collision
+  // backstop checks the Mode A kinematics model. Non-sim publishers throw
+  // std::invalid_argument without a configured, matching, source-verified model.
   SafetyConfig scfg =
-      build_safety_config(config_.cfg, loop_dt, with_hotkey, config_.publisher_kind);
+      build_safety_config(config_.cfg, loop_dt, with_hotkey, config_.publisher_kind, "analytic");
   // Live mode: the watchdog runs on its own thread (§5.4). manual_step (tests):
   // the caller ticks it on its virtual clock.
   scfg.watchdog_thread = !config_.manual_step;
@@ -558,8 +591,15 @@ bool AppRunner::wakeup() {
   const StepResult res = pipeline_->on_frame(frame, now, g);
   ++frames_;
   if (res.stage == StepResult::Stage::Cmd) {
-    ++cmds_;
+    const std::uint64_t n = ++cmds_;
     safety_->watchdog_tick();  // app/main.py parity (after a forwarded command)
+    // app/main.py periodic loop line (every main.latency_log_every commands):
+    // what the safety layer blocks and why (C1c), at WARNING when anything is.
+    if (n % static_cast<std::uint64_t>(log_every_) == 0) {
+      const std::string status =
+          safety_status_suffix(safety_->status(), pipeline_->avoidance_stalled());
+      if (!status.empty()) log_message(LogLevel::Warn, "safety status" + status);
+    }
   }
   if (hooks_.after_frame) hooks_.after_frame(res);
   return true;

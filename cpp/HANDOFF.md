@@ -47,6 +47,42 @@ Done + verified (**ctest 172/172 green** after P4.4, NUMIK + MuJoCo build, VS202
 
 Tolerances: 1e-9 for closed-form modules, 1e-6 for numik (iterative DLS).
 
+Self-collision (`core/self_collision.py` -> `include/itu/self_collision.hpp`,
+`src/self_collision.cpp`; SafetyLayer backstop + C1a/C1b/D8 escalation in
+`safety.cpp`; avoidance + stall HOLD in `control_pipeline.cpp`; config builders
+`self_collision_gate_config` / `build_avoidance` / `command_model_name`).
+Golden `self_collision.json` (ubp, upperbody_sim, g1_upperbody): model / FK /
+clearance / pair_state / gate_check / SafetyLayer scenarios at 1e-12;
+push / track / avoid_arms outputs at 1e-6 with `evaluations` +-4 — the push
+step solves a nearly singular system (1e-9 regularisation): numpy itself
+moves by up to 2.3e-3 when `solve(A, b)` is swapped for `inv(A) @ b`
+(see test_self_collision.cpp). Relative model paths resolve against the repo
+root (`ITU_REPO_ROOT`, as Python's `resolve_model_path`). Non-sim publishers
+refuse to start without a listed, robot-matching, sha-verified model, a gate
+tolerance <= 0.02 m and `self_collision.avoidance.enabled: true`.
+
+Self-collision cost per frame, **HOST numbers only** (dev PC, Release, 300
+frames, `itu_bench_pipeline --self-collision ROBOT [--stress] [--max-iters N]`;
+avoid = avoid_arms, gate = gate_check tol 0.005; µs p50 / p99 / max). The
+target PC is still to be measured — do not take these as the robot budget.
+
+| robot | case | avoid p50/p99/max | gate p50/p99/max | allocs/frame mean (max) |
+|---|---|---|---|---|
+| ubp | walk, max_iters 6 | 152 / 410 / 475 | 41 / 74 / 174 | 2388 (5662) |
+| ubp | both arms deep, max_iters 6 | 99 / 370 / 555 | 46 / 87 / 105 | 1986 (4989) |
+| ubp | both arms deep, max_iters 50 | 94 / 1905 / 2526 | 40 / 100 / 127 | 4575 (19573) |
+| g1_upperbody | walk, max_iters 6 | 4671 / 8013 / 9296 | 1446 / 3475 / 3606 | 6407 (8771) |
+| g1_upperbody | both arms deep, max_iters 6 | 3008 / 5715 / 9093 | 1833 / 4199 / 4243 | 5270 (7894) |
+| g1_upperbody | both arms deep, max_iters 50 | 17954 / 37840 / 41450 | 338 / 2487 / 3660 | 27155 (42795) |
+
+G1 with max_iters 50 in deep two-arm contact exceeds a 33 ms (30 fps) cycle
+at p99 on this host (shipped config: max_iters 6). Heap allocations per
+frame come from the per-evaluation results (frames copy, clearance / closest
+point vectors, memo nodes) and JointMap copies; the large per-evaluation
+scratch buffers (sphere distances, midpoints, endpoints) are reused
+(result-identical, ~4 % fewer allocations); removing the rest needs a
+non-allocating evaluation layout (not done).
+
 Golden coverage (`cpp/tests/golden/data/*.json`, ~0.54 MB total): mathutil,
 aligner, retarget (incl. hand keypoints -> wrist yaw/pitch, degenerate hand
 exits, a failing arm, rest offsets), calibration (CalibrationCollector eviction +

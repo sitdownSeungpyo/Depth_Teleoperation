@@ -164,9 +164,15 @@ struct AppHooks {
   std::function<void(const OperatorEvent&)> after_event;
 };
 
-// Sim publishers (mock, mujoco, pybullet): the implicit no-deadman default is
-// allowed for them only. Same set as build_safety_config's require_reference.
-bool is_sim_publisher(const std::string& kind);
+// is_sim_publisher (control_pipeline.hpp): the implicit no-deadman default is
+// allowed for sim publishers only.
+
+// Status suffix of the periodic loop log line (app/main.py _safety_status):
+// " | ARM REFUSED: r" or " | E-STOP: r", " | HOLD: r", " | self-collision
+// held: right,left", " | avoidance stalled: left (target clear), ..."; "" when
+// nothing is blocked.
+std::string safety_status_suffix(const SafetyLayer::Status& status,
+                                 const std::map<std::string, std::string>& avoidance_stalled);
 
 // Non-sim Win32 hotkey environment gate: the refusal reason, or nullopt when
 // accepted. Refused when the real check or the (optional) hook refuses:
@@ -270,6 +276,7 @@ class AppRunner {
   std::atomic<std::uint64_t> wakeups_{0}, frames_{0}, cmds_{0}, events_{0}, timeouts_{0},
       rejected_{0};
   bool sim_ = false;                  // is_sim_publisher(publisher_kind)
+  int log_every_ = 30;                // main.latency_log_every (status line cadence)
   bool scripted_operator_ok_ = false; // sim_ || allow_scripted_operator
   bool rejected_warned_ = false;      // control thread only
   std::uint64_t seen_session_ = 0;    // control thread only: last session_id() seen

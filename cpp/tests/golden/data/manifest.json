@@ -59,6 +59,10 @@
     "safety.json": {
       "sha256": "59de15426804b9f2ea4bb75ab20d149df47d129ed6b6204aa581bce520496332",
       "bytes": 29653
+    },
+    "self_collision.json": {
+      "sha256": "874e7200ea1921096b0f3d7ac5d228c7bf9f52fd0558e1a7af4376d6863103a5",
+      "bytes": 1588552
     }
   }
 }

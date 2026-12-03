@@ -1,0 +1,21 @@
+# Evaluation config for the Unitree G1 sim profile: config/g1.yaml + the tracker /
+# publisher overrides of eval.yaml (MediaPipe world landmarks on CPU, mock publisher).
+# Mode N only (--mode numik): there is no Mode A kinematics table for G1, so
+# eval.yaml's Mode A overrides (output_gain 1.0, zero rest_offsets) are not
+# repeated here and --mode analytic/both evaluates the ubp / upperbody_sim tables
+# with production gains, not G1 (Mode N commands do not use retarget.*).
+#
+#   python tools/eval_video/run_eval.py --config tools/eval_video/eval_g1.yaml \
+#       --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT/wt_sofie
+include:
+  - ../../config/g1.yaml
+
+tracker:
+  realsense:
+    body_backend: mediapipe       # --backend overrides
+    use_world_landmarks: true     # MediaPipe -> world3d_hip (sidecar kind)
+    rtmpose_device: cpu           # no CUDA assumed
+    hmr2_device: cpu
+
+publisher:
+  type: mock

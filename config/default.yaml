@@ -1,3 +1,8 @@
+# Arm self-collision (capsule model, IK avoidance, SafetyLayer backstop; required for
+# hardware publishers): config/self_collision.yaml.
+include:
+  - self_collision.yaml
+
 tracker:
   type: realsense          # or: mock
   realsense:

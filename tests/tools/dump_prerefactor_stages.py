@@ -51,6 +51,7 @@ from core.retarget import (  # noqa: E402
     retarget_full_upper_body,
 )
 from core.safety import SafetyConfig, SafetyLayer  # noqa: E402
+from core.teleop_step import self_collision_gate_config  # noqa: E402  (POST-FREEZE)
 from core.types import JointCommand, SkeletonFrame  # noqa: E402
 from tracker.mock_tracker import _frame_from_dict  # noqa: E402
 
@@ -140,6 +141,8 @@ def _build_safety_config(
             str(j): (float(lo), float(hi))
             for j, (lo, hi) in cfg["filter"]["mechanical_limits"].items()
         },
+        # POST-FREEZE (self-collision backstop, required for non-sim publishers).
+        self_collision=self_collision_gate_config(cfg, publisher_kind),
     )
     return safety_cfg
 

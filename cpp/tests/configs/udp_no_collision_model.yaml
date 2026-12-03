@@ -1,0 +1,6 @@
+# ctest app.*_udp_no_collision_model: default.yaml without a self-collision model
+# for ubp. A non-sim publisher must refuse to start (self_collision_gate_config).
+include: ../../../config/default.yaml
+self_collision:
+  models:
+    ubp: null
