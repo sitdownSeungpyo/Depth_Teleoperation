@@ -1,67 +1,157 @@
-# imitation_upper — RealSense D435i upper-body teleoperation controller
+<div align="center">
 
-Captures the operator's upper-body pose with an Intel RealSense D435i +
-MediaPipe Pose / Hand and maps it in real time to the joint angles of a 14-DOF
-humanoid robot (UBP). It started from the analytical IK in Yi et al.
-(Humanoids 2012) and adds the following:
+# Depth Teleoperation
 
-- **Gravity-aligned aligner** — a torso frame that is invariant to the
-  operator's torso tilt.
-- **Decoupled shoulder pitch ↔ elbow** — a law-of-cosines elbow plus an
-  atan2-based shoulder pitch, so MediaPipe elbow noise does not propagate into
-  `sh_pitch`.
-- **Auto rest-pose calibration** — runs the retargeter over the calibration
-  frames and captures the per-joint circular mean as `rest_offsets`. The
-  operator's anatomical asymmetry is mapped onto the robot zero automatically.
-- **MediaPipe Hand keypoints → sh_yaw / w_yaw / w_pitch** — estimates 4 DOF that
-  are unobservable from pose alone, using the finger-MCP positions of the 21
-  hand landmarks (gravity-referenced axes, ±π wrap-aware).
-- **4 publishers (sim + real robot)** — PyBullet (URDF), MuJoCo (MJCF),
-  Dynamixel (UART/RS485 direct), and a Mock JSONL logger.
-- **Safety layer** — dead-man hotkey, E-stop, watchdog, ramp-to-safe-pose.
+**Camera-based upper-body teleoperation for humanoid arms, with arm self-collision handling built into the control path.**
 
-Platform: Windows 11 + Python 3.11, MediaPipe Tasks API, OpenCV, PyRealSense2.
+RealSense D435i &rarr; pose estimation &rarr; analytic / numerical IK &rarr; self-collision avoidance &rarr; safety layer &rarr; robot (sim or Dynamixel)
 
-## Directory layout
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4?logo=windows&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20%20(MSVC)-00599C?logo=cplusplus&logoColor=white)
+![MuJoCo 3.9](https://img.shields.io/badge/MuJoCo-3.9.0-orange)
+![License](https://img.shields.io/badge/license-TBD-lightgrey)
 
+<br>
+
+<img src="docs/assets/teaser_g1_selfcol.gif" alt="Operator video, Unitree G1 simulation without and with self-collision avoidance" width="720">
+
+<sub>
+Left: the operator. Middle: simulated Unitree G1 upper body driven by numerical IK only (the hands pass through each other).
+Right: same input with self-collision avoidance (this repo). Offline replay, simulation only.<br>
+Clip: "WIKITONGUES: Sofie signing Dutch Sign Language" by Wikitongues / Guillem Belmar,
+<a href="https://commons.wikimedia.org/wiki/File:WIKITONGUES-_Sofie_signing_Dutch_Sign_Language.webm">Wikimedia Commons</a>,
+licensed <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.
+This GIF is a derivative (cropped, resized, with overlays added) and is shared under the same license.
+</sub>
+
+</div>
+
+---
+
+## Overview
+
+This project maps an operator's upper-body motion, captured by a single Intel RealSense D435i, to joint angles of a
+14-DOF upper-body humanoid ("ubp", Dynamixel servos) in real time. The same pipeline also drives simulated robots in
+MuJoCo, including a Unitree G1 upper body.
+
+It started from the analytic IK of Yi et al. (Humanoids 2012) and has grown into a pipeline where the safety
+properties are first-class: joint limits, slew and acceleration limits, deadman / E-stop / HOLD logic, source-loss
+handling, and (most recently) arm self-collision avoidance with a per-pair backstop in the safety layer.
+
+**There is no reinforcement learning here.** Joint angles come from analytic or numerical IK. The only learned models
+are the pose estimators (RTMPose, MediaPipe, and the optional HMR2 / HaMeR backends).
+
+A C++ port of the control path lives in [`cpp/`](cpp/) and is checked against the Python reference with golden
+tests and end-to-end parity runs.
+
+> **Status in one sentence:** everything below is verified on the host PC (unit tests, golden parity, offline replay of
+> public videos). **Nothing in this repository has been verified on the real robot yet**, and the ubp
+> shoulder-housing and elbow-stop geometry in the collision model are placeholders. See [Status](#status).
+
+## Highlights
+
+- **Two IK modes.** Mode A: closed-form analytic IK for the ubp (Yi 2012 law-of-cosines elbow, decoupled atan2
+  shoulder pitch, gravity-aligned torso frame, hand-based shoulder-yaw / wrist angles, automatic rest-pose
+  calibration). Mode N: damped-least-squares numerical IK on any MuJoCo model (`core/numik.py`), used for the
+  simulated robots.
+- **Arm self-collision handling (Python and C++).** Capsule collision models exported from the robot model (every
+  mesh vertex covered), avoidance after IK (right arm, then left arm, with a path check), a per-pair backstop in the
+  `SafetyLayer`, refusal to start from a colliding pose, HOLD / E-stop escalation, and hardware publishers that
+  refuse to start without a verified collision model.
+- **Safety-first command path.** Deadman and E-stop, operator HOLD after tracking loss, source-loss ramp to a safe
+  pose, output slew and acceleration limits, mechanical joint-limit clamping, fail-closed defaults for any
+  non-simulator publisher.
+- **Pluggable perception.** RTMPose 2D + RealSense depth lift (default), MediaPipe Pose, or HMR2 (4D-Humans) for the
+  body; MediaPipe Hand or HaMeR for the hands. Operator lock (a bystander cannot take over), left/right swap guard,
+  IMU gravity alignment.
+- **Publishers.** Mock JSONL logger, UDP, PyBullet, MuJoCo, Dynamixel (UART / RS485).
+- **Offline evaluation harness.** Run the whole pipeline on public videos or RGB-D sequences with fixed, documented
+  PASS / FAIL criteria ([`tools/eval_video/`](tools/eval_video/)).
+- **C++ port with parity checks.** Golden data generated from the Python code; C++ must match to 1e-12 (closed form)
+  and 1e-6 (iterative) tolerances.
+
+## Pipeline
+
+```mermaid
+flowchart LR
+    CAM["RealSense D435i<br/>color + depth (+ IMU)"] --> POSE["Pose estimation<br/>RTMPose / MediaPipe / HMR2<br/>hands: MediaPipe / HaMeR"]
+    POSE --> LIFT["Depth lift (RTMPose path)<br/>+ aligner (gravity-aligned torso frame)"]
+    LIFT --> RT{"Retarget"}
+    RT -->|"Mode A"| IKA["Analytic IK<br/>core/retarget.py"]
+    RT -->|"Mode N"| IKN["Numerical IK (MuJoCo DLS)<br/>core/numik.py"]
+    IKA --> SC["Self-collision avoidance<br/>core/self_collision.py"]
+    IKN --> SC
+    SC --> FLT["Filter<br/>One Euro + joint limits + velocity clamp"]
+    FLT --> SAFE["SafetyLayer core/safety.py<br/>limits, slew, self-collision backstop,<br/>deadman / E-stop / HOLD"]
+    SAFE --> PUB["Publisher<br/>mock / MuJoCo / PyBullet / UDP / Dynamixel"]
 ```
-imitation_upper/
-├── config/
-│   ├── ubp.yaml             # UBP 14-DOF robot (main operating config)
-│   ├── default.yaml         # generic mock/replay
-│   └── loose_visibility.yaml
-├── models/
-│   ├── ubp.urdf / .xml / .xacro     # robot model (URDF / MJCF / xacro)
-│   └── (pose|hand)_landmarker_*.task  # fetched by the download script (gitignored)
-├── core/
-│   ├── types.py             # SkeletonFrame, JointCommand, KEYPOINT_NAMES
-│   ├── aligner.py           # torso basis, gravity-aligned option
-│   ├── retarget.py          # Yi 2012 IK + hand-based sh_yaw/w_yaw/w_pitch + auto calibration
-│   ├── filter.py            # One Euro + joint limit / velocity clamp
-│   └── safety.py            # deadman, E-stop, watchdog, ramp-to-safe
-├── tracker/
-│   ├── mock_tracker.py      # JSONL replay
-│   └── realsense_tracker.py # D435i + MediaPipe Pose + Hand
-├── publisher/
-│   ├── mock_publisher.py    # JSONL logging
-│   ├── udp_publisher.py     # UDP to an external robot
-│   ├── pybullet_publisher.py
-│   ├── mujoco_publisher.py
-│   └── dynamixel_publisher.py
-├── app/
-│   ├── main.py              # main entrypoint
-│   ├── debug_retarget.py    # bypasses filter/safety/publisher, prints raw angles
-│   ├── tune_filter.py       # One Euro parameter sweep
-│   ├── record.py / replay.py
-│   └── check_camera.py / viz_*.py / test_sim_*.py
-├── scripts/
-│   ├── setup_env.ps1
-│   ├── run.ps1
-│   └── download_mediapipe_model.ps1
-└── tests/                   # 52 unit + e2e mock tests
-```
 
-## Setup (Windows / PowerShell)
+Stage order follows `core/teleop_step.py` (`TeleopStep`): align &rarr; retarget (Mode A also applies
+`retarget.output_gain`) or numerical IK &rarr; non-finite check &rarr; self-collision avoidance &rarr; filter &rarr;
+`SafetyLayer.update`. Depth lift and pose estimation live in `tracker/`. `app/main.py` runs Mode A;
+`app/sim_teleop.py` runs Mode N (default) or Mode A in MuJoCo with a camera skeleton window.
+
+## Results
+
+All numbers below are **offline replay on host, simulation only**. Two public sign-language clips are replayed
+through `TeleopStep` + `SafetyLayer` (`wt_sofie`: Dutch Sign Language, Wikitongues / Guillem Belmar, CC BY-SA 4.0;
+`nsl_anthem`: Nigerian national anthem in Nigerian Sign Language, Sayvhior, CC BY-SA 4.0; sources in
+[`tools/eval_video/clips.json`](tools/eval_video/clips.json)). Command-frame counts per clip and the evidence
+behind each configured value are in the header of [`config/self_collision.yaml`](config/self_collision.yaml).
+
+### Self-collision avoidance
+
+| Robot / mode | Metric | Without avoidance (wt_sofie / nsl_anthem) | With avoidance |
+|---|---|---|---|
+| ubp, Mode A | sent poses penetrating (capsule level) | 6.0 % / 8.8 % | 0 % / 0 % |
+| Unitree G1 sim, Mode N | sent poses penetrating (mesh level) | 72.3 % / 41.1 % | 0 % / 0 % |
+| Unitree G1 sim, Mode N | SafetyLayer backstop holds (frames) | n/a | 0 % / 0.1 % |
+
+Honest notes:
+
+- **Tracking fidelity is traded for non-penetration on G1.** Forearm-direction error versus the operator reaches a
+  maximum of 37 deg (wt_sofie) and 67 deg (nsl_anthem), up from 22 deg / 34 deg without avoidance; the acceptance
+  threshold is 30 deg, so both clips currently fail that criterion with avoidance on. The nsl_anthem peak is
+  a pose where the operator's own pose would put the G1's hand inside its torso, so the robot cannot follow it.
+- The ubp result protects only what the collision model contains. The ubp shoulder housing is a 35 mm
+  **placeholder** sphere, so hand-on-shoulder contact with the real housing is **not** protected until it is
+  measured and the model is re-exported (see [`config/self_collision.yaml`](config/self_collision.yaml)).
+- Not checked by the model: forearm folding onto its own upper arm, hand against its own forearm (adjacent bodies),
+  and on G1 the hand / wrist links against each other and shoulder links on the torso.
+- Two clips is a small sample; this is an existence check, not a benchmark.
+
+### Compute cost (host PC only, per-frame avoidance + gate, mean)
+
+| Robot | C++ | Python |
+|---|---|---|
+| ubp | 0.19 ms | 6.8 ms |
+| Unitree G1 (mesh-derived capsules) | 6.2 ms | 36 ms |
+
+Measured on a development PC, not on the target machine.
+
+## Status
+
+| Area | Status | Evidence / caveat |
+|---|---|---|
+| Python unit + e2e tests | ✅ host-verified | `pytest`: 793 passed |
+| C++ unit + golden + e2e tests | ✅ host-verified | `ctest`: 407 passed |
+| Python &harr; C++ parity | ✅ host-verified | golden checks at 1e-12 (avoidance outputs 1e-6) |
+| Self-collision avoidance + backstop | ✅ host-verified (offline replay, sim) | two public clips, see [Results](#results) |
+| Public-video evaluation harness | ✅ host-verified | [`tools/eval_video/CRITERIA.md`](tools/eval_video/CRITERIA.md) |
+| Real robot (ubp + Dynamixel) | ⚠️ **not verified** | shoulder-housing and elbow-stop geometry are placeholders |
+| Live RealSense input | ⚠️ not verified in this work session | RGB-D recording tool exists, see `tools/eval_video/capture_realsense.py` |
+| HMR2 / HaMeR GPU backends | ⚠️ not verified in this work session | install scripts exist; speed numbers below are from earlier notes |
+| Win32 deadman / hotkey tests that need a real console | ⚠️ not verified in this work session | |
+| C++ live device layer (RealSense / Dynamixel SDK driver) | ⚠️ see [`cpp/HANDOFF.md`](cpp/HANDOFF.md) | the C++ port is verified by replay and golden parity, not on hardware |
+
+A software E-stop is **not** a safety function. A hardware E-stop / STO is required for any real-robot run.
+
+## Installation
+
+Platform: **Windows 11, Python 3.11 (64-bit)**. Core dependencies: `pyrealsense2`, `mediapipe`, `opencv-python`,
+`numpy`, `scipy`, `pyyaml`, `pynput` (deadman hotkey), `pybullet`, `dynamixel-sdk`; `mujoco` for the MuJoCo publisher
+and numerical IK; dev tools `pytest`, `ruff`, `mypy` (see [`pyproject.toml`](pyproject.toml)).
 
 ```powershell
 # 1. Install RealSense SDK 2.0 + Python 3.11 (64-bit) first
@@ -70,30 +160,31 @@ imitation_upper/
 
 # 2. Download the MediaPipe models (~14 MB pose + 7.5 MB hand)
 .\scripts\download_mediapipe_model.ps1 heavy     # pose_landmarker_heavy.task
-# Download the hand model separately from the README URL:
+# Download the hand model separately:
 #   https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
-#   → models/hand_landmarker.task
-
-# 3. Test
-pytest -q                                        # 52 passing
+#   -> models/hand_landmarker.task
 ```
 
-### (Optional) HMR2 (4D-Humans) body backend — robust to upper-body occlusion
+The default body backend in `config/tracker.yaml` is `rtmpose` (RTMPose 2D keypoints lifted with RealSense depth;
+`scripts/install_rtmpose.ps1`, extra `rtmpose`: `rtmlib`, `onnxruntime-gpu`). Switch backends by editing
+`tracker.realsense.body_backend` (`rtmpose` | `mediapipe` | `hmr2`) and `hand_backend` (`mediapipe` | `hamer`).
 
-The default MediaPipe Pose jitters its keypoints when an arm crosses in front of
-the torso. Swapping in **HMR2.0** (Berkeley CVPR 2023, ViT-Huge + SMPL prior)
-lets the SMPL kinematic prior fill in even the occluded joints naturally. GPU
-required (RTX 4070 8 GB recommended, ~50 ms/frame). About 5x slower than
-MediaPipe in exchange for much higher stability under occlusion.
+<details>
+<summary><b>Optional: HMR2 (4D-Humans) body backend</b> (robust to upper-body occlusion, GPU)</summary>
+
+The MediaPipe Pose backend jitters its keypoints when an arm crosses in front of the torso. Swapping in
+**HMR2.0** (4D-Humans, ViT-Huge + SMPL prior) lets the SMPL kinematic prior fill in occluded joints. A GPU is
+required (the earlier notes recommend an RTX 4070 8 GB and quote about 50 ms/frame, about 5x slower than MediaPipe;
+these figures were not re-measured here).
 
 ```powershell
 .\scripts\install_hmr2.ps1
-# step 1: verify shared deps (shared with install_hamer.ps1 — torch, chumpy, smplx ...)
+# step 1: verify shared deps (shared with install_hamer.ps1 - torch, chumpy, smplx ...)
 # step 2: clone 4D-Humans + patch (renderer optional) + pip install --no-deps -e .
-#         (skip detectron2 — use the MediaPipe Pose bbox to bypass ViTDet)
+#         (skip detectron2 - use the MediaPipe Pose bbox to bypass ViTDet)
 # step 3: auto-download the HMR2 checkpoint ~670 MB (~/.cache/4DHumans)
 # step 4: import sanity check
-# step 5: SMPL_NEUTRAL.pkl notice (MANUAL — license)
+# step 5: SMPL_NEUTRAL.pkl notice (MANUAL - license)
 ```
 
 SMPL download (manual, license):
@@ -107,21 +198,22 @@ Enable:
 # config/ubp.yaml
 tracker:
   realsense:
-    body_backend: hmr2        # mediapipe → hmr2
+    body_backend: hmr2        # rtmpose -> hmr2
     hmr2_device: cuda
 ```
 
-> install_hamer.ps1 and install_hmr2.ps1 share the same PyTorch/chumpy/smplx
-> install. Even if you only use one of them, the dependency setup is identical.
+`install_hamer.ps1` and `install_hmr2.ps1` share the same PyTorch / chumpy / smplx install, so the dependency setup is
+identical even if you only use one of them.
 
-### (Optional) HaMeR backend setup — much higher hand accuracy
+</details>
 
-Setting `tracker.realsense.hand_backend` in `config/ubp.yaml` to `hamer` uses
-HaMeR (Berkeley CVPR 2024, ViT-Huge + MANO) instead of MediaPipe Hand.
-Detection rate ~100 %, with a large reduction in w_yaw/w_pitch jitter. GPU
-required (RTX 4070 8 GB recommended, ~30 ms/hand). Latency is ~2x MediaPipe.
+<details>
+<summary><b>Optional: HaMeR hand backend</b> (higher hand accuracy, GPU)</summary>
 
-Total disk: ~13 GB (weights 5.7 GB tarball + extraction + torch). Time: ~15 min.
+Setting `tracker.realsense.hand_backend` to `hamer` uses HaMeR (ViT-Huge + MANO) instead of MediaPipe Hand.
+The earlier notes report a detection rate near 100 % and a large reduction in w_yaw / w_pitch jitter, at about 2x
+MediaPipe's latency (RTX 4070 8 GB, ~30 ms/hand); not re-measured here. Disk: ~13 GB (weights 5.7 GB tarball +
+extraction + torch). Time: ~15 min.
 
 ```powershell
 .\scripts\install_hamer.ps1
@@ -129,17 +221,17 @@ Total disk: ~13 GB (weights 5.7 GB tarball + extraction + torch). Time: ~15 min.
 # step 2: deps (gdown, pyrender, pytorch-lightning, scikit-image, yacs, timm, einops,
 #               chumpy --no-build-isolation, smplx==0.1.28)
 # step 3: clone HaMeR + patch (renderer optional) + pip install --no-deps -e .
-#         (skip detectron2 — make the bbox from the MediaPipe Pose wrist coords)
+#         (skip detectron2 - make the bbox from the MediaPipe Pose wrist coords)
 # step 4: HaMeR pretrained weights (~5.7 GB via UT Austin direct link)
 # step 5: import sanity check
 # step 6: MANO download notice (MANUAL)
 ```
 
-The script is idempotent — already-installed steps are skipped automatically.
+The script is idempotent: already-installed steps are skipped.
 
 MANO download (manual, license):
 1. Register at https://mano.is.tue.mpg.de/ (free, non-commercial only)
-2. "Models & Code" → download `MANO_v1_2.zip`
+2. "Models & Code" -> download `MANO_v1_2.zip`
 3. Place only `MANO_RIGHT.pkl` under `third_party/hamer/_DATA/data/mano/`
    (HaMeR mirrors the left hand from the right, so only RIGHT is needed)
 
@@ -148,83 +240,24 @@ Enable:
 # config/ubp.yaml
 tracker:
   realsense:
-    hand_backend: hamer       # mediapipe → hamer
+    hand_backend: hamer       # mediapipe -> hamer
     hamer_device: cuda
 ```
 
-> **Note**: some HaMeR imports break on Windows — pyrender's OpenGL.EGL
-> (Linux-only) + detectron2 C++ build. install_hamer.ps1 works around this
-> automatically: (a) wraps the renderer imports in `hamer/utils/__init__.py` in
-> try/except (in-place patch), (b) installs HaMeR with `--no-deps` plus only the
-> needed deps. The patch is applied only inside `third_party/hamer/` (gitignored).
+> Some HaMeR imports break on Windows (pyrender's OpenGL.EGL is Linux-only; detectron2 needs a C++ build).
+> `install_hamer.ps1` works around this: it wraps the renderer imports in `hamer/utils/__init__.py` in try/except
+> (in-place patch) and installs HaMeR with `--no-deps` plus only the needed deps. The patch is applied only inside
+> `third_party/hamer/` (gitignored).
 
-## Running
+</details>
 
-`app/main.py` enforces a deadman rule: hardware publishers (`dynamixel`, `udp`)
-must pass `--deadman` with no override, while simulator publishers (`mock`,
-`mujoco`, `pybullet`) need either `--deadman` or the explicit
+## Quick start
+
+`app/main.py` enforces a deadman rule: hardware publishers (`dynamixel`, `udp`) must pass `--deadman` with no
+override, while simulator publishers (`mock`, `mujoco`, `pybullet`) need either `--deadman` or the explicit
 `--allow-no-deadman`.
 
-### Simulation (MuJoCo, recommended)
-
-```powershell
-.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher mujoco --allow-no-deadman
-```
-
-Calibration instructions are printed to the console (drop both arms naturally,
-relax the shoulders, hold ~0.5 s). After calibration the operator's motion is
-mapped onto the sim robot.
-
-### Raw-angle debug (bypass filter / publisher)
-
-```powershell
-python -m app.debug_retarget --config .\config\ubp.yaml --duration 30
-```
-
-Console columns: `r_elb` `l_elb` | `r_sp` `r_sr` | `r_shy` `r_wy` `r_wp` |
-confidence + whether the hand was detected.
-
-### Real robot (Dynamixel)
-
-```powershell
-.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher dynamixel --deadman
-```
-
-`--deadman`: commands flow only while `space` is held; `esc` triggers E-stop.
-
-- **Bench validation:** the Dynamixel publisher refuses teleop until
-  `joint_directions.validated` is `true` in `config/publisher.yaml`. Until then,
-  check each joint's direction in jog mode: `--dxl-jog JOINT` moves only `JOINT`
-  (within ±0.2 rad, at most 0.3 rad/s), and `--dxl-jog-scripted` (used with
-  `--dxl-jog`) drives `JOINT` with a fixed sine instead of the tracked pose.
-- **Bench checklist:** follow the jog-phase bench checklist in `cpp/HANDOFF.md`
-  ("Bench checklist additions") before any teleop run.
-- **First teleop on the bench: low-speed profile.** Use
-  `--config .\config\bench_first_teleop.yaml` instead of `ubp.yaml`. It includes
-  `ubp.yaml` and overrides only `safety.max_output_velocity_rad_s` (3.0 → 1.0 rad/s),
-  `safety.ramp_to_safe_s` (1.5 → 2.0 s; grace + ramp stays below
-  `safety.source_estop_s`) and the servo backstop `publisher.dynamixel.profile_velocity`
-  (150 → 50, about 1.2 rad/s). Move to `ubp.yaml` only after the bench run went well.
-- **Dynamixel Wizard pre-check (every servo, torque off):** Operating Mode =
-  Position Control (3); Drive Mode bit 0 (Reverse) matches
-  `joint_directions.joints.<joint>.servo_reverse` (default `false`) and bit 2 = 0
-  (velocity-based profile, not time-based); U2D2 / USB-serial latency timer = 1 ms.
-  The publisher reads Operating Mode, Drive Mode and Hardware Error Status at start
-  and refuses to enable torque on a mismatch. In teleop mode it also refuses if a
-  joint's present position is outside its `joint_directions` range — move the joint
-  into range by hand first.
-- **Operator HOLD:** the robot does not follow the operator until the deadman has
-  been released and pressed again after (a) the first operator acquisition at
-  startup, (b) an operator re-acquisition, or (c) a tracking / source loss of at
-  least `safety.hold_after_loss_s` (0.5 s). The HOLD latches and is cleared only
-  by that deadman release → press. The HOLD does not block the D8 source-loss rule:
-  during a loss the robot still ramps toward `safety.safe_pose`, and E-stops after
-  `safety.source_estop_s`.
-- **Torque on exit:** `on_exit: hold` is the default, so torque stays on after the
-  program exits and the robot holds its last pose. Power the robot down with the
-  hardware E-stop / power switch, with the arms supported.
-
-### Mock JSONL replay (no camera)
+**1. Mock replay, no camera and no robot (start here):**
 
 ```powershell
 python -m tests.generate_fixtures                # once
@@ -232,82 +265,260 @@ python -m app.main --config .\config\default.yaml --tracker mock --publisher moc
                   --replay .\tests\fixtures\arm_circle.jsonl --duration 5
 ```
 
-## Main pipeline
+**2. Simulation with a camera (MuJoCo):**
 
-1. **Tracker** — RealSense color+depth → MediaPipe Pose (33 landmarks) + Hand
-   (2 × 21 landmarks). pose_world_landmarks (hip-centered, meters) +
-   hand_world_landmarks (wrist-relative) → the keypoints dict of a
-   `SkeletonFrame`.
+```powershell
+.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher mujoco --allow-no-deadman
+```
 
-2. **Aligner** — builds a torso basis from shoulders/head/hips. With
-   `gravity_up` set it ignores operator tilt (gravity-aligned), otherwise it is
-   body-relative. Result: every keypoint rotated into the torso frame plus the
-   torso RPY.
+Calibration instructions are printed to the console (drop both arms naturally, relax the shoulders, hold about
+0.5 s). Afterwards the operator's motion is mapped onto the sim robot.
 
-3. **Retargeter** —
-   - sh_pitch, sh_roll, elbow: Yi 2012 Eq. 1–3 (law-of-cosines elbow,
-     decoupled atan2-based sh_pitch).
-   - sh_yaw: rotation angle of the elbow-flex plane, with
-     `cross(upper, world_down)` as the reference. Underdetermined → 0 when the
-     arm is parallel to gravity.
-   - w_yaw, w_pitch: palm direction from hand_middle_mcp / index_mcp / pinky_mcp,
-     gravity-referenced. 0 when no hand is detected.
-   - All outputs subtract `Calibration.rest_offsets` then wrap to (-π, π].
+**3. Numerical IK in simulation, robot window plus camera skeleton window:**
 
-4. **Filter / Limiter** — One Euro smoother + mechanical joint limits +
-   velocity clamp.
+```powershell
+python -m app.sim_teleop --config .\config\ubp.yaml            # --ik numeric (default) | analytic
+python -m app.sim_teleop --config .\config\g1.yaml             # Unitree G1 upper body (sim only)
+```
 
-5. **Safety** — deadman hotkey state, confidence threshold, frame-loss grace
-   period, watchdog. On source loss (D8) it ramps to `safe_pose`, then E-stops
-   after `source_estop_s`. An E-stop holds the last sent pose with torque on; it
-   does not ramp. The software E-stop is not a safety function, so a hardware
-   E-stop / STO is still required.
+**4. Raw-angle debug (bypasses filter / safety / publisher):**
 
-6. **Publisher** — mock / udp / pybullet / mujoco / dynamixel. A 100 Hz
-   interpolating loop (operator 30 Hz < robot command 100 Hz).
+```powershell
+python -m app.debug_retarget --config .\config\ubp.yaml --duration 30
+```
 
-## Key config keys (`config/ubp.yaml`)
+Console columns: `r_elb` `l_elb` | `r_sp` `r_sr` | `r_shy` `r_wy` `r_wp` | confidence and whether the hand was
+detected.
+
+## Safety notes (read before touching hardware)
+
+> The Dynamixel / UDP paths drive a physical robot. Nothing here has been run on one yet. Support the arms, keep a
+> hardware E-stop / power switch within reach, and treat the software E-stop as a convenience, not a safety function.
+
+```powershell
+.\scripts\run.ps1 --config .\config\ubp.yaml --tracker realsense --publisher dynamixel --deadman
+```
+
+`--deadman`: commands flow only while `space` is held; `esc` triggers E-stop.
+
+- **Hardware publishers are pinned to the ubp.** `dynamixel` / `udp` refuse any other robot model (for example the
+  G1 profile) and refuse to start without a collision model and with avoidance disabled.
+- **Placeholder geometry.** The ubp shoulder housing (a 35 mm sphere) and elbow stop in `models/ubp.xml` are
+  placeholders. Until they are measured and the collision model is re-exported
+  (`tools/models/export_collision_model.py --robot ubp`), self-collision protection of the real housing is absent.
+- **Bench validation first.** The Dynamixel publisher refuses teleop until `joint_directions.validated` is `true` in
+  `config/publisher.yaml`. Until then, check each joint's direction in jog mode: `--dxl-jog JOINT` moves only
+  `JOINT` (within +/-0.2 rad, at most 0.3 rad/s), and `--dxl-jog-scripted` (with `--dxl-jog`) drives `JOINT` with a
+  fixed sine instead of the tracked pose.
+- **Bench checklist:** follow the jog-phase checklist in `cpp/HANDOFF.md` ("Bench checklist additions") before any
+  teleop run.
+- **First teleop on the bench: low-speed profile.** Use `--config .\config\bench_first_teleop.yaml` instead of
+  `ubp.yaml`. It includes `ubp.yaml` and overrides only `safety.max_output_velocity_rad_s` (3.0 to 1.0 rad/s),
+  `safety.ramp_to_safe_s` (1.5 to 2.0 s; grace + ramp stays below `safety.source_estop_s`) and the servo backstop
+  `publisher.dynamixel.profile_velocity` (150 to 50, about 1.2 rad/s). Move to `ubp.yaml` only after the bench run
+  went well.
+- **Dynamixel Wizard pre-check (every servo, torque off):** Operating Mode = Position Control (3); Drive Mode bit 0
+  (Reverse) matches `joint_directions.joints.<joint>.servo_reverse` (default `false`) and bit 2 = 0 (velocity-based
+  profile, not time-based); U2D2 / USB-serial latency timer = 1 ms. The publisher reads Operating Mode, Drive Mode
+  and Hardware Error Status at start and refuses to enable torque on a mismatch. In teleop mode it also refuses if a
+  joint's present position is outside its `joint_directions` range; move the joint into range by hand first.
+- **Operator HOLD:** the robot does not follow the operator until the deadman has been released and pressed again
+  after (a) the first operator acquisition at startup, (b) an operator re-acquisition, or (c) a tracking / source
+  loss of at least `safety.hold_after_loss_s` (0.5 s). The HOLD latches and is cleared only by that deadman
+  release then press. The HOLD does not block the D8 source-loss rule: during a loss the robot still ramps toward
+  `safety.safe_pose`, and E-stops after `safety.source_estop_s`.
+- **E-stop behaviour:** an E-stop holds the last sent pose with torque on; it does not ramp.
+- **Torque on exit:** `on_exit: hold` is the default, so torque stays on after the program exits and the robot holds
+  its last pose. Power the robot down with the hardware E-stop / power switch, with the arms supported.
+
+## Method in more detail
+
+<details>
+<summary><b>Stages, step by step</b></summary>
+
+1. **Tracker** (`tracker/`). RealSense color + depth. Body: RTMPose 2D keypoints lifted with depth
+   (`tracker/depth_lift.py`: foreground depth, spike rejection, temporal median, segment-length gate), MediaPipe Pose
+   (33 landmarks, `pose_world_landmarks` hip-centered, meters), or HMR2. Hands: MediaPipe Hand (2 x 21 landmarks)
+   or HaMeR. Output is the keypoints dict of a `SkeletonFrame`.
+
+2. **Aligner** (`core/aligner.py`). Builds a torso basis from shoulders / head / hips. With `gravity_up` set it
+   ignores operator tilt (gravity-aligned), otherwise it is body-relative. Result: every keypoint rotated into the
+   torso frame plus the torso RPY.
+
+3. **Retargeter.**
+   - Mode A (`core/retarget.py`): sh_pitch, sh_roll, elbow from Yi 2012 Eq. 1-3 (law-of-cosines elbow, decoupled
+     atan2-based sh_pitch). sh_yaw is the rotation angle of the elbow-flex plane with `cross(upper, world_down)` as
+     the reference; underdetermined, so 0 when the arm is parallel to gravity. w_yaw / w_pitch come from the palm
+     direction (middle / index / pinky MCP), gravity-referenced; 0 when no hand is detected. All outputs subtract
+     `Calibration.rest_offsets` and wrap to (-pi, pi].
+   - Mode N (`core/robot_model.py`, `core/numik.py`): task-space damped-least-squares IK on the MuJoCo model,
+     warm-started, no calibration, with joint limits from `config/joint_limit.yaml`.
+
+4. **Self-collision avoidance** (`core/self_collision.py`). After the IK, each arm's position joints keep a margin
+   of capsule clearance to the body and the other arm, and the straight joint path from the last command stays out
+   of contact. Arms are solved right then left.
+
+5. **Filter / limiter** (`core/filter.py`). One Euro smoother, mechanical joint limits, velocity clamp.
+
+6. **SafetyLayer** (`core/safety.py`). Deadman hotkey state, confidence threshold, frame-loss grace period,
+   watchdog, output slew / acceleration limits, per-pair self-collision backstop. On source loss (D8) it ramps to
+   `safe_pose`, then E-stops after `source_estop_s`.
+
+7. **Publisher** (`publisher/`). mock / udp / pybullet / mujoco / dynamixel, with a 100 Hz interpolating loop
+   (operator 30 Hz, robot command 100 Hz).
+
+</details>
+
+<details>
+<summary><b>Key config keys</b> (<code>config/ubp.yaml</code> and the files it includes)</summary>
+
+`config/ubp.yaml` is an entry point that deep-merges `tracker.yaml`, `retarget.yaml`, `robot.yaml`, `filter.yaml`,
+`joint_limit.yaml`, `publisher.yaml`, `safety.yaml`, `runtime.yaml` and `self_collision.yaml`
+(`core/config.py: load_config`). Joint limits for any new robot belong in `config/joint_limit.yaml`.
 
 | key | meaning |
 |-----|---------|
-| `tracker.realsense.use_world_landmarks` | true = MediaPipe pose_world_landmarks; false = RealSense depth deprojection |
+| `tracker.realsense.body_backend` | `rtmpose` (default) / `mediapipe` / `hmr2` |
+| `tracker.realsense.hand_backend` | `mediapipe` (default) / `hamer` / null (hand disabled) |
+| `tracker.realsense.use_world_landmarks` | MediaPipe backend: true = `pose_world_landmarks`; false = RealSense depth deprojection. RTMPose always uses depth |
 | `tracker.realsense.gravity_up` | up direction for the gravity-aligned aligner. For MediaPipe pose_world it is `[0,-1,0]` |
 | `tracker.realsense.hand_model_asset_path` | path to hand_landmarker.task. null disables the hand |
 | `retarget.decouple_pitch_elbow` | true = atan2(z,x) only, isolating MediaPipe elbow noise |
 | `retarget.rest_offsets` | null = auto calibration. A dict = manual override |
-| `retarget.output_gain` | per-joint 1.0 (as-is) / 1.2 (amplify 20%) / 0.5 (half), etc. |
+| `retarget.output_gain` | per-joint 1.0 (as-is) / 1.2 (amplify 20 %) / 0.5 (half), etc. |
 | `filter.one_euro.min_cutoff, beta` | smaller = stronger smoothing (less responsive), larger = faster motion response |
 | `safety.deadman.key` | default `space` |
+| `self_collision.avoidance.margin_m` | target capsule clearance (default 0.015 m) |
+| `self_collision.models.<robot>` | collision model JSON per robot (`models/collision/`) |
 
-## Dependencies
+</details>
 
-- pyrealsense2, mediapipe, opencv-python, numpy, scipy, pyyaml
-- pynput (deadman hotkey)
-- pybullet, mujoco (simulation), dynamixel-sdk (real robot)
-- (dev) pytest, ruff, mypy
+## Repository structure
 
-## Tests / CI
+```
+Depth_Teleoperation/
+├── app/                   # entry points: main.py (Mode A), sim_teleop.py (Mode N + camera window),
+│                          #   debug_retarget.py, tune_filter.py, record.py / replay.py, viz_*.py ...
+├── core/                  # aligner, retarget (analytic IK), numik (numerical IK), robot_model,
+│                          #   filter, safety (SafetyLayer), self_collision, teleop_step (TeleopStep)
+├── tracker/               # RealSense tracker, RTMPose / MediaPipe / HMR2 body backends, hand backends,
+│                          #   depth_lift, gravity (IMU), operator_lock, lr_guard, mock tracker
+├── publisher/             # mock, udp, pybullet, mujoco, dynamixel
+├── itu_sidecar/           # Python sidecar: pose inference behind an IPC protocol (used by the C++ port and
+│                          #   the evaluation harness)
+├── config/                # ubp.yaml / g1.yaml (entry points) + tracker, retarget, robot, filter, joint_limit,
+│                          #   publisher, safety, runtime, self_collision, bench_first_teleop, ...
+├── models/
+│   ├── ubp.urdf / .xml / .xacro, upperbody_sim.xml   # robot models
+│   ├── g1/                # Unitree G1 upper body (sim), derived from mujoco_menagerie (BSD-3)
+│   └── collision/         # capsule collision models (ubp, upperbody_sim, g1_upperbody)
+├── tools/
+│   ├── eval_video/        # public-video / RGB-D evaluation harness (run_eval.py, render_follow.py, CRITERIA.md)
+│   └── models/            # export_collision_model.py, make_g1_upperbody.py
+├── scripts/               # setup_env, run, download_mediapipe_model, install_hmr2 / hamer / rtmpose (.ps1)
+├── cpp/                   # C++ port (CMake / Ninja / vcpkg), golden data, e2e tools
+├── tests/                 # Python unit, e2e and hardware-safety regression tests
+└── docs/assets/           # README media
+```
 
-`pytest -q` — 52 unit/e2e tests, ~10 s. `ruff check .` + `mypy --strict core`
-recommended.
+## C++ port
+
+[`cpp/`](cpp/) ports the control path to C++20 (MSVC, CMake + Ninja + vcpkg; the numerical IK needs a MuJoCo 3.9.0
+SDK via `-DITU_BUILD_NUMIK=ON -DMUJOCO_DIR=<sdk>`). The boundary: everything portable is C++; only the neural-net
+forward pass (RTMPose / MediaPipe / HMR2 / HaMeR) stays in the Python sidecar.
+
+Equivalence with the Python reference is enforced, not assumed:
+
+- **Golden tests.** `cpp/tools/golden/gen_golden.py` dumps Python reference inputs and outputs to JSON (committed under
+  `cpp/tests/golden/data/`, with a version and hash manifest). GoogleTest asserts C++ equals Python (1e-12 for closed
+  forms, 1e-6 for iterative solvers such as the numerical IK and the self-collision avoidance outputs).
+  `python cpp/tools/golden/gen_golden.py --check` verifies the committed data still matches the Python code.
+- **End-to-end parity.** `cpp/tools/e2e/` replays the same inputs through the Python `TeleopStep` and the C++
+  `ControlPipeline` / `itu_replay` and compares the commands.
+
+```powershell
+cmake --preset ninja-release
+cmake --build --preset ninja-release
+ctest --preset ninja-release --output-on-failure
+```
+
+Build prerequisites, the app-loop / IPC design, and the full status log are in [`cpp/README.md`](cpp/README.md),
+[`cpp/HANDOFF.md`](cpp/HANDOFF.md) and [`cpp/docs/APP_LOOP_AND_IPC.md`](cpp/docs/APP_LOOP_AND_IPC.md). The
+progress checklist in `cpp/README.md` is older than `cpp/HANDOFF.md`; prefer the latter.
+
+## Evaluation
+
+[`tools/eval_video/`](tools/eval_video/) runs the full pipeline offline on a public RGB video (or an aligned RGB-D
+sequence) and scores it against fixed, documented criteria. Thresholds are not loosened to make a clip pass; a
+criterion that fails because of a model limitation (not this repo's code) is reported as `BLOCKED` with evidence,
+never hidden. See [`tools/eval_video/CRITERIA.md`](tools/eval_video/CRITERIA.md) for every criterion and decision.
+
+```powershell
+python tools/eval_video/run_eval.py --clip wt_sofie --videos-root VIDEOS --backend mediapipe --mode both --out OUT\wt_sofie
+python tools/eval_video/run_eval.py --config tools/eval_video/eval_g1.yaml --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT\wt_sofie_g1
+python tools/eval_video/render_follow.py --eval-dir OUT\wt_sofie_g1 --video VIDEOS\wt_sofie\video.webm --out OUT\follow.mp4
+```
+
+The clips (names, source URLs, licenses, authors) are listed in
+[`tools/eval_video/clips.json`](tools/eval_video/clips.json); videos are downloaded by the user, not stored in this
+repository. `render_follow.py` produced the side-by-side video the teaser GIF was cut from.
+
+## Testing
+
+```powershell
+pytest -q                          # 793 passed in the last full run
+ruff check . ; mypy --strict core  # recommended
+```
+
+C++: `ctest --preset ninja-release` (407 passed in the last full run). These runs were on a Windows 11 host PC at
+commit `93695bb`; they do not cover the real robot, live RealSense input, the HMR2 / HaMeR GPU backends, or
+Win32 deadman tests that need a real console.
 
 ## Known limitations
 
-- Single camera, assumes the operator faces it (accuracy drops from the side due
-  to self-occlusion).
-- MediaPipe Hand is detected in only ~70 % of frames (dropout under occlusion /
-  fast motion).
-- sh_yaw is underdetermined → returns 0 when the elbow is nearly straight or the
-  upper arm is parallel to gravity.
-- If the operator's calibration pose (arms hanging naturally) differs greatly
-  from the robot zero, the rest_offset absorbs it — but moving during
-  calibration makes the baseline unstable.
+- Single camera; assumes the operator faces it (accuracy drops from the side because of self-occlusion).
+- MediaPipe Hand is detected in only about 70 % of frames in earlier notes (dropout under occlusion / fast motion);
+  the evaluation harness measures this per clip.
+- sh_yaw is underdetermined and returns 0 when the elbow is nearly straight or the upper arm is parallel to gravity.
+- If the operator's calibration pose (arms hanging naturally) differs greatly from the robot zero, `rest_offsets`
+  absorbs it, but moving during calibration makes the baseline unstable.
+- Arm self-collision only; no collision checking against the environment or the lower body, and no lower-body
+  controller (out of scope).
 
-## Future work
+## Acknowledgements
 
-- Numerical IK (mink / pink) — joint 14-DOF optimization integrating joint
-  limits / smoothness.
-- If hand accuracy is insufficient, swap in GPU-based hand mesh reconstruction
-  such as HaMeR / WiLoR.
-- Multi-camera (front + side) to resolve depth ambiguity.
-- Lower-body controller (external balance) — currently out of scope.
+- [**mujoco_menagerie**](https://github.com/google-deepmind/mujoco_menagerie) (Google DeepMind): `models/g1/` is
+  derived from `unitree_g1` (commit `79a68d43c43bf2a2b281495be4c0fe7759506db2`), itself derived from Unitree's
+  `unitree_ros` description. **BSD-3-Clause**, Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD.
+  ("Unitree Robotics"); license copied unchanged to [`models/g1/LICENSE`](models/g1/LICENSE).
+- [**MediaPipe**](https://github.com/google-ai-edge/mediapipe) (pose and hand landmarkers) and
+  [**RTMPose / rtmlib**](https://github.com/Tau-J/rtmlib) for perception.
+- [**4D-Humans / HMR2.0**](https://github.com/shubham-goel/4D-Humans) and
+  [**HaMeR**](https://github.com/geopavlakos/hamer) for the optional GPU body and hand backends (SMPL and MANO
+  models are downloaded by the user under their own licenses).
+- [**MuJoCo**](https://github.com/google-deepmind/mujoco) for simulation and the numerical IK.
+- Yi et al., Humanoids 2012, for the analytic arm retargeting that the project started from.
+- Evaluation clips from Wikimedia Commons, all downloaded by the user at evaluation time:
+  Wikitongues / Guillem Belmar (`wt_sofie`, CC BY-SA 4.0), Sayvhior (`nsl_anthem`, CC BY-SA 4.0),
+  Uprising Man (`gsl_bicycle`, CC0); the TUM RGB-D benchmark (CC BY 4.0, Sturm et al., IROS 2012).
+- README layout inspired by the repositories of HaMeR, 4D-Humans, Diffusion Policy, Open-TeleVision and mujoco_menagerie.
+
+## License
+
+**TBD.** There is no `LICENSE` file at the repository root yet, so no license is granted for the original code.
+Third-party components keep their own licenses: `models/g1/` is BSD-3-Clause (see above); SMPL and MANO (optional
+backends) are free for non-commercial use only and must be obtained separately; the teaser GIF is a derivative of a
+CC BY-SA 4.0 video and is shared under CC BY-SA 4.0.
+
+## Citation
+
+No paper accompanies this code. If you use the software, you can cite it as:
+
+```bibtex
+% TODO(owner): fill in author(s) before publishing
+@misc{depth_teleoperation,
+  title        = {Depth Teleoperation: camera-based upper-body humanoid teleoperation with arm self-collision handling},
+  howpublished = {\url{https://github.com/sitdownSeungpyo/Depth_Teleoperation}},
+  year         = {2026}
+}
+```
