@@ -94,7 +94,9 @@ enum class HotkeyKind { Scripted, Win32 };
 
 struct AppConfig {
   YAML::Node cfg;                      // full app config (config/default.yaml schema)
-  std::string publisher_kind = "mock"; // -> build_safety_config require_reference
+  // Required (AppRunner throws std::invalid_argument when empty): a forgotten
+  // kind must not give a real publisher the sim rules. -> build_safety_config.
+  std::string publisher_kind;
   // true: ScriptedHotkey driven by the source's operator events, deadman
   // required. false: no hotkey -> allow_without_deadman, but ONLY for sim
   // publishers (is_sim_publisher; loud warning). For any other publisher the

@@ -111,7 +111,8 @@ class FilterAndLimiter {
   std::set<std::string> unlimited_warned_;
 };
 
-// Build a JointLimiterConfig from per-joint mechanical (min,max) bounds.
+// Build a JointLimiterConfig from per-joint mechanical (min,max) bounds: soft =
+// (min,max) x factor intersected with (min,max) (Python default_limits_from_mechanical).
 JointLimiterConfig default_limits_from_mechanical(
     const std::map<std::string, std::pair<double, double>>& mechanical, double factor,
     double max_velocity);

@@ -459,7 +459,7 @@ def test_app_watchdog_budget_uses_camera_frame_period() -> None:
     from app.main import _build_safety, _load_config
 
     cfg = _load_config(REPO_ROOT / "config" / "default.yaml")
-    safety, hotkey, reset_key = _build_safety(cfg, RecordingPublisher(), 1 / 60.0, False)
+    safety, hotkey, reset_key = _build_safety(cfg, RecordingPublisher(), 1 / 60.0, False, "mock")
     c = safety._cfg  # noqa: SLF001
     assert c.cycle_dt_s == pytest.approx(1 / 30.0)  # camera fps 30, not loop 60 Hz
     assert 0.1 <= c.cycle_dt_s * c.watchdog_factor <= 0.15

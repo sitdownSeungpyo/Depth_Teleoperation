@@ -18,7 +18,8 @@ YAML::Node load_config(const std::filesystem::path& path);
 
 // One source of truth for joint limits (core/config.py apply_joint_limit_policy):
 // with a `robot` section and filter.mechanical_limits, robot.joint_limits :=
-// mechanical_limits x filter.joint_limits_factor (the filter's soft limits),
+// mechanical_limits x filter.joint_limits_factor intersected with
+// mechanical_limits (the filter's soft limits),
 // intersected with any IK-only tightening already in robot.joint_limits
 // (canonical joint names). Disjoint ranges throw std::runtime_error.
 void apply_joint_limit_policy(YAML::Node& cfg);

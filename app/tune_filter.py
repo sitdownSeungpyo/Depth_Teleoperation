@@ -109,7 +109,8 @@ def _filter_trace(
     factor = float(f_cfg["joint_limits_factor"])
     max_v = float(f_cfg["max_velocity_rad_s"])
     limits = {
-        joint: JointLimits(soft_min=lo * factor, soft_max=hi * factor, max_velocity=max_v)
+        # x factor intersected with the mechanical range (as core.teleop_step.build_filter).
+        joint: JointLimits(soft_min=max(lo * factor, lo), soft_max=min(hi * factor, hi), max_velocity=max_v)
         for joint, (lo, hi) in f_cfg["mechanical_limits"].items()
     }
     fl = FilterAndLimiter(

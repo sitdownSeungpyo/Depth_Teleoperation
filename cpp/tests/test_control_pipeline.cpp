@@ -358,7 +358,7 @@ TEST(ControlPipelineConfig, BuildSafetyConfigFromRepoConfig) {
     EXPECT_FALSE(build_safety_config(cfg, loop_dt, false, sim).require_reference) << sim;
   for (const char* hw : {"udp", "dynamixel", "anything"})
     EXPECT_TRUE(build_safety_config(cfg, loop_dt, false, hw).require_reference) << hw;
-  EXPECT_THROW(build_safety_config(YAML::Load("{safety: {estop_key: esc}}"), loop_dt, false),
+  EXPECT_THROW(build_safety_config(YAML::Load("{safety: {estop_key: esc}}"), loop_dt, false, "mock"),
                std::runtime_error);
 }
 
@@ -458,7 +458,12 @@ TEST(ReplayRunner, RenderRecordSchemaOrderAndNulls) {
 }
 
 namespace {
-std::vector<E2ERecord> run_fixture(const std::string& path, const ReplayRunOptions& opt = {}) {
+ReplayRunOptions mock_replay() {
+  ReplayRunOptions o;
+  o.publisher_kind = "mock";
+  return o;
+}
+std::vector<E2ERecord> run_fixture(const std::string& path, const ReplayRunOptions& opt = mock_replay()) {
   return run_lockstep_replay(default_cfg(), load_replay(path), opt);
 }
 const E2ERecord& at_t(const std::vector<E2ERecord>& rs, double t, const char* stage) {
@@ -542,11 +547,19 @@ TEST(ReplayRunner, GapFixtureRampsThenEstopsAtSourceEstop) {
 TEST(ReplayRunner, FrameTimingCollectedPerFrame) {
   LogCapture logs;
   std::vector<double> step_s;
-  ReplayRunOptions opt;
+  ReplayRunOptions opt = mock_replay();
   opt.frame_step_seconds = &step_s;
   const auto rs = run_fixture(kRepo + "/tests/fixtures/arm_circle.jsonl", opt);
   EXPECT_EQ(step_s.size(), rs.size());  // arm_circle has frames only
   for (double s : step_s) EXPECT_GE(s, 0.0);
+}
+
+// ReplayRunOptions::publisher_kind has no default: a forgotten kind must not
+// silently get the sim rules (Python run_reference publisher_kind, required).
+TEST(ReplayRunner, RequiresThePublisherKind) {
+  EXPECT_TRUE(ReplayRunOptions{}.publisher_kind.empty());
+  EXPECT_THROW(run_lockstep_replay(default_cfg(), ReplayData{}, ReplayRunOptions{}), std::invalid_argument);
+  EXPECT_NO_THROW(run_lockstep_replay(default_cfg(), ReplayData{}, mock_replay()));
 }
 
 // hw-safety F-B: after a D8 ramp / E-stop the filter restarts from the pose

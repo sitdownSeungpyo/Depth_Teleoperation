@@ -149,7 +149,7 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
     if (!(std::isfinite(lo) && std::isfinite(hi)))
       throw std::runtime_error("config: filter.mechanical_limits." + name + " must be finite");
     // Soft limit = mechanical x factor intersected with the mechanical range
-    // (same as from_yaml): never wider than the robot's hard range.
+    // (same as from_yaml): never wider than the configured mechanical range.
     std::pair<double, double> soft{std::max(lo * factor, lo), std::min(hi * factor, hi)};
     if (!(soft.first < soft.second)) {
       std::ostringstream o;

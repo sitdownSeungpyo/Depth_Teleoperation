@@ -57,7 +57,12 @@ self_collision:
     # (wt_sofie / nsl_anthem). 0.02 lowered sim holds with an earlier algorithm but changes
     # the arm_circle test fixture (closest approach 19.2 mm on ubp), which never collides.
     margin_m: 0.015
-    max_iters: 6          # straight-move + slide (or push) steps per arm per frame (bounded)
+    # Straight-move + slide (or push) steps per arm per frame (bounded). Non-sim publishers:
+    # <= 20 (build_safety_config refuses more; core/self_collision.MAX_HW_AVOID_ITERS). Cost
+    # grows with it — HOST numbers only (dev PC, cpp/HANDOFF.md), both arms in deep contact,
+    # avoid_arms p99 per frame: ubp 0.37 ms at 6, 1.9 ms at 50; g1_upperbody 5.7 ms at 6,
+    # 37.8 ms at 50 (over a 33 ms cycle; sim only). Target PC not measured.
+    max_iters: 6
     damping_m: 0.05       # λ: 1 rad of joint change weighs like 5 cm of elbow/wrist error
     max_step_rad: 0.3     # per-step joint change cap (rad)
   # Non-sim publishers (hardware): avoidance.enabled must be true — there is NO opt-out key

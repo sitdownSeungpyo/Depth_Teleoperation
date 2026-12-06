@@ -35,6 +35,9 @@ filter:
     min_cutoff: 1.0
     beta: 0.05
     d_cutoff: 1.0
+  # Soft limit = [lo x factor, hi x factor] intersected with mechanical_limits, in (0, 1].
+  # Margin only toward 0: a bound at 0 or beyond it (lo >= 0 / hi <= 0) gets none
+  # (elbow [0.0, 2.79] -> soft [0.0, 2.511]).
   joint_limits_factor: 0.9
   max_velocity_rad_s: 6.0
   # Velocity-violation hold: a joint whose target is more than

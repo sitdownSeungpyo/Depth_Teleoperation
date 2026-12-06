@@ -39,6 +39,11 @@ inline constexpr double kCollisionBroadPhaseM = 0.1;
 inline constexpr int kCollisionClusterSize = 8;
 // Largest gate tolerance_m accepted for a non-sim publisher.
 inline constexpr double kMaxHwGateToleranceM = 0.02;
+// Largest avoidance.max_iters accepted for a non-sim publisher (the smallest
+// is 1: 0 turns the avoidance off; self_collision_gate_config) (cost grows
+// with it: host p99 both arms deep, ubp 1.9 ms / g1_upperbody 37.8 ms at 50;
+// cpp/HANDOFF.md). Python MAX_HW_AVOID_ITERS.
+inline constexpr int kMaxHwAvoidIters = 20;
 inline constexpr int kGateMaxSubsteps = 8;
 inline constexpr double kDeepFraction = 0.5;
 // avoid_arms stall kinds (Python STALL_CLEAR / STALL_INSIDE).

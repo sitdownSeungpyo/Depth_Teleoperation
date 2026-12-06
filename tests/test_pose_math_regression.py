@@ -394,7 +394,7 @@ def test_mode_n_skips_conf0_arm() -> None:
     cfg = load_config(Path("config/ubp.yaml"))
     safety = SafetyLayer(
         publisher=MockPublisher(),
-        config=replace(build_safety_config(cfg, 1 / 30, False), watchdog_thread=False),
+        config=replace(build_safety_config(cfg, 1 / 30, False, "mock"), watchdog_thread=False),
         clock=lambda: 0.0,
     )
     step = TeleopStep(cfg, safety, mode="numik", publisher_kind="mock")
@@ -634,7 +634,7 @@ def test_wrist_joints_held_not_zeroed_on_hand_dropout() -> None:
 
     cfg = load_config(Path("config/default.yaml"))
     safety = SafetyLayer(publisher=MockPublisher(),
-                         config=replace(build_safety_config(cfg, 1 / 30, False),
+                         config=replace(build_safety_config(cfg, 1 / 30, False, "mock"),
                                         watchdog_thread=False),
                          clock=lambda: 0.0)
     step = TeleopStep(cfg, safety, publisher_kind="mock")

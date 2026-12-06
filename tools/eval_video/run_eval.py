@@ -740,7 +740,8 @@ def compute_metrics(
         [None if f["skeleton"] is None else (f["skeleton"].keypoints, f["skeleton"].confidence) for f in view])
 
     # ---- teleop per mode
-    soft = {j: (lo_ * float(cfg["filter"]["joint_limits_factor"]), hi_ * float(cfg["filter"]["joint_limits_factor"]))
+    _fac = float(cfg["filter"]["joint_limits_factor"])  # soft = x factor ∩ mechanical (build_filter)
+    soft = {j: (max(lo_ * _fac, lo_), min(hi_ * _fac, hi_))
             for j, (lo_, hi_) in cfg["filter"]["mechanical_limits"].items()}
     view_k = {f["k"] for f in view}
     modes: dict[str, Any] = {}

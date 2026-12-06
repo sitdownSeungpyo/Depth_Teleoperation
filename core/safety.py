@@ -193,7 +193,9 @@ class SafetyConfig:
     max_output_acceleration_rad_s2: float | None = None
     # Final per-joint position bound of what is sent, joint -> (lo, hi) rad
     # (hw-safety re-review #8 F6; build_safety_config: filter.mechanical_limits,
-    # the robot's hard range). Each target — tracked command and D8 ramp alike —
+    # the configured mechanical range: a SOFTWARE clamp, only as right as the config,
+    # not verified against the physical stops and no substitute for the servo's
+    # own position limits). Each target — tracked command and D8 ramp alike —
     # is clamped into it BEFORE the slew stage, so the slewed output lies
     # between the reference and an in-range target: it never jumps, and it is
     # in range whenever the reference is (a pose-feedback reference outside the
@@ -241,6 +243,14 @@ class _LossState:
     blocked_since: float | None = None
 
 
+@dataclass
+class _ClampLog:
+    """Position-clamp log state of one limited joint (_clamp_to_limits)."""
+    engaged: bool = False  # target clamped since the last in-range target (an episode)
+    logged_at: float | None = None  # clock time of the last "clamp engaged" error
+    unlogged: int = 0  # episodes since logged_at not logged (rate limit)
+
+
 NONFINITE_LOG_INTERVAL_S = 1.0
 # Self-collision hold episodes: at most one "holding" warning per group per
 # this interval (later episodes are counted and reported with the next one).
@@ -249,6 +259,9 @@ COLLISION_LOG_INTERVAL_S = 1.0
 # this often (a dead servo makes every read hit SDK timeouts under the lock).
 FEEDBACK_RETRY_S = 0.5
 FEEDBACK_LOG_INTERVAL_S = 5.0
+# Position clamp episodes: at most one "clamp engaged" error per joint per this
+# interval (later episodes are counted and reported with the next one).
+CLAMP_LOG_INTERVAL_S = 1.0
 
 
 def _all_finite(positions: dict[str, float]) -> bool:
@@ -280,14 +293,17 @@ class SafetyLayer:
         hotkey: HotkeyBackend | None = None,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
-        for joint, (lo, hi) in config.position_limits.items():
+        # Private copy: a caller mutating its dict later must not change what
+        # this layer validates, clamps to, or logs per joint.
+        position_limits = dict(config.position_limits)
+        for joint, (lo, hi) in position_limits.items():
             if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
                 raise ValueError(
                     f"safety position limit of {joint} must be finite with lo < hi, "
                     f"got [{lo!r}, {hi!r}]"
                 )
         for joint, v in config.safe_pose.items():
-            lim = config.position_limits.get(joint)
+            lim = position_limits.get(joint)
             if lim is not None and not lim[0] <= v <= lim[1]:  # NaN fails too
                 raise ValueError(
                     f"safety.safe_pose.{joint} = {v!r} is outside its joint limits "
@@ -317,6 +333,7 @@ class SafetyLayer:
                 )
         self._pub = publisher
         self._cfg = config
+        self._position_limits = position_limits
         self._hotkey = hotkey
         self._clock = clock
         # One time base for hotkey press edges and the E-stop latch time (C++
@@ -340,7 +357,12 @@ class SafetyLayer:
         self._last_sent: JointCommand | None = None  # snapshot of _sent_pose
         self._last_send_time: float | None = None
         self._noref_logged: set[str] = set()
-        self._clamp_logged: set[str] = set()  # position clamp engaged (once per joint)
+        # Joint without a position limit (logged once).
+        self._clamp_logged: set[str] = set()
+        # Position clamp engaged: logged once per episode (until the joint's
+        # target is back in range), at most once per CLAMP_LOG_INTERVAL_S.
+        # One entry per limited joint, made here (none on the control path).
+        self._clamp_log = {joint: _ClampLog() for joint in position_limits}
         self._feedback_retry_at: float | None = None
         self._feedback_logged_at: float | None = None
         self._nonfinite_logged_at: float | None = None
@@ -766,7 +788,7 @@ class SafetyLayer:
         reference are omitted under ``require_reference``. Targets are first
         clamped to ``position_limits`` (see SafetyConfig).
         """
-        cmd = self._clamp_to_limits(cmd)
+        cmd = self._clamp_to_limits(cmd, now)
         vmax = self._cfg.max_output_velocity_rad_s
         if vmax is None or vmax <= 0.0:
             return dict(cmd.positions)
@@ -833,10 +855,10 @@ class SafetyLayer:
                     out[j] = ref + frac * (value - ref)
         return out
 
-    def _clamp_to_limits(self, cmd: JointCommand) -> JointCommand:
+    def _clamp_to_limits(self, cmd: JointCommand, now: float) -> JointCommand:
         """``cmd`` with every target clamped to its position limit and joints
         without one removed (no-op without position_limits). Lock held."""
-        limits = self._cfg.position_limits
+        limits = self._position_limits
         if not limits:
             return cmd
         positions: dict[str, float] = {}
@@ -848,12 +870,25 @@ class SafetyLayer:
                     self._clamp_logged.add(joint)
                 continue
             v = min(max(value, lim[0]), lim[1])
-            if v != value and math.isfinite(value) and joint not in self._clamp_logged:
-                log.error(
-                    "position clamp engaged on %s: %.4f -> [%.4f, %.4f]",
-                    joint, value, lim[0], lim[1],
-                )
-                self._clamp_logged.add(joint)
+            st = self._clamp_log[joint]
+            if v != value and math.isfinite(value):
+                if not st.engaged:
+                    # Episode start: one error per joint per CLAMP_LOG_INTERVAL_S.
+                    st.engaged = True
+                    if st.logged_at is not None and now - st.logged_at < CLAMP_LOG_INTERVAL_S:
+                        st.unlogged += 1
+                    else:
+                        log.error(
+                            "position clamp engaged on %s: %.4f -> [%.4f, %.4f]%s",
+                            joint, value, lim[0], lim[1],
+                            f"; {st.unlogged} more clamp episode(s) since the last report"
+                            if st.unlogged else "",
+                        )
+                        st.logged_at = now
+                        st.unlogged = 0
+            elif v == value:
+                # Back in range: that clamp episode is over.
+                st.engaged = False
             positions[joint] = v
         return JointCommand(
             timestamp=cmd.timestamp, positions=positions, source_frame_ts=cmd.source_frame_ts

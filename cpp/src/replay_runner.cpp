@@ -137,6 +137,9 @@ std::string render_record(const E2ERecord& r) {
 
 std::vector<E2ERecord> run_lockstep_replay(const YAML::Node& cfg, const ReplayData& data,
                                            const ReplayRunOptions& opt) {
+  if (opt.publisher_kind.empty())
+    throw std::invalid_argument("run_lockstep_replay: ReplayRunOptions::publisher_kind is required (mock, "
+                                "mujoco, pybullet, udp, dynamixel, ...)");
   // The command's model must be the robot the publisher drives (exit 2 in itu_replay).
   check_publisher_model(cfg, opt.publisher_kind, opt.ik_solver != nullptr ? "numik" : "analytic");
   const double loop_dt = default_loop_dt(cfg);

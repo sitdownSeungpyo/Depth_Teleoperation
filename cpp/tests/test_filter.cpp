@@ -145,12 +145,16 @@ TEST(Filter, KeypointSmootherNonFiniteDoesNotPoisonState) {
   EXPECT_EQ(good.keypoints.at("right_wrist"), ref.keypoints.at("right_wrist"));
 }
 
-// Full FilterAndLimiter pipeline: velocity violations, non-finite samples (also
-// on the first frame), joint drop-out / reappear, a long gap (max_dt_s cap),
+// Full FilterAndLimiter pipeline: velocity violations, non-finite samples (NaN
+// and ±inf, also on the first frame), joint drop-out / reappear, a long gap (max_dt_s cap),
 // ±π unwrap, soft clamps, a joint without limits, and a config built by
 // default_limits_from_mechanical.
 TEST(Filter, FilterAndLimiterPipelineGolden) {
   LOAD_GOLDEN_OR_SKIP("filter.json", data);
+  // The ±inf scenario (gen_golden.py gen_filter, "nonfinite_inf") is present.
+  bool has_inf = false;
+  for (const auto& sc : data["limiter"]) has_inf = has_inf || sc["name"] == "nonfinite_inf";
+  EXPECT_TRUE(has_inf);
   for (const auto& sc : data["limiter"]) {
     const std::string name = sc["name"].get<std::string>();
     const auto& oe = sc["one_euro"];
@@ -258,14 +262,33 @@ TEST(Filter, Rr9JointWithoutLimitsIsDroppedAndWarnedOnce) {
     ASSERT_EQ(c.positions.size(), 1u) << i;
     EXPECT_TRUE(c.positions.count("a")) << i;
   }
-  const JointCommand held =
+  // A NaN on the unlimited joint (never output) no longer holds the others
+  // (review #9 MINOR): a steps on, velocity-limited.
+  const JointCommand moved =
       fl({{"a", 0.9}, {"torso_yaw", std::nan("")}}, 5 * kCycle, 5 * kCycle);
-  ASSERT_EQ(held.positions.size(), 1u);
-  EXPECT_NEAR(held.positions.at("a"), 0.4, 1e-5);  // the last command
+  ASSERT_EQ(moved.positions.size(), 1u);
+  EXPECT_NEAR(moved.positions.at("a"), 0.4 + 10.0 * kCycle, 1e-5);
+  // A NaN on a limited joint still holds the whole command.
+  const JointCommand held = fl({{"a", std::nan("")}, {"torso_yaw", 0.0}}, 6 * kCycle, 6 * kCycle);
+  EXPECT_EQ(held.positions, moved.positions);
   EXPECT_EQ(cap.count(LogLevel::Warn, "torso_yaw has no filter limits"), 1);
 
   FilterAndLimiter f2(OneEuroParams{1e6, 0.0, 1.0}, cfg);
   f2.reseed({{"a", 0.2}, {"torso_yaw", 1.0}}, 0.0);  // e.g. pose feedback with an extra joint
   const JointCommand c = f2({{"a", 0.2}}, kCycle, kCycle);
   EXPECT_EQ(c.positions.size(), 1u);  // before: torso_yaw held at 1.0
+}
+
+// Follow-up (review #10 MINOR): default_limits_from_mechanical intersects
+// x factor with the mechanical range, as from_yaml (Python
+// test_default_limits_from_mechanical_stays_inside_the_mechanical_range).
+TEST(Filter, FollowupDefaultLimitsStayInsideTheMechanicalRange) {
+  const JointLimiterConfig c = default_limits_from_mechanical(
+      {{"elbow", {0.05, 2.0}}, {"neg", {-2.0, -0.5}}, {"mid", {-1.0, 1.0}}}, 0.9, 3.0);
+  EXPECT_EQ(c.limits.at("elbow").soft_min, 0.05);  // before: 0.045
+  EXPECT_NEAR(c.limits.at("elbow").soft_max, 1.8, 1e-12);
+  EXPECT_NEAR(c.limits.at("neg").soft_min, -1.8, 1e-12);
+  EXPECT_EQ(c.limits.at("neg").soft_max, -0.5);  // before: -0.45
+  EXPECT_NEAR(c.limits.at("mid").soft_min, -0.9, 1e-12);
+  EXPECT_NEAR(c.limits.at("mid").soft_max, 0.9, 1e-12);
 }

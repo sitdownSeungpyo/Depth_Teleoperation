@@ -96,14 +96,16 @@ class _StepAdapter:
 def run_reference(
     config: Path | str,
     replay: Path | str,
-    publisher_kind: str = "mock",
+    publisher_kind: str,
     feedback: str | None = None,
     deadman_script: bool = False,
     proc_delay: float = 0.0,
     on_tick: Callable[[float, StepResult | None, dict[str, Any]], None] | None = None,
     mode: str = "analytic",
 ) -> list[dict[str, Any]]:
-    """Records per item (see module doc). ``on_tick(t, on_source_timeout result,
+    """Records per item (see module doc). ``publisher_kind`` is required (no
+    default: a forgotten kind must not silently get the sim rules; C++
+    ReplayRunOptions::publisher_kind). ``on_tick(t, on_source_timeout result,
     safety.debug_state())`` is called after every tick's D8 call (tests only)."""
     cfg = load_config(Path(config))
     data = replay_io.load_replay(replay)

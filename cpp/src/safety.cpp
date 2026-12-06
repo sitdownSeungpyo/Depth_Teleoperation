@@ -43,6 +43,7 @@ SafetyLayer::SafetyLayer(Publisher* publisher, SafetyConfig config, HotkeyBacken
         << lim.first << ", " << lim.second << "]";
       throw std::invalid_argument(o.str());
     }
+    clamp_log_[joint];
   }
   for (const auto& [joint, v] : cfg_.safe_pose) {
     const auto it = cfg_.position_limits.find(joint);
@@ -490,7 +491,7 @@ JointMap SafetyLayer::feedback_with_backoff_locked(const JointCommand& cmd, doub
   return pose;
 }
 
-JointCommand SafetyLayer::clamp_to_limits_locked(const JointCommand& cmd) {
+JointCommand SafetyLayer::clamp_to_limits_locked(const JointCommand& cmd, double now) {
   if (cfg_.position_limits.empty()) return cmd;
   JointCommand out;
   out.timestamp = cmd.timestamp;
@@ -504,11 +505,27 @@ JointCommand SafetyLayer::clamp_to_limits_locked(const JointCommand& cmd) {
     }
     const auto [lo, hi] = it->second;
     const double v = std::min(std::max(value, lo), hi);
-    if (v != value && std::isfinite(value) && clamp_logged_.insert(joint).second) {
-      char msg[160];
-      std::snprintf(msg, sizeof(msg), "position clamp engaged on %s: %.4f -> [%.4f, %.4f]",
-                    joint.c_str(), value, lo, hi);
-      log_message(LogLevel::Error, msg);
+    ClampLog& st = clamp_log_.at(joint);  // one per limited joint (constructor)
+    if (v != value && std::isfinite(value)) {
+      if (!st.engaged) {
+        // Episode start: one error per joint per kClampLogIntervalS.
+        st.engaged = true;
+        if (st.logged_at && now - *st.logged_at < kClampLogIntervalS) {
+          ++st.unlogged;
+        } else {
+          char more[80] = "";
+          if (st.unlogged > 0)
+            std::snprintf(more, sizeof(more), "; %d more clamp episode(s) since the last report", st.unlogged);
+          char msg[256];
+          std::snprintf(msg, sizeof(msg), "position clamp engaged on %s: %.4f -> [%.4f, %.4f]%s",
+                        joint.c_str(), value, lo, hi, more);
+          log_message(LogLevel::Error, msg);
+          st.logged_at = now;
+          st.unlogged = 0;
+        }
+      }
+    } else if (v == value) {
+      st.engaged = false;  // back in range: that clamp episode is over
     }
     out.positions[joint] = v;
   }
@@ -517,7 +534,7 @@ JointCommand SafetyLayer::clamp_to_limits_locked(const JointCommand& cmd) {
 
 JointMap SafetyLayer::slew_locked(const JointCommand& cmd_in, double now) {
   // Targets first clamped to position_limits (SafetyConfig; re-review #8 F6).
-  const JointCommand cmd = clamp_to_limits_locked(cmd_in);
+  const JointCommand cmd = clamp_to_limits_locked(cmd_in, now);
   const double vmax = cfg_.max_output_velocity_rad_s;
   if (!(vmax > 0.0)) return cmd.positions;  // disabled (also catches NaN)
   const double cap = cfg_.cycle_dt_s * cfg_.watchdog_factor;

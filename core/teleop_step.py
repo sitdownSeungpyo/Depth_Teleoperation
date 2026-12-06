@@ -49,6 +49,7 @@ from core.retarget import (
 )
 from core.safety import SafetyConfig, SafetyLayer
 from core.self_collision import (
+    MAX_HW_AVOID_ITERS,
     MAX_HW_GATE_TOLERANCE_M,
     STALL_CLEAR,
     AvoidanceConfig,
@@ -122,6 +123,9 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
     for joint, (lo, hi) in mechanical_limits(cfg).items():
         # Intersected with the mechanical range: x factor alone moves a bound of
         # a range that excludes 0 outward (elbow [0.05, ...] x 0.9 -> 0.045).
+        # The factor only shrinks bounds AWAY from 0: a bound at 0 or on the
+        # far side of it (lo >= 0 / hi <= 0) keeps NO margin (soft = mechanical;
+        # elbow [0, 2.79] -> soft_min 0). Every shipped range has lo <= 0 <= hi.
         soft_lo, soft_hi = max(lo * factor, lo), min(hi * factor, hi)
         if not soft_lo < soft_hi:
             raise ValueError(
@@ -183,8 +187,10 @@ def self_collision_gate_config(
     collision model (``self_collision.models``) of the robot it drives
     (:func:`publisher_model_name`; ``mock`` drives nothing: the model the
     command is computed for when ``mode`` is given, else no backstop). Required
-    (ValueError) for every non-sim publisher; a sim robot without a model gets
-    no backstop."""
+    (ValueError) for every non-sim publisher, with ``gate.tolerance_m`` <=
+    MAX_HW_GATE_TOLERANCE_M, ``avoidance.enabled`` true and
+    ``avoidance.max_iters`` in [1, MAX_HW_AVOID_ITERS]; a sim robot without a model
+    gets no backstop."""
     robot = publisher_model_name(cfg, publisher_kind)
     if robot is None and mode is not None:
         robot = command_model_name(cfg, mode)
@@ -204,8 +210,8 @@ def self_collision_gate_config(
     tolerance = float(gate["tolerance_m"])
     if hardware and not tolerance <= MAX_HW_GATE_TOLERANCE_M:
         raise ValueError(
-            f"self_collision.gate.tolerance_m {tolerance!r} exceeds {MAX_HW_GATE_TOLERANCE_M} m: "
-            f"refused for publisher {publisher_kind!r} (not a sim)"
+            f"self_collision.gate.tolerance_m {tolerance!r} is outside the allowed range "
+            f"<= {MAX_HW_GATE_TOLERANCE_M} m for publisher {publisher_kind!r} (not a sim)"
         )
     if hardware and not (sc.get("avoidance") or {}).get("enabled", False):
         # No opt-out: on hardware the backstop alone holds arms at contact
@@ -214,6 +220,16 @@ def self_collision_gate_config(
             f"self_collision.avoidance.enabled must be true for publisher {publisher_kind!r} "
             "(not a sim)"
         )
+    if hardware:
+        iters = int((sc.get("avoidance") or {})["max_iters"])
+        # >= 1: max_iters 0 silently turns the avoidance off (the backstop alone
+        # holds arms at contact); <= MAX_HW_AVOID_ITERS: bounded per-frame cost
+        # on the control path.
+        if not 1 <= iters <= MAX_HW_AVOID_ITERS:
+            raise ValueError(
+                f"self_collision.avoidance.max_iters {iters} is outside the allowed range "
+                f"[1, {MAX_HW_AVOID_ITERS}] for publisher {publisher_kind!r} (not a sim)"
+            )
     return SelfCollisionGateConfig(
         robot=str(robot), model_path=str(path), tolerance_m=tolerance,
         inflation_m=float(sc.get("inflation_m", 0.0)), verify_source=hardware,
@@ -247,11 +263,12 @@ def build_safety_config(
     cfg: dict[str, Any],
     loop_dt: float,
     with_hotkey: bool,
-    publisher_kind: str = "mock",
+    publisher_kind: str,
     mode: str | None = None,
 ) -> SafetyConfig:
-    """``mode`` (analytic / numik): the mode the commands are computed in;
-    only used to pick the self-collision model for ``mock``
+    """``publisher_kind`` is required (no default: a forgotten kind must not
+    silently get the sim rules). ``mode`` (analytic / numik): the mode the
+    commands are computed in; only used to pick the self-collision model for ``mock``
     (:func:`self_collision_gate_config`)."""
     s_cfg = cfg["safety"]
     cycle_dt = cycle_dt_from_cfg(cfg, loop_dt)
@@ -290,8 +307,9 @@ def build_safety_config(
         # Final position bound of what is sent = the MECHANICAL limits (not
         # x joint_limits_factor): the filter already clamps to the soft limits,
         # so this never engages in normal operation; it bounds what bypasses
-        # or follows the filter (D8 ramp) by the robot's hard
-        # range (hw-safety re-review #8 F6).
+        # or follows the filter (D8 ramp) by the configured mechanical range
+        # (hw-safety re-review #8 F6) — a software clamp, not verified against
+        # the physical stops.
         position_limits=position_limits,
         self_collision=self_collision_gate_config(cfg, publisher_kind, mode),
         # A D8 ramp the backstop keeps blocking ends like a source loss does.
@@ -539,6 +557,14 @@ class TeleopStep:
                 f"commands are computed for {robot!r}"
             )
         self._avoid = build_avoidance(cfg, robot)
+        if gate_robot is not None and self._avoid is None:
+            # The backstop alone holds arms at contact: it needs the avoidance in
+            # front of it (C++ ControlPipeline::check_backstop_avoidance, both
+            # constructors).
+            raise ValueError(
+                f"the SafetyLayer self-collision backstop checks robot {gate_robot!r} but no "
+                "self-collision avoidance is set (self_collision.avoidance.enabled)"
+            )
         # Joint limits the avoidance keeps: Mode A the filter's soft limits,
         # Mode N the IK limits (robot.joint_limits / model ranges).
         self._avoid_limits: dict[str, tuple[float, float]] = {

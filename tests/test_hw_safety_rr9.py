@@ -73,9 +73,13 @@ def test_f1_filter_drops_a_joint_without_limits_and_warns_once(
         for i in range(5):
             cmd = fl({"a": 0.1 * i, "torso_yaw": 3.0}, i * CYCLE, i * CYCLE)
             assert set(cmd.positions) == {"a"}, i  # before: torso_yaw 3.0 unclamped
-        # a non-finite value of the unlimited joint still holds the frame
-        held = fl({"a": 0.9, "torso_yaw": math.nan}, 5 * CYCLE, 5 * CYCLE)
-    assert held.positions == {"a": pytest.approx(0.4, abs=1e-5)}  # last command
+        # a non-finite value of the unlimited joint (never output) no longer
+        # holds the others (review #9 MINOR): a steps on, velocity-limited
+        moved = fl({"a": 0.9, "torso_yaw": math.nan}, 5 * CYCLE, 5 * CYCLE)
+        # a NaN on a limited joint still holds the whole command
+        held = fl({"a": math.nan, "torso_yaw": 0.0}, 6 * CYCLE, 6 * CYCLE)
+    assert moved.positions == {"a": pytest.approx(0.4 + 10.0 * CYCLE, abs=1e-5)}
+    assert held.positions == moved.positions
     assert len(_messages(caplog, "torso_yaw has no filter limits")) == 1
 
 
@@ -91,7 +95,7 @@ def test_f1_mode_a_ubp_never_commands_torso_yaw() -> None:
     assert "torso_yaw" not in cfg["filter"]["mechanical_limits"]
     pub = _Pub()
     t = [0.0]
-    safety = SafetyLayer(pub, replace(build_safety_config(cfg, CYCLE, False), watchdog_thread=False),
+    safety = SafetyLayer(pub, replace(build_safety_config(cfg, CYCLE, False, "mock"), watchdog_thread=False),
                          clock=lambda: t[0])
     safety.start()
     step = TeleopStep(cfg, safety, cycle_dt=CYCLE, publisher_kind="mock")
@@ -118,7 +122,7 @@ def test_f2_startup_guard_refuses_non_finite_or_empty_limits(pair: list[float]) 
     with pytest.raises(ValueError, match="r_elbow"):
         build_filter(cfg)
     with pytest.raises(ValueError, match="r_elbow"):
-        build_safety_config(cfg, CYCLE, False)
+        build_safety_config(cfg, CYCLE, False, "mock")
     pub = _Pub()
     safety = SafetyLayer(pub, SafetyConfig(watchdog_thread=False, allow_without_deadman=True))
     with pytest.raises(ValueError, match="r_elbow"):
@@ -268,7 +272,7 @@ def test_f6_safe_pose_outside_the_limits_refuses_to_start(bad: float) -> None:
     cfg = load_config(ROOT / "config" / "ubp.yaml")
     cfg["safety"]["safe_pose"]["r_elbow"] = 3.0  # mechanical r_elbow: [0, 2.79]
     with pytest.raises(ValueError, match="safe_pose.r_elbow"):
-        SafetyLayer(_Pub(), build_safety_config(cfg, CYCLE, False))
+        SafetyLayer(_Pub(), build_safety_config(cfg, CYCLE, False, "mock"))
 
 
 @pytest.mark.parametrize("bad", [(-math.inf, math.inf), (math.nan, 1.0), (0.5, 0.5)])
@@ -280,7 +284,7 @@ def test_f6_invalid_position_limit_refuses_to_start(bad: tuple[float, float]) ->
 def test_f6_build_safety_config_bounds_by_the_mechanical_limits() -> None:
     for name in ("ubp.yaml", "default.yaml", "bench_first_teleop.yaml", "loose_visibility.yaml"):
         cfg = load_config(ROOT / "config" / name)
-        sc = build_safety_config(cfg, CYCLE, False)
+        sc = build_safety_config(cfg, CYCLE, False, "mock")
         mech = cfg["filter"]["mechanical_limits"]
         assert sc.position_limits == {j: (float(v[0]), float(v[1])) for j, v in mech.items()}, name
         SafetyLayer(_Pub(), sc)  # every shipped safe_pose is inside the limits

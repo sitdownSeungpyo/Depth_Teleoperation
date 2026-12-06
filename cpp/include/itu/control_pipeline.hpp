@@ -113,24 +113,27 @@ double cycle_dt_from_cfg(const YAML::Node& cfg, double loop_dt);
 // (source_timeout_s, source_estop_s): null/absent -> (2 x cycle_dt, 3.0 s).
 // Both must be finite, timeout > 0 and estop >= timeout.
 std::pair<double, double> source_loss_limits(const YAML::Node& cfg, double cycle_dt);
-// SafetyConfig from safety.* (+ cycle_dt); watchdog_thread stays true (callers
+// SafetyConfig from safety.* (+ cycle_dt); publisher_kind is required (no
+// default: a forgotten kind must not get the sim rules). watchdog_thread stays true (callers
 // in lockstep mode set it false). require_reference = publisher_kind not in
 // {mock, mujoco, pybullet}. max_output_velocity_rad_s <= 0 (slew limiter off)
 // throws std::invalid_argument for any other publisher kind (sim: warning).
-// position_limits = mechanical_limits(cfg) (the robot's hard range, not x
-// joint_limits_factor; hw-safety re-review #8 F6). self_collision =
+// position_limits = mechanical_limits(cfg) (the configured mechanical range,
+// not x joint_limits_factor; a software clamp, not a hardware limit;
+// hw-safety re-review #8 F6). self_collision =
 // self_collision_gate_config(cfg, publisher_kind, mode) (throws
 // std::invalid_argument for a non-sim publisher without a usable model);
 // ramp_blocked_estop_s = safety.source_estop_s.
 SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool with_hotkey,
-                                 const std::string& publisher_kind = "mock",
+                                 const std::string& publisher_kind,
                                  const std::optional<std::string>& mode = std::nullopt);
 // The SafetyLayer self-collision backstop for publisher_kind: the collision
 // model (self_collision.models) of the robot it drives (publisher_model_name;
 // mock drives nothing: the model the command is computed for when `mode` is
 // given, else none). Non-sim publishers: required (model listed,
 // gate.tolerance_m <= kMaxHwGateToleranceM, avoidance.enabled true,
-// verify_source on), else std::invalid_argument. Mirrors
+// avoidance.max_iters in [1, kMaxHwAvoidIters], verify_source on), else
+// std::invalid_argument. Mirrors
 // core/teleop_step.py self_collision_gate_config.
 std::optional<SelfCollisionGateConfig> self_collision_gate_config(
     const YAML::Node& cfg, const std::string& publisher_kind,
@@ -228,6 +231,12 @@ class ControlPipeline {
  public:
   // Mode A when ik_solver is null, Mode N (numik) otherwise (D6). The
   // SafetyLayer / SafetyCalls and the solver must outlive the pipeline.
+  // Both constructors, when safety.self_collision_robot() is set (a
+  // backstop), throw std::invalid_argument unless a self-collision avoidance
+  // is set (YAML: self_collision.avoidance.enabled; config: avoid_model or
+  // avoid_fn) and avoid_model (if set) is that robot's model
+  // (check_backstop_avoidance). The YAML constructor also requires the
+  // commands to be computed for that robot.
   ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
                   std::optional<double> cycle_dt = std::nullopt,
                   ArmIkSolver* ik_solver = nullptr);
@@ -285,6 +294,10 @@ class ControlPipeline {
   // Returns this frame's single deadman sample (passed to its update()).
   bool resync_after_interruption(double now);
   void init_retarget_limits();
+  // Shared by both constructors (see above): a SafetyLayer self-collision
+  // backstop alone holds arms at contact, so it needs the avoidance in front
+  // of it, on the same robot.
+  void check_backstop_avoidance() const;
   // TeleopStep._avoid_self_collision: avoid_arms from ik_seed_, stall
   // episodes (a CLEAR stall starts one, a frame without a stall ends it) ->
   // operator HOLD after source_estop_s. No-op when avoidance is off.

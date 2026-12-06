@@ -417,6 +417,7 @@ int run_realtime_ipc(const YAML::Node& cfg, const RealtimeArgs& ra) {
 int main(int argc, char** argv) {
   std::string config, replay, out, mode = "analytic", feedback = "none", log_level = "ERROR";
   itu::ReplayRunOptions opt;
+  opt.publisher_kind = "mock";  // --publisher-kind default (offline lockstep replay)
   RealtimeArgs ra;
   bool realtime = false, lockstep_flag = false, lockstep_only = false, realtime_only = false;
   const std::vector<std::string> args(argv + 1, argv + argc);

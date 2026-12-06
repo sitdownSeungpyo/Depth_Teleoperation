@@ -75,6 +75,11 @@ CLUSTER_SIZE = 8
 # Gate (SafetyLayer backstop): largest tolerance_m accepted for a non-sim
 # publisher (self_collision_gate_config refuses more).
 MAX_HW_GATE_TOLERANCE_M = 0.02
+# Avoidance: largest avoidance.max_iters accepted for a non-sim publisher
+# (self_collision_gate_config refuses more, and less than 1). The cost grows with it: host p99
+# per frame, both arms deep, ubp 0.37 ms at 6 / 1.9 ms at 50, g1_upperbody
+# 37.8 ms at 50 (cpp/HANDOFF.md; target PC not measured).
+MAX_HW_AVOID_ITERS = 20
 # Gate path check: a pose change whose largest capsule-endpoint displacement
 # exceeds gate_step_m (half the smallest combined radius of any pair) is also
 # checked at ceil(displacement / gate_step_m) evenly spaced joint-space sub-poses,
@@ -982,7 +987,10 @@ class _ArmClearance:
             # Conditioning: S below is nearly singular when two rows push along
             # almost the same direction, so dq depends on the LU / BLAS operation
             # order (the C++ port, cpp/src/self_collision.cpp, agrees to <= 6.6e-7
-            # on the golden cases; another valid solve here moves it up to 2.3e-3).
+            # on the golden cases). Swapping solve(S, d) for inv(S) @ d changes one
+            # step on the same inputs by <= 1.9e-9 rad (ubp), 9.8e-9 (upperbody_sim),
+            # 5.3e-6 (g1_upperbody) on the golden inputs; over the golden sequences,
+            # where each output feeds back as the next prev, up to 2.3e-3 (ubp).
             # Any retune (the 1e-9 regularisation, damping_m, the solve) must be
             # made in BOTH ports and re-validated on the replay hold / penetration
             # rates (config/self_collision.yaml).

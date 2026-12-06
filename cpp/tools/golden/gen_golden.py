@@ -886,7 +886,7 @@ def gen_filter() -> dict:
         if i == 15:
             pos["b"] = nan              # whole frame held (returns last command)
         if i == 16:
-            pos["d"] = inf
+            pos["d"] = inf              # joint without limits: dropped first, frame NOT held
         if 20 <= i < 28:
             del pos["b"]                # drop-out, reappears at 28 far away
         if i == 28:
@@ -958,6 +958,24 @@ def gen_filter() -> dict:
                           "velocity_violation_factor": 50.0, "max_dt_s": 0.15,
                           "max_acceleration": 30.0},
                          cfg5, frames5))
+
+    # +inf / -inf (not only NaN) on limited joints: the first frame (no prior
+    # command -> zeros, clamped), then whole frames held (last command
+    # returned), both signs on both joints at once; -inf on a joint without
+    # limits is dropped first and does NOT hold the frame.
+    lim6 = {"a": (-1.0, 1.0, 2.0), "b": (-0.5, 0.5, 1.0)}
+    cfg6 = JointLimiterConfig(limits={k: JointLimits(*v) for k, v in lim6.items()},
+                              velocity_violation_factor=5.0, max_dt_s=0.15)
+    frames6 = [(0.03 * i, {"a": 0.4 * math.sin(i / 3.0), "b": 0.02 * i}) for i in range(12)]
+    frames6[0][1]["a"] = inf          # first frame: no prior command
+    frames6[4][1]["a"] = inf          # held
+    frames6[5][1]["b"] = -inf         # held
+    frames6[6][1].update(a=-inf, b=inf)
+    frames6[7][1]["u"] = -inf         # unlimited: dropped, frame not held
+    scenarios.append(run("nonfinite_inf", (1.5, 0.3, 1.0),
+                         {"limits": {k: list(v) for k, v in lim6.items()},
+                          "velocity_violation_factor": 5.0, "max_dt_s": 0.15},
+                         cfg6, frames6))
 
     return {
         "one_euro": one_euro,

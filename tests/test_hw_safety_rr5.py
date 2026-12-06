@@ -167,7 +167,7 @@ def test_item2_hold_clearing_press_resyncs_on_that_frame() -> None:
     clock = [0.0]
     hk = _LevelHK()
     pub = _Pub()
-    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, True), watchdog_thread=False),
+    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, True, "mock"), watchdog_thread=False),
                          hotkey=hk, clock=lambda: clock[0])
     step = TeleopStep(cfg, safety, cycle_dt=CYCLE, publisher_kind="mock")
     reseeds: list[float] = []

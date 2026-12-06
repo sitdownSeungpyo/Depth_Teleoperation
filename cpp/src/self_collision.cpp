@@ -1565,8 +1565,11 @@ class ArmClearance {
       // Conditioning: S = G W⁻¹ Gᵀ (+1e-9 I) is nearly singular when two rows
       // push along almost the same direction, so this step depends on the LU /
       // BLAS operation order (C++ vs numpy: <= 6.6e-7 on the golden cases;
-      // numpy with another valid solve: up to 2.3e-3). Accepted (hw-safety
-      // review): the regularisation is part of the behaviour. Any retune
+      // numpy solve vs inv: <= 1.9e-9 rad ubp / 9.8e-9 upperbody_sim / 5.3e-6
+      // g1_upperbody per step on the golden inputs, up to 2.3e-3 (ubp) over the
+      // golden sequences where each output feeds back as the next prev).
+      // Accepted (hw-safety review): the regularisation is part of the
+      // behaviour. Any retune
       // (1e-9, damping_m, the solve) must be made in BOTH ports
       // (core/self_collision.py _ArmClearance.push) and re-validated on the
       // replay hold / penetration rates (config/self_collision.yaml).

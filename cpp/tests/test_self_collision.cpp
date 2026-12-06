@@ -87,8 +87,11 @@ AvoidanceConfig avoid_cfg_of(const golden::json& j) {
 // nearly parallel rows (1e-9 regularisation): its result depends on the LU /
 // BLAS operation order at that condition number. Evidence (scratch
 // py_vs_py.py on these golden cases): Python re-run with solve(A, b) replaced
-// by inv(A) @ b moves the outputs by up to 2.3e-3 (ubp), 6.4e-6
-// (upperbody_sim), 5.3e-6 (g1_upperbody); C++ (Eigen PartialPivLU) vs numpy
+// by inv(A) @ b moves the golden SEQUENCE outputs (each output fed back as the
+// next prev) by up to 2.3e-3 (ubp), 6.4e-6 (upperbody_sim), 5.3e-6
+// (g1_upperbody); a single step on the same inputs moves by <= 1.9e-9 rad
+// (ubp), 9.8e-9 (upperbody_sim), 5.3e-6 (g1_upperbody) (hw-safety review
+// measurement on the golden inputs). C++ (Eigen PartialPivLU) vs numpy
 // (LAPACK gesv): <= 6.6e-7. A push that converges onto margin_m can stop one
 // iteration earlier or later on a last-bit tie, so `evaluations` may differ
 // by one push iteration's line search (kAvoidEvalSlack). changed / stalled
@@ -656,9 +659,17 @@ TEST(SelfCollision, HardwarePublisherRequiresTheBackstop) {
   EXPECT_NO_THROW(build_safety_config(with([](YAML::Node& c) { c.remove("self_collision"); }), 1.0 / 60.0,
                                       false, "mock", std::string("analytic")));
   // Tolerance above the hardware cap; avoidance disabled; tolerance missing.
-  EXPECT_THROW(build_safety_config(with([](YAML::Node& c) { c["self_collision"]["gate"]["tolerance_m"] = 0.021; }),
-                                   1.0 / 60.0, true, "udp"),
-               std::invalid_argument);
+  try {  // F3: key, value, allowed range and publisher kind in the message.
+    build_safety_config(with([](YAML::Node& c) { c["self_collision"]["gate"]["tolerance_m"] = 0.021; }),
+                        1.0 / 60.0, true, "udp");
+    ADD_FAILURE() << "tolerance_m 0.021 accepted";
+  } catch (const std::invalid_argument& e) {
+    const std::string what = e.what();
+    EXPECT_NE(what.find("self_collision.gate.tolerance_m 0.021"), std::string::npos) << what;
+    EXPECT_NE(what.find(" is outside the allowed range <= 0.02 m for publisher 'udp' (not a sim)"),
+              std::string::npos)
+        << what;
+  }
   EXPECT_NO_THROW(build_safety_config(
       with([](YAML::Node& c) { c["self_collision"]["gate"]["tolerance_m"] = 0.021; }), 1.0 / 60.0, false, "mujoco"));
   EXPECT_THROW(build_safety_config(with([](YAML::Node& c) { c["self_collision"]["avoidance"]["enabled"] = false; }),
@@ -667,6 +678,39 @@ TEST(SelfCollision, HardwarePublisherRequiresTheBackstop) {
   EXPECT_THROW(build_safety_config(with([](YAML::Node& c) { c["self_collision"]["gate"].remove("tolerance_m"); }),
                                    1.0 / 60.0, true, "udp"),
                std::invalid_argument);
+  // avoidance.max_iters in [1, kMaxHwAvoidIters (20)] for non-sim publishers
+  // only (Python test_hardware_caps_avoidance_max_iters): > 20 unbounded cost,
+  // < 1 avoidance silently off (F2).
+  ASSERT_EQ(kMaxHwAvoidIters, 20);
+  for (int ok : {1, 20})
+    EXPECT_NO_THROW(build_safety_config(
+        with([ok](YAML::Node& c) { c["self_collision"]["avoidance"]["max_iters"] = ok; }), 1.0 / 60.0, true, "udp"))
+        << ok;
+  for (const char* kind : {"udp", "dynamixel"}) {
+    for (int bad : {21, 0, -1}) {
+      try {
+        build_safety_config(with([bad](YAML::Node& c) { c["self_collision"]["avoidance"]["max_iters"] = bad; }),
+                            1.0 / 60.0, true, kind);
+        ADD_FAILURE() << kind << ": max_iters " << bad << " accepted";
+      } catch (const std::invalid_argument& e) {
+        const std::string expect = "self_collision.avoidance.max_iters " + std::to_string(bad) +
+                                   " is outside the allowed range [1, 20] for publisher '" + kind +
+                                   "' (not a sim)";
+        EXPECT_NE(std::string(e.what()).find(expect), std::string::npos) << e.what();
+      }
+    }
+  }
+  for (int sim_ok : {21, 0})
+    EXPECT_NO_THROW(build_safety_config(
+        with([sim_ok](YAML::Node& c) { c["self_collision"]["avoidance"]["max_iters"] = sim_ok; }), 1.0 / 60.0, false,
+        "mock", std::string("analytic")))
+        << sim_ok;
+  EXPECT_EQ(build_avoidance(with([](YAML::Node& c) { c["self_collision"]["avoidance"]["max_iters"] = 21; }), "ubp")
+                ->second.max_iters,
+            21);
+  EXPECT_THROW(build_safety_config(with([](YAML::Node& c) { c["self_collision"]["avoidance"].remove("max_iters"); }),
+                                   1.0 / 60.0, true, "udp"),
+               std::runtime_error);
   // A model of another robot listed under ubp: the SafetyLayer refuses it.
   {
     const SafetyConfig c = build_safety_config(
@@ -701,6 +745,71 @@ TEST(SelfCollision, PipelineRefusesABackstopOnAnotherRobot) {
   c.self_collision->model_path = "models/collision/upperbody_sim.json";
   SafetyLayer other(&pub, c);
   EXPECT_THROW({ ControlPipeline p(cfg, other); }, std::invalid_argument);
+}
+
+// The YAML constructor applies the same backstop-needs-avoidance check as the
+// ControlPipelineConfig one (check_backstop_avoidance; Python
+// test_teleop_step_refuses_a_backstop_without_avoidance): a backstop with
+// self_collision.avoidance.enabled false is refused, even for a sim.
+TEST(SelfCollision, YamlPipelineRefusesABackstopWithoutAvoidance) {
+  const std::string repo = GOLDEN_REPO_ROOT;
+  const YAML::Node cfg = load_config(repo + "/config/default.yaml");
+  YAML::Node off = YAML::Clone(cfg);
+  off["self_collision"]["avoidance"]["enabled"] = false;
+  SafetyConfig c = build_safety_config(off, 1.0 / 60.0, false, "mock", std::string("analytic"));
+  ASSERT_TRUE(c.self_collision.has_value());  // the sim config itself is accepted
+  c.watchdog_thread = false;
+  ScPublisher pub({});
+  SafetyLayer gated(&pub, c);
+  try {
+    ControlPipeline p(off, gated);
+    ADD_FAILURE() << "backstop without avoidance accepted";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_NE(std::string(e.what()).find("no self-collision avoidance is set"), std::string::npos) << e.what();
+  }
+  EXPECT_NO_THROW({ ControlPipeline p(cfg, gated); });
+  // No backstop: no avoidance needed.
+  SafetyConfig none = c;
+  none.self_collision.reset();
+  SafetyLayer ungated(&pub, none);
+  EXPECT_NO_THROW({ ControlPipeline p(off, ungated); });
+}
+
+// The ControlPipelineConfig constructor (tests) applies the same checks: a
+// backstop needs an avoidance (avoid_model or avoid_fn) on the same robot.
+TEST(SelfCollision, ConfigPipelineRefusesABackstopWithoutMatchingAvoidance) {
+  const std::string repo = GOLDEN_REPO_ROOT;
+  const YAML::Node cfg = load_config(repo + "/config/default.yaml");
+  SafetyConfig c = build_safety_config(cfg, 1.0 / 60.0, false, "mock", std::string("analytic"));
+  c.watchdog_thread = false;
+  ScPublisher pub({});
+  SafetyLayer gated(&pub, c);  // backstop on ubp
+  const ControlPipelineConfig base = ControlPipelineConfig::from_yaml(cfg);
+  ASSERT_FALSE(base.avoid_model);
+  SafetyLayerCalls calls(gated);
+  EXPECT_THROW({ ControlPipeline p(base, calls); }, std::invalid_argument);
+  ControlPipelineConfig ok = base;
+  auto avoid = build_avoidance(cfg, "ubp");
+  ASSERT_TRUE(avoid.has_value());
+  ok.avoid_model = avoid->first;
+  ok.avoid_cfg = avoid->second;
+  EXPECT_NO_THROW({ ControlPipeline p(ok, calls); });
+  ControlPipelineConfig other = base;
+  other.avoid_model = std::make_shared<const CollisionModel>(
+      CollisionModel::load(resolve_collision_path("models/collision/upperbody_sim.json")));
+  EXPECT_THROW({ ControlPipeline p(other, calls); }, std::invalid_argument);
+  ControlPipelineConfig seam = base;
+  seam.avoid_fn = [](const JointMap& t, const JointMap&) {
+    return std::make_pair(t, std::map<std::string, std::string>{});
+  };
+  EXPECT_NO_THROW({ ControlPipeline p(seam, calls); });
+
+  // No backstop: no avoidance needed (unchanged).
+  SafetyConfig none = c;
+  none.self_collision.reset();
+  SafetyLayer ungated(&pub, none);
+  SafetyLayerCalls ungated_calls(ungated);
+  EXPECT_NO_THROW({ ControlPipeline p(base, ungated_calls); });
 }
 
 // m2: app/main.py _safety_status (C1c) on the AppRunner periodic status line.

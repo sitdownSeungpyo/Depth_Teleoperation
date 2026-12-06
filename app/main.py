@@ -269,7 +269,7 @@ def _build_safety(
     publisher: Any,
     loop_dt: float,
     with_hotkey: bool,
-    publisher_kind: str = "mock",
+    publisher_kind: str,
 ) -> tuple[SafetyLayer, PynputHotkey | None, str]:
     """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key)."""
     reset_key = str(cfg["safety"].get("reset_key", "r"))

@@ -364,6 +364,7 @@ TEST(AppRunner, EventsAt1kHzDuringFrameFloodAreNotLost) {
   FloodSource* src = nullptr;
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.publisher_kind = "mock";
   ac.with_hotkey = true;  // events drive a ScriptedHotkey (reset edges -> reset_estop)
   auto runner = std::make_unique<AppRunner>(
       std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
@@ -408,6 +409,7 @@ TEST(AppRunner, EventFifoOverflowLatchesEstop) {
   itu::ReplayData data = itu::parse_replay(ss);
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.publisher_kind = "mock";
   ac.with_hotkey = true;
   auto runner = std::make_unique<AppRunner>(
       std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
@@ -435,6 +437,7 @@ TEST(AppRunner, TrailingEstopAfterLastFrameIsLatchedAtEndOfSource) {
   ASSERT_EQ(data.items.back().kind, itu::ReplayItem::Kind::Event);
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.publisher_kind = "mock";
   ac.with_hotkey = true;
   AppRunner runner(std::move(ac), std::make_unique<itu::MockPublisher>(100, 1000),
                    [&](std::function<void()> on_overflow) {
@@ -514,9 +517,26 @@ TEST(AppRunner, NonSimPublisherRejectsDisabledSlewLimiter) {
   EXPECT_NO_THROW(make("udp", 3.0));
 }
 
+// A missing publisher kind fails closed (no implicit "mock" sim rules).
+TEST(AppRunner, RejectsMissingPublisherKind) {
+  AppConfig ac;
+  ac.cfg = default_cfg();
+  ASSERT_TRUE(ac.publisher_kind.empty());
+  try {
+    AppRunner(std::move(ac), std::make_unique<itu::MockPublisher>(), [](std::function<void()> on_overflow) {
+      return std::make_unique<itu::ReplaySource>(arm_circle(), itu::ReplaySource::Pacing::Realtime,
+                                                 std::move(on_overflow));
+    });
+    ADD_FAILURE() << "empty publisher_kind accepted";
+  } catch (const std::invalid_argument& e) {
+    EXPECT_NE(std::string(e.what()).find("publisher_kind is required"), std::string::npos) << e.what();
+  }
+}
+
 TEST(AppRunner, RejectsZeroLoopRate) {
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.publisher_kind = "mock";
   ac.cfg["main"]["loop_rate_hz"] = 0;
   EXPECT_THROW(AppRunner(std::move(ac), std::make_unique<itu::MockPublisher>(),
                          [](std::function<void()> on_overflow) {
@@ -530,6 +550,7 @@ TEST(AppRunner, RejectsZeroLoopRate) {
 TEST(AppRunner, RejectsLockstepSource) {
   AppConfig ac;
   ac.cfg = default_cfg();
+  ac.publisher_kind = "mock";
   EXPECT_THROW(AppRunner(std::move(ac), std::make_unique<itu::MockPublisher>(),
                          [](std::function<void()>) {
                            return std::make_unique<itu::ReplaySource>(arm_circle());

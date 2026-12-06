@@ -165,11 +165,12 @@ def test_fixture_times_avoid_tick_ties() -> None:
 # ------------------------------------------------------------ run_reference
 @pytest.mark.parametrize("fixture", ALL_FIXTURES, ids=[p.stem for p in ALL_FIXTURES])
 def test_run_reference_byte_identical_twice(fixture: Path) -> None:
-    h = [hashlib.sha256(run_reference.render(run_reference.run_reference(CONFIG, fixture))).hexdigest()
-         for _ in range(2)]
+    def rendered() -> bytes:
+        return run_reference.render(run_reference.run_reference(CONFIG, fixture, "mock"))
+
+    h = [hashlib.sha256(rendered()).hexdigest() for _ in range(2)]
     assert h[0] == h[1]
-    records = [json.loads(x) for x in
-               run_reference.render(run_reference.run_reference(CONFIG, fixture)).decode().splitlines()]
+    records = [json.loads(x) for x in rendered().decode().splitlines()]
     assert list(records[0]) == ["i", "t", "stage", "mean_conf", "raw", "filtered", "sent",
                                 "estopped", "ramping", "source_lost"]
     assert [r["i"] for r in records] == list(range(len(records)))
@@ -178,7 +179,7 @@ def test_run_reference_byte_identical_twice(fixture: Path) -> None:
 def _run_with_ticks(fixture: str) -> tuple[list[dict[str, Any]], list[tuple[float, Any, dict]]]:
     ticks: list[tuple[float, Any, dict]] = []
     recs = run_reference.run_reference(
-        CONFIG, make_fixtures.FIXTURE_DIR / fixture,
+        CONFIG, make_fixtures.FIXTURE_DIR / fixture, "mock",
         on_tick=lambda t, r, d: ticks.append((t, r, d)),
     )
     return recs, ticks
@@ -239,7 +240,7 @@ def test_gap_single_missing_frame_is_not_a_loss() -> None:
 
 
 def test_conf_dropout_grace_then_ramp_then_recover() -> None:
-    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "conf_dropout.jsonl")
+    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "conf_dropout.jsonl", "mock")
     assert not any(r["ramping"] for r in recs if r["t"] < 5.0)  # 0.3 s dip: grace only
     assert any(r["ramping"] for r in recs if 5.5 < r["t"] < 7.5)
     assert not any(r["ramping"] for r in recs if r["t"] > 7.6)
@@ -247,7 +248,7 @@ def test_conf_dropout_grace_then_ramp_then_recover() -> None:
 
 
 def test_operator_estop_hold_reset_refused_then_reset_and_resume() -> None:
-    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "operator.jsonl")
+    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "operator.jsonl", "mock")
     by_t = lambda lo, hi: [r for r in recs if lo < r["t"] < hi]  # noqa: E731
     assert all(r["sent"] == [] for r in by_t(0.0, 0.5))  # before the deadman press
     assert any(r["sent"] for r in by_t(1.2, 3.0))
@@ -289,7 +290,7 @@ def test_nan_frame_stages_recovery_and_persistent_loss() -> None:
 
 
 def test_hands_wave_drives_wrist_joints() -> None:
-    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "hands_wave.jsonl")
+    recs = run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "hands_wave.jsonl", "mock")
     yaws = [r["raw"]["r_wrist_yaw"] for r in recs if r["stage"] == "cmd"]
     assert max(yaws) - min(yaws) > 0.2
 
@@ -317,5 +318,5 @@ def test_compare_rules() -> None:
 def test_compare_reference_against_itself(tmp_path: Path) -> None:
     p = tmp_path / "r.jsonl"
     p.write_bytes(run_reference.render(
-        run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "gap.jsonl")))
+        run_reference.run_reference(CONFIG, make_fixtures.FIXTURE_DIR / "gap.jsonl", "mock")))
     assert compare.main([str(p), str(p)]) == 0

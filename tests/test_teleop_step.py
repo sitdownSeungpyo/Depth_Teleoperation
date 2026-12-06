@@ -106,7 +106,7 @@ def test_on_frame_none_is_no_body_and_keeps_alive() -> None:
     publisher = pre.CapturePublisher(None)
     safety = SafetyLayer(
         publisher=publisher,
-        config=replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False),
+        config=replace(build_safety_config(cfg, 1 / 60, False, "mock"), watchdog_thread=False),
         clock=lambda: clock.t,
     )
     step = TeleopStep(cfg, safety, publisher_kind="mock")

@@ -51,8 +51,9 @@ def _canonical(joint: str) -> str:
 def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     """One source of truth for joint limits (config/joint_limit.yaml).
 
-    ``filter.mechanical_limits`` x ``filter.joint_limits_factor`` are the soft
-    limits the output filter clamps every command to. When the config has a
+    ``filter.mechanical_limits`` x ``filter.joint_limits_factor``, intersected
+    with ``filter.mechanical_limits`` (build_filter), are the soft limits the
+    output filter clamps every command to. When the config has a
     ``robot`` section, the numerical IK's ``robot.joint_limits`` become those
     same soft limits, intersected with any IK-only tightening already listed
     there (e.g. shoulder_yaw ±1.57) — so the IK never returns an angle the
@@ -92,7 +93,7 @@ def apply_joint_limit_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     for joint, v in mech.items():
         lo, hi = _pair("filter.mechanical_limits", joint, v)
         # Soft limit = mechanical x factor intersected with the mechanical range
-        # (same as build_filter): never wider than the robot's hard range.
+        # (same as build_filter): never wider than the configured mechanical range.
         soft = (max(lo * factor, lo), min(hi * factor, hi))
         if not soft[0] < soft[1]:
             raise ValueError(

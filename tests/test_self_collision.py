@@ -947,6 +947,22 @@ def test_shipped_safe_poses_are_collision_free(name: str, kind: str) -> None:
     assert min(m.group_clearance(sc.safe_pose).values()) >= 0.0, name
 
 
+def test_teleop_step_refuses_a_backstop_without_avoidance() -> None:
+    # C++ ControlPipeline::check_backstop_avoidance (both constructors): the
+    # backstop alone holds arms at contact, so it needs the avoidance; refused
+    # even for a sim (SelfCollision.YamlPipelineRefusesABackstopWithoutAvoidance).
+    cfg = load_config(ROOT / "config" / "default.yaml")
+    off = copy.deepcopy(cfg)
+    off["self_collision"]["avoidance"]["enabled"] = False
+    sc = replace(build_safety_config(off, CYCLE, False, "mock", mode="analytic"), watchdog_thread=False)
+    assert sc.self_collision is not None  # the sim config itself is accepted
+    with pytest.raises(ValueError, match="no self-collision avoidance is set"):
+        TeleopStep(off, SafetyLayer(_Pub(), sc), mode="analytic", publisher_kind="mock")
+    TeleopStep(cfg, SafetyLayer(_Pub(), sc), mode="analytic", publisher_kind="mock")
+    ungated = replace(sc, self_collision=None)
+    TeleopStep(off, SafetyLayer(_Pub(), ungated), mode="analytic", publisher_kind="mock")
+
+
 def test_teleop_step_refuses_a_backstop_on_another_robot() -> None:
     pytest.importorskip("mujoco")  # Mode N builds the robot model
     cfg = load_config(ROOT / "config" / "ubp.yaml")

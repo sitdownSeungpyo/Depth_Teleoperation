@@ -221,6 +221,7 @@ int main(int argc, char** argv) {
     std::vector<double> step_s;
     step_s.reserve(frames);
     itu::ReplayRunOptions opt;
+    opt.publisher_kind = "mock";  // offline benchmark: CapturePublisher, nothing driven
     opt.frame_step_seconds = &step_s;
 #ifdef ITU_HAVE_NUMIK
     std::unique_ptr<itu::RobotModel> robot;

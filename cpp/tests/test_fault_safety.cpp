@@ -504,6 +504,7 @@ TEST(FaultSafety, TestHooksRefusedForNonSimPublisher) {
 TEST(FaultSafety, StepRequiresManualMode) {
   AppConfig ac;
   ac.cfg = itu::load_config(kRepo + "/config/default.yaml");
+  ac.publisher_kind = "mock";
   itu::VirtualClock clk;
   AppRunner r(std::move(ac), std::make_unique<itu::CapturePublisher>(clk.fn()),
               [&](std::function<void()>) {

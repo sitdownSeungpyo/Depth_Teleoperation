@@ -54,12 +54,15 @@ Self-collision (`core/self_collision.py` -> `include/itu/self_collision.hpp`,
 Golden `self_collision.json` (ubp, upperbody_sim, g1_upperbody): model / FK /
 clearance / pair_state / gate_check / SafetyLayer scenarios at 1e-12;
 push / track / avoid_arms outputs at 1e-6 with `evaluations` +-4 — the push
-step solves a nearly singular system (1e-9 regularisation): numpy itself
-moves by up to 2.3e-3 when `solve(A, b)` is swapped for `inv(A) @ b`
-(see test_self_collision.cpp). Relative model paths resolve against the repo
+step solves a nearly singular system (1e-9 regularisation). Swapping numpy's
+`solve(A, b)` for `inv(A) @ b` changes a single step on the same inputs by
+<= 1.9e-9 rad (ubp), 9.8e-9 (upperbody_sim), 5.3e-6 (g1_upperbody) on the
+golden inputs; over the golden sequences, where each output feeds back as the
+next `prev`, the difference grows to 2.3e-3 (ubp) (see test_self_collision.cpp). Relative model paths resolve against the repo
 root (`ITU_REPO_ROOT`, as Python's `resolve_model_path`). Non-sim publishers
 refuse to start without a listed, robot-matching, sha-verified model, a gate
-tolerance <= 0.02 m and `self_collision.avoidance.enabled: true`.
+tolerance <= 0.02 m, `self_collision.avoidance.enabled: true` and
+1 <= `avoidance.max_iters` <= 20 (`kMaxHwAvoidIters`; 0 would silently turn avoidance off; per-frame cost, table below).
 
 Self-collision cost per frame, **HOST numbers only** (dev PC, Release, 300
 frames, `itu_bench_pipeline --self-collision ROBOT [--stress] [--max-iters N]`;

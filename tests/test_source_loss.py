@@ -118,7 +118,7 @@ def _real_step(cfg: dict[str, Any]) -> tuple[TeleopStep, SafetyLayer, Any, list]
     sent: list[JointCommand] = []
     pub = type("P", (), {"start": lambda s: None, "stop": lambda s: None,
                          "set_target": lambda s, c: sent.append(c), "current": lambda s: None})()
-    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False),
+    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False, "mock"), watchdog_thread=False),
                          clock=lambda: clock.t)
     return TeleopStep(cfg, safety, cycle_dt=CYCLE, publisher_kind="mock"), safety, clock, sent
 

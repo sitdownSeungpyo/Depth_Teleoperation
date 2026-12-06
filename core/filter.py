@@ -239,16 +239,10 @@ class FilterAndLimiter:
     def __call__(
         self, raw_positions: dict[str, float], timestamp: float, source_frame_ts: float
     ) -> JointCommand:
-        if any(not math.isfinite(v) for v in raw_positions.values()):
-            log.warning("non-finite joint value, holding last command")
-            if self._last is not None:
-                return self._last
-            # No prior command yet — substitute zeros (clamp will pull into limits below).
-            raw_positions = {j: 0.0 for j in raw_positions}
-
         # A joint without limits would pass with no position / velocity clamp:
         # never output it (hw-safety re-review #8 F1; e.g. Mode A torso_yaw
-        # with config/ubp.yaml).
+        # with config/ubp.yaml). Dropped BEFORE the non-finite check: a NaN on
+        # a joint that is never output must not hold the others (review #9).
         if any(j not in self.limiter.limits for j in raw_positions):
             for j in raw_positions:
                 if j not in self.limiter.limits and j not in self._unlimited_warned:
@@ -258,6 +252,13 @@ class FilterAndLimiter:
                     )
                     self._unlimited_warned.add(j)
             raw_positions = {j: v for j, v in raw_positions.items() if j in self.limiter.limits}
+
+        if any(not math.isfinite(v) for v in raw_positions.values()):
+            log.warning("non-finite joint value, holding last command")
+            if self._last is not None:
+                return self._last
+            # No prior command yet — substitute zeros (clamp will pull into limits below).
+            raw_positions = {j: 0.0 for j in raw_positions}
 
         prev = self._prev
 
@@ -402,11 +403,13 @@ def default_limits_from_mechanical(
     factor: float,
     max_velocity: float,
 ) -> JointLimiterConfig:
-    """Build a JointLimiterConfig from per-joint mechanical (min, max) bounds."""
+    """Build a JointLimiterConfig from per-joint mechanical (min, max) bounds:
+    soft = (lo, hi) x factor intersected with (lo, hi), as build_filter (x factor
+    alone moves a bound of a range that excludes 0 outward). No validation."""
     limits = {
         joint: JointLimits(
-            soft_min=lo * factor,
-            soft_max=hi * factor,
+            soft_min=max(lo * factor, lo),
+            soft_max=min(hi * factor, hi),
             max_velocity=max_velocity,
         )
         for joint, (lo, hi) in mechanical.items()

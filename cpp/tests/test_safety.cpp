@@ -1157,3 +1157,51 @@ TEST(Safety, Rr9SafePoseOutsideTheLimitsRefusesToStart) {
   }
   EXPECT_NO_THROW(SafetyLayer layer(&pub, rr9_cfg()));
 }
+
+// Follow-up (review #9 MINOR): the clamp error is logged once per clamp
+// episode, re-armed when the target is back in range, at most once per joint
+// per kClampLogIntervalS (Python test_position_clamp_is_logged_once_per_episode
+// / test_position_clamp_log_is_rate_limited).
+namespace {
+void run_clamp_targets(const std::vector<double>& targets, double dt) {
+  RecordingPublisher pub;
+  double t = 0.0;
+  SafetyLayer s(&pub, rr9_cfg(), nullptr, [&t] { return t; });
+  s.start();
+  for (std::size_t i = 0; i < targets.size(); ++i) {
+    t = static_cast<double>(i) * dt;
+    s.update(cmd({{"a", targets[i]}, {"b", 0.5}}, t));
+  }
+}
+}  // namespace
+
+TEST(Safety, FollowupPositionClampIsLoggedOncePerEpisode) {
+  ASSERT_EQ(kClampLogIntervalS, 1.0);
+  LogCapture cap;
+  std::vector<double> targets(5, 5.0);
+  targets.insert(targets.end(), 40, 0.5);
+  targets.insert(targets.end(), 5, 5.0);
+  targets.insert(targets.end(), 3, -5.0);
+  run_clamp_targets(targets, kRr9Cycle);
+  // Two episodes: 5.0 x5; back in range for 40 cycles (the next episode starts
+  // at 1.5 s, past kClampLogIntervalS); 5.0 x5 then straight to -5.0 (still
+  // clamped: same episode).
+  EXPECT_EQ(cap.count(LogLevel::Error, "position clamp engaged on a"), 2);
+  EXPECT_EQ(cap.count(LogLevel::Error, "more clamp episode"), 0);
+}
+
+TEST(Safety, FollowupPositionClampLogIsRateLimited) {
+  // A target chattering across the limit (a new episode every 2 cycles): at
+  // most one error per kClampLogIntervalS, the suppressed episodes counted in
+  // the next one. dt = 1/16 s (exact): episodes start at 0, 0.125, ... 3.875 s;
+  // logged at 0, 1, 2, 3 s, 7 suppressed in between.
+  LogCapture cap;
+  std::vector<double> targets;
+  for (int k = 0; k < 32; ++k) {
+    targets.push_back(5.0);
+    targets.push_back(0.5);
+  }
+  run_clamp_targets(targets, 0.0625);
+  EXPECT_EQ(cap.count(LogLevel::Error, "position clamp engaged on a"), 4);
+  EXPECT_EQ(cap.count(LogLevel::Error, "; 7 more clamp episode(s) since the last report"), 3);
+}

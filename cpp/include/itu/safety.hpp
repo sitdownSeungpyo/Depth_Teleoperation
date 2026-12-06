@@ -64,7 +64,9 @@ struct SafetyConfig {
   std::optional<double> max_output_acceleration_rad_s2;
   // Final per-joint position bound of what is sent, joint -> (lo, hi) rad
   // (hw-safety re-review #8 F6; build_safety_config: filter.mechanical_limits,
-  // the robot's hard range). Each target — tracked command and D8 ramp alike —
+  // the configured mechanical range: a SOFTWARE clamp, only as right as the
+  // config, not verified against the physical stops and no substitute for the
+  // servo's own position limits). Each target — tracked command and D8 ramp alike —
   // is clamped into it BEFORE the slew stage, so the slewed output lies between
   // the reference and an in-range target: it never jumps, and it is in range
   // whenever the reference is (a pose-feedback reference outside the range
@@ -102,6 +104,9 @@ inline constexpr double kCollisionLogIntervalS = 1.0;
 // this often (a dead servo makes every read hit bus timeouts under the lock).
 inline constexpr double kFeedbackRetryS = 0.5;
 inline constexpr double kFeedbackLogIntervalS = 5.0;
+// Position clamp episodes: at most one "clamp engaged" error per joint per this
+// interval (later episodes are counted and reported with the next one).
+inline constexpr double kClampLogIntervalS = 1.0;
 
 // Wraps a Publisher; can override or hold commands at any time.
 //
@@ -257,7 +262,7 @@ class SafetyLayer {
   JointMap slew_locked(const JointCommand& cmd, double now);
   // cmd with every target clamped to its position limit and joints without one
   // removed (no-op without position_limits).
-  JointCommand clamp_to_limits_locked(const JointCommand& cmd);
+  JointCommand clamp_to_limits_locked(const JointCommand& cmd, double now);
   JointMap robot_pose_locked();
   JointMap feedback_with_backoff_locked(const JointCommand& cmd, double now);
   void hold_locked(double now);
@@ -298,7 +303,18 @@ class SafetyLayer {
   std::optional<JointCommand> last_sent_;  // snapshot of sent_pose_
   std::optional<double> last_send_time_;
   std::set<std::string> noref_logged_;
-  std::set<std::string> clamp_logged_;  // position clamp engaged (once per joint)
+  // Joint without a position limit (logged once).
+  std::set<std::string> clamp_logged_;
+  // Position-clamp log state of one limited joint (Python _ClampLog).
+  struct ClampLog {
+    bool engaged = false;               // target clamped since the last in-range target (an episode)
+    std::optional<double> logged_at;    // clock time of the last "clamp engaged" error
+    int unlogged = 0;                   // episodes since logged_at not logged (rate limit)
+  };
+  // Position clamp engaged: logged once per episode (until the joint's target
+  // is back in range), at most once per kClampLogIntervalS. One entry per
+  // limited joint, made in the constructor (none on the control path).
+  std::map<std::string, ClampLog> clamp_log_;
   std::optional<double> feedback_retry_at_;
   std::optional<double> feedback_logged_at_;
   std::optional<double> nonfinite_logged_at_;

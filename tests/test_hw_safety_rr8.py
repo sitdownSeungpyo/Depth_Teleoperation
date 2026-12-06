@@ -80,7 +80,7 @@ def test_build_filter_refuses_a_commanded_joint_without_limits() -> None:
     with pytest.raises(ValueError, match="l_wrist_pitch.*neck_yaw|neck_yaw.*l_wrist_pitch"):
         build_filter(cfg2)
     pub = R6.T._Pub()  # noqa: SLF001
-    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False), watchdog_thread=False))
+    safety = SafetyLayer(pub, replace(build_safety_config(cfg, 1 / 60, False, "mock"), watchdog_thread=False))
     with pytest.raises(ValueError, match="r_shoulder_yaw"):
         TeleopStep(cfg, safety, cycle_dt=CYCLE, publisher_kind="mock")
 

@@ -299,14 +299,26 @@ std::optional<SelfCollisionGateConfig> self_collision_gate_config(
   if (hardware && !(g.tolerance_m <= kMaxHwGateToleranceM)) {
     std::ostringstream o;
     o.precision(17);
-    o << "self_collision.gate.tolerance_m " << g.tolerance_m << " exceeds " << kMaxHwGateToleranceM
-      << " m: refused for publisher '" << publisher_kind << "' (not a sim)";
+    o << "self_collision.gate.tolerance_m " << g.tolerance_m << " is outside the allowed range <= "
+      << kMaxHwGateToleranceM << " m for publisher '" << publisher_kind << "' (not a sim)";
     throw std::invalid_argument(o.str());
   }
   if (hardware && !avoidance_enabled(cfg))
     // No opt-out: on hardware the backstop alone holds arms at contact.
     throw std::invalid_argument("self_collision.avoidance.enabled must be true for publisher '" +
                                 publisher_kind + "' (not a sim)");
+  if (hardware) {
+    // >= 1: max_iters 0 silently turns the avoidance off (the backstop alone
+    // holds arms at contact); <= kMaxHwAvoidIters: bounded per-frame cost on
+    // the control path.
+    const int iters = as_int_trunc(
+        require(child(sc, "avoidance"), "max_iters", "self_collision.avoidance.max_iters"),
+        "self_collision.avoidance.max_iters");
+    if (!(1 <= iters && iters <= kMaxHwAvoidIters))
+      throw std::invalid_argument("self_collision.avoidance.max_iters " + std::to_string(iters) +
+                                  " is outside the allowed range [1, " + std::to_string(kMaxHwAvoidIters) +
+                                  "] for publisher '" + publisher_kind + "' (not a sim)");
+  }
   g.inflation_m = get_double_or(sc, "inflation_m", 0.0, "self_collision.inflation_m");
   g.verify_source = hardware;
   g.check_first_pose = true;
@@ -381,7 +393,8 @@ SafetyConfig build_safety_config(const YAML::Node& cfg, double loop_dt, bool wit
   // Final position bound of what is sent = the MECHANICAL limits: the filter
   // already clamps to the soft limits, so this never engages in normal
   // operation; it bounds what bypasses or follows the filter (D8 ramp) by the
-  // robot's hard range (re-review #8 F6).
+  // configured mechanical range (re-review #8 F6) — a software clamp, not
+  // verified against the physical stops.
   c.position_limits = mechanical_limits(cfg);
   if (!sim) {  // Re-review #9 F2: no position bound on hardware (empty = none at all).
     std::string missing;
@@ -462,7 +475,10 @@ ControlPipelineConfig ControlPipelineConfig::from_yaml(const YAML::Node& cfg,
                              "; refusing to command a joint without position / velocity limits");
   for (const auto& [joint, lohi] : mechanical_limits(cfg)) {  // finite, lo < hi (F2)
     // Intersected with the mechanical range: x factor alone moves a bound of a
-    // range that excludes 0 outward (elbow [0.05, ...] x 0.9 -> 0.045).
+    // range that excludes 0 outward (elbow [0.05, ...] x 0.9 -> 0.045). The
+    // factor only shrinks bounds AWAY from 0: a bound at 0 or on the far side
+    // of it (lo >= 0 / hi <= 0) keeps NO margin (soft = mechanical; elbow
+    // [0, 2.79] -> soft_min 0). Every shipped range has lo <= 0 <= hi.
     const double soft_lo = std::max(lohi.first * factor, lohi.first);
     const double soft_hi = std::min(lohi.second * factor, lohi.second);
     if (!(soft_lo < soft_hi)) {
@@ -529,6 +545,7 @@ ControlPipeline::ControlPipeline(const YAML::Node& cfg, SafetyLayer& safety,
     cfg_.avoid_model = std::move(avoid->first);
     cfg_.avoid_cfg = avoid->second;
   }
+  check_backstop_avoidance();
   init_retarget_limits();
 }
 
@@ -543,7 +560,21 @@ ControlPipeline::ControlPipeline(ControlPipelineConfig config, SafetyCalls& safe
   if (!(std::isfinite(cfg_.source_timeout_s) && cfg_.source_timeout_s > 0.0) ||
       !(std::isfinite(cfg_.source_estop_s) && cfg_.source_estop_s >= cfg_.source_timeout_s))
     throw std::invalid_argument("ControlPipeline: invalid source_timeout_s / source_estop_s");
+  check_backstop_avoidance();
   init_retarget_limits();
+}
+
+void ControlPipeline::check_backstop_avoidance() const {
+  // Python TeleopStep.__init__ (the avoidance check after build_avoidance).
+  const auto gate_robot = safety_->self_collision_robot();
+  if (!gate_robot) return;
+  if (!cfg_.avoid_model && !cfg_.avoid_fn)
+    throw std::invalid_argument("the SafetyLayer self-collision backstop checks robot '" + *gate_robot +
+                                "' but no self-collision avoidance is set (self_collision.avoidance.enabled "
+                                "/ avoid_model / avoid_fn)");
+  if (cfg_.avoid_model && cfg_.avoid_model->robot != *gate_robot)
+    throw std::invalid_argument("the SafetyLayer self-collision backstop checks robot '" + *gate_robot +
+                                "' but the avoidance model is robot '" + cfg_.avoid_model->robot + "'");
 }
 
 void ControlPipeline::init_retarget_limits() {

@@ -260,7 +260,7 @@ def _real_safety(cfg: dict[str, Any]) -> tuple[Any, Any, Any]:
     vclock = replay_io.VirtualClock(0.0)
     safety = SafetyLayer(
         publisher=pub,
-        config=replace(build_safety_config(cfg, DT, False), watchdog_thread=False),
+        config=replace(build_safety_config(cfg, DT, False, "mock"), watchdog_thread=False),
         clock=vclock.now,
     )
     return safety, pub, vclock
@@ -377,16 +377,16 @@ def test_ik_nonconvergence_is_best_effort_and_finite(
 
 def test_run_reference_numik_is_deterministic_and_safety_gated() -> None:
     nan = E2E / "fixtures" / "nan_frame.jsonl"
-    a = run_reference.render(run_reference.run_reference(UBP, nan, mode="numik"))
-    b = run_reference.render(run_reference.run_reference(UBP, nan, mode="numik"))
+    a = run_reference.render(run_reference.run_reference(UBP, nan, "mock", mode="numik"))
+    b = run_reference.render(run_reference.run_reference(UBP, nan, "mock", mode="numik"))
     assert a == b
     recs = [json.loads(line) for line in a.decode().splitlines()]
     stages = {r["stage"] for r in recs}
     assert {"cmd", "nan_hold"} <= stages and "calib" not in stages
     assert recs[-1]["estopped"] is True  # persistent NaN source -> D8 E-stop
     # Mode A output for the same input is unchanged by the mode switch.
-    assert run_reference.render(run_reference.run_reference(UBP, nan)) == run_reference.render(
-        run_reference.run_reference(UBP, nan, mode="analytic")
+    assert run_reference.render(run_reference.run_reference(UBP, nan, "mock")) == run_reference.render(
+        run_reference.run_reference(UBP, nan, "mock", mode="analytic")
     )
 
 
@@ -398,7 +398,7 @@ def test_safety_layer_receives_only_finite_commands(cfg: dict[str, Any]) -> None
     vclock = replay_io.VirtualClock(0.0)
     safety = SafetyLayer(
         publisher=pub,
-        config=replace(build_safety_config(cfg, DT, False), watchdog_thread=False),
+        config=replace(build_safety_config(cfg, DT, False, "mock"), watchdog_thread=False),
         clock=vclock.now,
     )
     step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", publisher_kind="mock")

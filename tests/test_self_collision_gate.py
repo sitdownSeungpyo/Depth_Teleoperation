@@ -352,7 +352,12 @@ def test_hardware_caps_the_tolerance_and_requires_avoidance(kind: str) -> None:
     assert build_safety_config(ok, CYCLE, True, kind).self_collision.tolerance_m == 0.02
     wide = copy.deepcopy(cfg)
     wide["self_collision"]["gate"]["tolerance_m"] = 0.021
-    with pytest.raises(ValueError, match="exceeds 0.02"):
+    # F3: the message names the key, the value, the allowed range and the kind.
+    with pytest.raises(
+        ValueError,
+        match=rf"self_collision\.gate\.tolerance_m 0\.021 is outside the allowed range "
+        rf"<= 0\.02 m for publisher '{kind}' \(not a sim\)",
+    ):
         build_safety_config(wide, CYCLE, True, kind)
     assert build_safety_config(wide, CYCLE, False, "mock", mode="analytic").self_collision.tolerance_m == 0.021
     off = copy.deepcopy(cfg)
@@ -363,6 +368,46 @@ def test_hardware_caps_the_tolerance_and_requires_avoidance(kind: str) -> None:
     with pytest.raises(ValueError, match="avoidance.enabled must be true"):
         build_safety_config(off, CYCLE, True, kind)
     assert build_safety_config(off, CYCLE, False, "mock", mode="analytic").self_collision is not None
+
+
+@pytest.mark.parametrize("kind", ["dynamixel", "udp"])
+def test_hardware_caps_avoidance_max_iters(kind: str) -> None:
+    # Hardware: max_iters in [1, SC.MAX_HW_AVOID_ITERS = 20] (bounded per-frame
+    # cost; never 0, which would turn the avoidance off).
+    cfg = load_config(ROOT / "config" / "ubp.yaml")
+    assert SC.MAX_HW_AVOID_ITERS == 20
+    cap = copy.deepcopy(cfg)
+    cap["self_collision"]["avoidance"]["max_iters"] = 20
+    assert build_safety_config(cap, CYCLE, True, kind).self_collision is not None
+    many = copy.deepcopy(cfg)
+    many["self_collision"]["avoidance"]["max_iters"] = 21
+    with pytest.raises(
+        ValueError,
+        match=rf"self_collision\.avoidance\.max_iters 21 is outside the allowed range "
+        rf"\[1, 20\] for publisher '{kind}' \(not a sim\)",
+    ):
+        build_safety_config(many, CYCLE, True, kind)
+    # F2: max_iters < 1 would silently turn the avoidance off (fail-open): refused.
+    one = copy.deepcopy(cfg)
+    one["self_collision"]["avoidance"]["max_iters"] = 1
+    assert build_safety_config(one, CYCLE, True, kind).self_collision is not None
+    for bad in (0, -1):
+        none = copy.deepcopy(cfg)
+        none["self_collision"]["avoidance"]["max_iters"] = bad
+        with pytest.raises(
+            ValueError,
+            match=rf"self_collision\.avoidance\.max_iters {bad} is outside the allowed range "
+            rf"\[1, 20\] for publisher '{kind}' \(not a sim\)",
+        ):
+            build_safety_config(none, CYCLE, True, kind)
+    # Sims: allowed (and the avoidance builds with it).
+    assert build_safety_config(many, CYCLE, False, "mock", mode="analytic").self_collision is not None
+    assert build_avoidance(many, "ubp")[1].max_iters == 21
+    assert build_safety_config(none, CYCLE, False, "mock", mode="analytic").self_collision is not None
+    missing = copy.deepcopy(cfg)
+    del missing["self_collision"]["avoidance"]["max_iters"]
+    with pytest.raises(KeyError):
+        build_safety_config(missing, CYCLE, True, kind)
 
 
 # ---------------------------------------------------------------- MINOR-5: jog path

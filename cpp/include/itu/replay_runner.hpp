@@ -39,7 +39,9 @@ struct E2ERecord {
 };
 
 struct ReplayRunOptions {
-  std::string publisher_kind = "mock";
+  // Required (run_lockstep_replay throws std::invalid_argument when empty): a
+  // forgotten kind must not silently get the sim rules. -> build_safety_config.
+  std::string publisher_kind;
   bool feedback_zeros = false;  // --feedback zeros: joint_state_feedback = 0 for safe_pose joints
   bool deadman_script = false;  // --deadman-script
   double proc_delay = 0.0;      // --proc-delay

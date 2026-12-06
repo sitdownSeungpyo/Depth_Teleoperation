@@ -94,6 +94,22 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
                                           double source_frame_ts) {
   JointMap raw_positions = raw_positions_in;
 
+  // A joint without limits would pass with no position / velocity clamp: never
+  // output it (hw-safety re-review #8 F1; e.g. Mode A torso_yaw with ubp.yaml).
+  // Dropped BEFORE the non-finite check: a NaN on a joint that is never output
+  // must not hold the others (review #9; Python FilterAndLimiter.__call__).
+  for (auto it = raw_positions.begin(); it != raw_positions.end();) {
+    if (limiter_.limits.count(it->first)) {
+      ++it;
+      continue;
+    }
+    if (unlimited_warned_.insert(it->first).second)
+      log_message(LogLevel::Warn, "joint " + it->first +
+                                      " has no filter limits (filter.mechanical_limits); "
+                                      "dropped from the command");
+    it = raw_positions.erase(it);
+  }
+
   bool any_nonfinite = false;
   for (const auto& [j, v] : raw_positions) {
     if (!std::isfinite(v)) {
@@ -105,20 +121,6 @@ JointCommand FilterAndLimiter::operator()(const JointMap& raw_positions_in, doub
     log_message(LogLevel::Warn, "non-finite joint value, holding last command");
     if (last_.has_value()) return *last_;
     for (auto& [j, v] : raw_positions) v = 0.0;
-  }
-
-  // A joint without limits would pass with no position / velocity clamp: never
-  // output it (hw-safety re-review #8 F1; e.g. Mode A torso_yaw with ubp.yaml).
-  for (auto it = raw_positions.begin(); it != raw_positions.end();) {
-    if (limiter_.limits.count(it->first)) {
-      ++it;
-      continue;
-    }
-    if (unlimited_warned_.insert(it->first).second)
-      log_message(LogLevel::Warn, "joint " + it->first +
-                                      " has no filter limits (filter.mechanical_limits); "
-                                      "dropped from the command");
-    it = raw_positions.erase(it);
   }
 
   // Unwrap atan2-style discontinuities against the previous output of each joint.
@@ -287,7 +289,9 @@ JointLimiterConfig default_limits_from_mechanical(
     double max_velocity) {
   JointLimiterConfig cfg;
   for (const auto& [joint, lohi] : mechanical) {
-    cfg.limits[joint] = JointLimits{lohi.first * factor, lohi.second * factor, max_velocity};
+    // x factor intersected with the mechanical range (as from_yaml).
+    cfg.limits[joint] = JointLimits{std::max(lohi.first * factor, lohi.first),
+                                    std::min(lohi.second * factor, lohi.second), max_velocity};
   }
   return cfg;
 }
