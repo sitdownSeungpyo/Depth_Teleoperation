@@ -11,6 +11,7 @@ import argparse
 import dataclasses
 import logging
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ import numpy as np
 import yaml
 
 from core.aligner import resolve_gravity_up
-from core.safety import PynputHotkey, SafetyLayer
+from core.safety import PynputHotkey, SafetyLayer, key_state_supported, platform_remote_session
 from core.teleop_step import (
     SIM_PUBLISHERS,
     TeleopStep,
@@ -47,12 +48,27 @@ class DeadmanRequiredError(ValueError):
 def check_deadman_policy(publisher_kind: str, require_deadman: bool) -> None:
     """Every non-sim publisher (dynamixel incl. --dxl-jog, udp, ...) needs the
     deadman hotkey: without it core.teleop_step sets allow_without_deadman and
-    commands flow with no deadman and no E-stop key. No override exists."""
+    commands flow with no deadman and no E-stop key. No override exists.
+    They also need a real key-state source (Windows GetAsyncKeyState): the
+    listener's events alone stay "held" after a lost key-up."""
     if publisher_kind not in SIM_PUBLISHERS and not require_deadman:
         raise DeadmanRequiredError(
             f"refusing to run publisher {publisher_kind!r} without --deadman: it drives real "
             "hardware, and without the hotkey backend there is no deadman and no E-stop key. "
             "Re-run with --deadman (--allow-no-deadman is simulator-only)."
+        )
+    if publisher_kind not in SIM_PUBLISHERS and not key_state_supported():
+        raise DeadmanRequiredError(
+            f"refusing to run publisher {publisher_kind!r} on {sys.platform}: the deadman "
+            "level must be confirmed against the real key state (GetAsyncKeyState, Windows "
+            "only); listener events alone stay held after a lost key-up."
+        )
+    if publisher_kind not in SIM_PUBLISHERS and platform_remote_session():
+        # As C++ AppRunner (--hotkey win32 is refused in a Remote Desktop
+        # session); PynputHotkey re-checks it on every read.
+        raise DeadmanRequiredError(
+            f"refusing to run publisher {publisher_kind!r} in a Remote Desktop session: a "
+            "stalled link leaves the deadman key reading held; run at the robot's console."
         )
 
 
@@ -282,7 +298,13 @@ def _build_safety(
             "(allow_without_deadman=True). Sim/CI only — use --deadman on hardware. !!!"
         )
     hotkey = (
-        PynputHotkey([safety_cfg.deadman_key, safety_cfg.estop_key, reset_key])
+        PynputHotkey(
+            [safety_cfg.deadman_key, safety_cfg.estop_key, reset_key],
+            deadman_key=safety_cfg.deadman_key,
+            estop_key=safety_cfg.estop_key,
+            reset_key=reset_key,
+            require_key_state=publisher_kind not in SIM_PUBLISHERS,
+        )
         if with_hotkey
         else None
     )

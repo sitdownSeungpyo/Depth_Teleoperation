@@ -594,7 +594,8 @@ struct DeadmanRun {
   bool deadman_required = false;
   std::size_t emitted = 0;
   std::uint64_t cmds = 0;
-  int no_deadman_override_warnings = 0;
+  int deadman_required_warnings = 0;  // "deadman required for publisher" (non-sim forced on)
+  int deadman_disabled_warnings = 0;  // "DEADMAN DISABLED" (sim without a hotkey)
 };
 
 DeadmanRun run_kind(const std::string& kind, bool allow_no_deadman) {
@@ -618,8 +619,8 @@ DeadmanRun run_kind(const std::string& kind, bool allow_no_deadman) {
   const itu::AppRunResult r = runner.run(nullptr, 2.0);  // calibration 1 s, then cmds
   out.emitted = p->history().size();
   out.cmds = r.stats.cmds;
-  out.no_deadman_override_warnings =
-      log.count(LogLevel::Warn, "--allow-no-deadman: commands flow to NON-SIM publisher");
+  out.deadman_required_warnings = log.count(LogLevel::Warn, "deadman required for publisher");
+  out.deadman_disabled_warnings = log.count(LogLevel::Warn, "DEADMAN DISABLED");
   EXPECT_FALSE(r.estopped);
   EXPECT_EQ(estop_logs(log), 0);
   return out;
@@ -634,7 +635,8 @@ TEST(AppRunnerDeadman, NonSimPublisherWithoutFlagKeepsDeadmanRequired) {
   EXPECT_TRUE(r.deadman_required);
   EXPECT_GT(r.cmds, 10u);      // the pipeline produced commands ...
   EXPECT_EQ(r.emitted, 0u);    // ... but nothing reached the publisher (deadman not held)
-  EXPECT_EQ(r.no_deadman_override_warnings, 0);
+  EXPECT_EQ(r.deadman_required_warnings, 1);  // the deadman was forced on, and said so
+  EXPECT_EQ(r.deadman_disabled_warnings, 0);
 }
 
 // hw-safety re-review #4 F9 (Python parity): neither override exists for a
@@ -662,7 +664,8 @@ TEST(AppRunnerDeadman, SimPublisherKeepsImplicitAllow) {
   const DeadmanRun r = run_kind("mock", /*allow_no_deadman=*/false);
   EXPECT_FALSE(r.deadman_required);
   EXPECT_GT(r.emitted, 0u);
-  EXPECT_EQ(r.no_deadman_override_warnings, 0);
+  EXPECT_EQ(r.deadman_required_warnings, 0);
+  EXPECT_EQ(r.deadman_disabled_warnings, 1);  // sim without a deadman is announced
 }
 
 // ---- Scripted operator events vs publisher kind ----------------------------

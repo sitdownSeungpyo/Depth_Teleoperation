@@ -412,7 +412,7 @@ def test_hardware_caps_avoidance_max_iters(kind: str) -> None:
 
 # ---------------------------------------------------------------- MINOR-5: jog path
 def test_scripted_jog_refuses_a_mismatched_robot_before_the_publisher(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fake_key_state_platform: None,
 ) -> None:
     import app.main as app_main
 

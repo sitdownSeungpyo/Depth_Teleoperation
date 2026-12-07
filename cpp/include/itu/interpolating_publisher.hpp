@@ -1,11 +1,21 @@
-// Interpolating publisher base — fixed-rate linear interpolation between the two
-// most recent setpoints on a worker thread. Mirrors publisher/base.py.
+// Interpolating publisher base — fixed-rate worker thread that ramps linearly
+// from the value it last emitted to the newest setpoint. The ramp starts when
+// the setpoint ARRIVES (set_target, on the publisher clock) and lasts one
+// setpoint period (next.timestamp - prev.timestamp): the output stays between
+// the last emitted value and the newest target and reaches the target one
+// period after it arrived (normal motion lags up to one period). No ramp (the
+// target exactly, on the next tick) for the first target after start(), a
+// re-sent current target (SafetyLayer hold / E-stop: no added latency), a
+// period <= 0, non-finite or above kStaleInputThresholdS, and a stale target.
+// Mirrors publisher/base.py.
 #pragma once
 
 #include "itu/publisher.hpp"
 #include "itu/types.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -34,8 +44,14 @@ class InterpolatingPublisherBase : public Publisher {
   // next successful start() clears it. To recover: stop(), then start().
   bool faulted() const override { return faulted_.load(); }
 
-  // Pure interpolation at time `now` (seconds). Public so it can be golden-tested
-  // independently of the worker thread.
+  // Clock for set_target() arrival times and the worker's `now` (default
+  // perf_now_seconds; an empty function restores it). Call before start():
+  // not synchronised with a running worker. Tests inject a fake clock.
+  void set_clock(std::function<double()> clock);
+
+  // Output at time `now` (seconds, the publisher clock). Advances the ramp
+  // state, so only the worker calls it while running. Public so it can be
+  // tested without the worker thread.
   std::optional<JointCommand> interpolate(double now);
 
  protected:
@@ -59,8 +75,19 @@ class InterpolatingPublisherBase : public Publisher {
   std::optional<JointCommand> prev_;
   std::optional<JointCommand> next_;
   std::optional<JointCommand> latest_emit_;
-  bool prev_is_next_ = false;  // mirrors Python's `prev is nxt` identity check
   bool stale_warned_ = false;
+  double next_arrival_ = 0.0;  // clock_() at the set_target of next_ (mtx_)
+  std::uint64_t seq_ = 0;      // bumped by every set_target (mtx_)
+  std::function<double()> clock_;
+  // Ramp state: touched only by interpolate() (the worker, or a test while the
+  // worker is not running) and by start() before the worker exists.
+  bool ramp_valid_ = false;  // false: nothing emitted yet -> the target exactly
+  std::uint64_t ramp_seq_ = 0;
+  JointMap ramp_from_;
+  JointMap ramp_to_;
+  double ramp_t0_ = 0.0;
+  double ramp_dur_ = 0.0;
+  double ramp_u_ = 1.0;  // u of the last emitted value
   std::atomic<bool> stop_{false};
   std::thread thread_;
   std::atomic<bool> running_{false};

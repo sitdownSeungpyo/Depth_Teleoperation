@@ -4,6 +4,7 @@
 #include <chrono>
 #include <exception>
 #include <string>
+#include <utility>
 
 #include "itu/log.hpp"
 
@@ -20,8 +21,21 @@ double perf_now_seconds() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+namespace {
+// a at u <= 0, b at u >= 1 (exactly), linear in between. (Python: _blend)
+double blend(double a, double b, double u) {
+  if (u <= 0.0) return a;
+  if (u >= 1.0) return b;
+  return a * (1.0 - u) + b * u;
+}
+}  // namespace
+
 InterpolatingPublisherBase::InterpolatingPublisherBase(int rate_hz)
-    : dt_(1.0 / rate_hz), rate_hz_(rate_hz) {}
+    : dt_(1.0 / rate_hz), rate_hz_(rate_hz), clock_([] { return perf_now_seconds(); }) {}
+
+void InterpolatingPublisherBase::set_clock(std::function<double()> clock) {
+  clock_ = clock ? std::move(clock) : std::function<double()>([] { return perf_now_seconds(); });
+}
 
 InterpolatingPublisherBase::~InterpolatingPublisherBase() { stop_internal(); }
 
@@ -34,6 +48,9 @@ void InterpolatingPublisherBase::start() {
 #endif
   stop_ = false;
   faulted_ = false;
+  // A new session never continues the previous one's ramp (the robot may have
+  // moved meanwhile): its first tick emits the current target exactly.
+  ramp_valid_ = false;
   try {
     thread_ = std::thread(&InterpolatingPublisherBase::loop, this);
   } catch (...) {
@@ -60,6 +77,7 @@ void InterpolatingPublisherBase::stop_internal() {
 void InterpolatingPublisherBase::stop() { stop_internal(); }
 
 void InterpolatingPublisherBase::set_target(const JointCommand& command) {
+  const double arrival = clock_();
   std::lock_guard<std::mutex> lk(mtx_);
   // Re-arm the stale warning only for a NEW setpoint: SafetyLayer's hold
   // re-sends the same command (same timestamp and positions) every cycle, which
@@ -69,12 +87,12 @@ void InterpolatingPublisherBase::set_target(const JointCommand& command) {
                     next_->positions == command.positions;
   if (!next_.has_value()) {
     prev_ = command;
-    prev_is_next_ = true;
   } else {
     prev_ = next_;
-    prev_is_next_ = false;
   }
   next_ = command;
+  next_arrival_ = arrival;
+  ++seq_;
   if (!same) stale_warned_ = false;
 }
 
@@ -84,30 +102,47 @@ std::optional<JointCommand> InterpolatingPublisherBase::current() {
 }
 
 std::optional<JointCommand> InterpolatingPublisherBase::interpolate(double now) {
-  std::optional<JointCommand> prev, nxt;
-  bool stale_warned, prev_is_next;
+  bool fresh = false, stale_warned = false;
+  double nxt_ts = 0.0, prev_ts = 0.0, nxt_sft = 0.0, arrival = 0.0;
+  std::uint64_t seq = 0;
+  JointMap new_to;
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    prev = prev_;
-    nxt = next_;
+    if (!next_.has_value()) return std::nullopt;
+    nxt_ts = next_->timestamp;
+    nxt_sft = next_->source_frame_ts;
+    prev_ts = prev_.has_value() ? prev_->timestamp : nxt_ts;
+    seq = seq_;
+    arrival = next_arrival_;
     stale_warned = stale_warned_;
-    prev_is_next = prev_is_next_;
+    fresh = !ramp_valid_ || seq != ramp_seq_;
+    if (fresh) new_to = next_->positions;  // copied only per new target
   }
-  if (!nxt.has_value()) return std::nullopt;
 
-  auto hold = [&]() {
-    JointCommand c;
-    c.timestamp = now;
-    c.positions = nxt->positions;
-    c.source_frame_ts = nxt->source_frame_ts;
-    return c;
-  };
+  if (fresh) {
+    // New target: ramp from the value last emitted (no jump), over one
+    // setpoint period, starting at its arrival.
+    JointMap from;  // empty when nothing was emitted yet: the target exactly
+    if (ramp_valid_) {
+      for (const auto& [joint, to] : ramp_to_) {
+        const auto it = ramp_from_.find(joint);
+        from[joint] = blend(it != ramp_from_.end() ? it->second : to, to, ramp_u_);
+      }
+    }
+    ramp_from_ = std::move(from);
+    ramp_to_ = std::move(new_to);
+    ramp_valid_ = true;
+    ramp_seq_ = seq;
+    ramp_u_ = 0.0;
+    ramp_t0_ = arrival;
+    const double span = nxt_ts - prev_ts;
+    // Not (0 < span <= threshold), NaN included: no ramp. Covers a re-sent
+    // target (span 0: SafetyLayer hold / E-stop, immediate).
+    ramp_dur_ = (span > 0.0 && span <= kStaleInputThresholdS) ? span : 0.0;
+  }
 
-  if (!prev.has_value() || prev_is_next) return hold();
-
-  const double span = std::max(nxt->timestamp - prev->timestamp, 1e-6);
-  const double age = now - nxt->timestamp;
-  if (age > kStaleInputThresholdS) {
+  double u = 1.0;
+  if (now - nxt_ts > kStaleInputThresholdS) {
     if (!stale_warned) {
       log_message(LogLevel::Warn,
                   "publisher input is stale (>" +
@@ -116,17 +151,26 @@ std::optional<JointCommand> InterpolatingPublisherBase::interpolate(double now) 
       std::lock_guard<std::mutex> lk(mtx_);
       stale_warned_ = true;
     }
-    return hold();
+  } else if (ramp_dur_ > 0.0) {
+    u = (now - ramp_t0_) / ramp_dur_;
+    // Within [last u, 1]: a clock that steps back or a NaN `now` holds the last
+    // emitted value (never moves back toward the ramp start).
+    if (!(u >= ramp_u_)) {
+      u = ramp_u_;
+    } else if (!(u < 1.0)) {
+      u = 1.0;
+    }
   }
+  ramp_u_ = u;
 
-  const double u = std::clamp((now - prev->timestamp) / span, 0.0, 1.0);
+  // Joints only in the target are carried unchanged; joints no longer in it
+  // are dropped.
   JointCommand c;
   c.timestamp = now;
-  c.source_frame_ts = nxt->source_frame_ts;
-  for (const auto& [joint, value] : nxt->positions) {
-    auto it = prev->positions.find(joint);
-    c.positions[joint] =
-        (it != prev->positions.end()) ? it->second * (1.0 - u) + value * u : value;
+  c.source_frame_ts = nxt_sft;
+  for (const auto& [joint, to] : ramp_to_) {
+    const auto it = ramp_from_.find(joint);
+    c.positions[joint] = blend(it != ramp_from_.end() ? it->second : to, to, u);
   }
   return c;
 }
@@ -136,7 +180,7 @@ void InterpolatingPublisherBase::loop() {
   auto next_tick = steady_clock::now();
   const auto dt = duration_cast<steady_clock::duration>(duration<double>(dt_));
   while (!stop_.load()) {
-    const double now = perf_now_seconds();
+    const double now = clock_();
     auto cmd = interpolate(now);
     if (cmd.has_value()) {
       // Python: an exception in _emit ends the worker thread (reported by

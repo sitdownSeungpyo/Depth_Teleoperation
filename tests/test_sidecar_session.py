@@ -373,6 +373,56 @@ def test_slow_load_failure_sends_fatal_error_and_bye_and_exits_5() -> None:
         s.close()
 
 
+def test_send_failure_with_queued_frame_does_not_deadlock() -> None:
+    # Regression: a failed sendall (peer reset) called _fail() while _send_lock was held;
+    # _fail() sends the queued frame's "dropped" RESULT through send(), which re-acquired
+    # the same non-reentrant lock on the same thread -> self-deadlock, and every later
+    # send (the main thread's next RESULT) blocked forever, so run() never returned.
+    from itu_sidecar.connection import EXIT_LOST, InFrame, Session
+
+    class ResetSocket:
+        def __init__(self) -> None:
+            self.sendall_calls = 0
+            self.shutdowns = 0
+
+        def sendall(self, data: bytes) -> None:
+            self.sendall_calls += 1
+            raise ConnectionResetError(10054, "connection reset by peer")
+
+        def shutdown(self, how: int) -> None:
+            self.shutdowns += 1
+
+    session = Session("127.0.0.1", 1, TOKEN, engine=None)  # type: ignore[arg-type]
+    sock = ResetSocket()
+    session.sock = sock  # type: ignore[assignment]
+    session.inbox.put(InFrame(P.FrameHeader(7, 7000, 4, 2, 12), bytes(24), 0))
+
+    def heartbeat() -> bool:
+        return session.send(
+            T.HEARTBEAT,
+            {
+                "state": "ready",
+                "sent_ns": 0,
+                "frames_in": 1,
+                "frames_out": 0,
+                "dropped": 0,
+                "last_infer_ms": None,
+            },
+        )
+
+    for _ in range(2):  # the failing send, then a later send from another thread
+        out: list[bool] = []
+        th = threading.Thread(target=lambda out=out: out.append(heartbeat()), daemon=True)
+        th.start()
+        th.join(timeout=2.0)
+        assert not th.is_alive(), "send() deadlocked after a send failure"
+        assert out == [False]
+    assert session.stop.is_set() and session.exit_code == EXIT_LOST
+    assert sock.shutdowns >= 1
+    # the queued frame's "dropped" RESULT was attempted (and failed on the dead socket)
+    assert sock.sendall_calls == 3 and session.dropped == 0
+
+
 def test_usage_errors_exit_2(tmp_path: Path) -> None:
     def run(*args: str, token: str | None = TOKEN) -> int:
         env = dict(os.environ)

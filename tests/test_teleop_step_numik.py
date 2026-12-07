@@ -355,6 +355,7 @@ def test_mode_a_hold_pose_is_union_of_filtered(cfg: dict[str, Any]) -> None:
     step._remember_filtered(JointCommand(1.0, {"r_elbow": 0.1, "l_elbow": 0.2}, source_frame_ts=1.0))
     step._remember_filtered(JointCommand(1.1, {"r_elbow": 0.3}, source_frame_ts=1.1))
     step._last_usable_t = 1.1
+    step._loss_commanding = True  # as after a tracked, sent cmd frame
     assert step.on_source_timeout(1.2).stage == "source_lost"
     assert spy.calls == [("update", {"r_elbow": 0.3, "l_elbow": 0.2})]
 
@@ -410,3 +411,80 @@ def test_safety_layer_receives_only_finite_commands(cfg: dict[str, Any]) -> None
         vclock.t = it.t
         step.on_frame(it.frame, now=it.t, gravity_up=g)
     assert pub.sent and all(all(math.isfinite(v) for v in c.positions.values()) for c in pub.sent)
+
+
+def test_withheld_frames_do_not_fake_a_deadman_release(
+    cfg: dict[str, Any], frames: list[SkeletonFrame]
+) -> None:
+    """Mode N (no calibration: withheld from frame 0) on hardware rules: HOLD
+    latched by the first acquisition, deadman held throughout, no pose feedback
+    until the read at t = 0.5 s. The withheld frames used to pass deadman=False
+    into update(), recording a release, so the HOLD cleared at the seed frame
+    without the operator letting go (test_hw_safety_rr22 test_r7_*; C++
+    ControlPipeline.ReviewR7NumikWithheldFramesDoNotFakeARelease)."""
+    from core.safety import SafetyLayer
+    from core.teleop_step import build_filter, build_safety_config
+
+    clock = [0.0]
+
+    class Pub:
+        def __init__(self) -> None:
+            self.sent: list[tuple[float, dict[str, float]]] = []
+            self.feedback_on = False
+
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+
+        def set_target(self, c: JointCommand) -> None:
+            self.sent.append((clock[0], dict(c.positions)))
+
+        def current_joint_state(self) -> dict[str, float]:
+            return dict(pose_a) if self.feedback_on else {}
+
+    class Hotkey:
+        held = True
+
+        def is_pressed(self, k: str) -> bool:
+            return k == "space" and self.held
+
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+
+    limits = build_filter(cfg).limiter.limits
+    pose_a = {j: 0.0 for j in limits}
+    caps = {j: lim.max_velocity * DT for j, lim in limits.items()}
+    pub, hk = Pub(), Hotkey()
+    scfg = replace(build_safety_config(cfg, DT, True, "mock"), watchdog_thread=False,
+                   require_reference=True, deadman_key="space")
+    safety = SafetyLayer(pub, scfg, hotkey=hk, clock=lambda: clock[0])
+
+    def answer(side: str) -> dict[str, float]:
+        p = side[0]
+        return {f"{p}_shoulder_pitch_joint": 0.4, f"{p}_elbow_joint": 0.8}
+
+    step = TeleopStep(cfg, safety, cycle_dt=DT, mode="numik", robot_model=FakeModel(answer),  # type: ignore[arg-type]
+                      publisher_kind="mock")
+    g = _gravity(cfg)
+    holds: list[str | None] = []
+    stages: list[str] = []
+    safety.start()
+    step.start(0.0)
+    try:
+        for k in range(50):
+            clock[0] = k * DT
+            hk.held = not 40 <= k < 42  # a real release at frames 40-41, press at 42
+            pub.feedback_on = k >= 10
+            f = replace(frames[k], timestamp=clock[0], operator_reacquired=k == 0)
+            stages.append(step.on_frame(f, now=clock[0], gravity_up=g).stage)
+            holds.append(safety.hold_latched())
+            if k < 42:
+                assert pub.sent == [], k  # before: commands from the seed frame (15)
+    finally:
+        safety.stop()
+    assert stages[:15] == ["cmd"] * 15  # withheld frames ran update()
+    assert holds[:42] == ["operator re-acquired"] * 42  # before: cleared at frame 15
+    assert holds[42] is None
+    assert pub.sent and pub.sent[0][0] == 42 * DT
+    for j, v in pub.sent[0][1].items():
+        assert abs(v - pose_a[j]) <= caps[j] + 1e-9, j
+    assert not safety.debug_state()["estopped"]

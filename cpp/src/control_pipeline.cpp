@@ -639,7 +639,7 @@ void ControlPipeline::remember_raw(const JointMap& raw) {
   }
 }
 
-bool ControlPipeline::resync_after_interruption(double now) {
+std::pair<bool, bool> ControlPipeline::resync_after_interruption(double now) {
   const SafetyLayer::DebugState st = safety_->debug_state();
   // One deadman sample per frame: the same reading decides "paused" here
   // (hold_pending too) and goes to this frame's update(), so a press landing
@@ -656,8 +656,23 @@ bool ControlPipeline::resync_after_interruption(double now) {
     avoid_stalled_.clear();  // not commanding: no stall episode
     avoid_stalled_since_.clear();
   }
-  if (!resync_ || paused) return held;
-  const JointMap sent = safety_->sent_pose();
+  if (!resync_ || paused) return {held, false};
+  // Nothing sent yet (e.g. the first deadman press after calibrating with it
+  // released, while the filter tracked the operator): from the pose feedback
+  // (hardware) instead; canonical only when there is neither — on hardware
+  // (require_reference) never: keep the resync armed and withhold this frame
+  // (the filter tracked the operator; the slew stage would move from the robot
+  // pose toward it once a feedback read succeeds). The deadman sample stays the
+  // real one: update() must never see a made-up release. Python
+  // _resync_after_interruption.
+  JointMap sent = safety_->sent_pose();
+  if (sent.empty()) {
+    sent = safety_->initial_reference_pose();
+    if (!sent.empty())
+      seeded_ = true;  // the start seed is this reseed
+    else if (safety_->require_reference())
+      return {held, true};
+  }
   if (!sent.empty()) {
     filter_.reseed(sent, now - cfg_.cycle_dt);  // one normal cycle step from the sent pose
     for (const auto& [j, v] : sent) ik_seed_[j] = v;
@@ -671,7 +686,7 @@ bool ControlPipeline::resync_after_interruption(double now) {
     if (g != 0.0) last_raw_[j] = v / g;
   }
   resync_ = false;
-  return held;
+  return {held, false};
 }
 
 void ControlPipeline::on_operator_reacquired() {
@@ -740,10 +755,37 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   c.timestamp = now;
   c.positions = last_filtered_->positions;
   c.source_frame_ts = last_filtered_->source_frame_ts;
-  resync_ = true;           // resume from the sent pose, canonical decomposition
-  if (lost_for >= cfg_.hold_after_loss_s)
+  // Resync (restart from the sent pose) only when the loss changed what was
+  // sent: HOLD, the D8 ramp, or update() not tracking the last filtered
+  // command. A single dropped frame re-sends it and the filter continues
+  // without a restart from rest (Python TeleopStep.on_source_timeout).
+  if (lost_for >= cfg_.hold_after_loss_s) {
     safety_->latch_hold("source lost");  // HOLD until a deadman release -> press
-  safety_->update(c, 0.0, std::nullopt);  // grace, then ramp to safe_pose
+    resync_ = true;
+  }
+  // The update may track last_filtered_ only while it continues what was being
+  // commanded (the last cmd frame tracked from a reseeded filter and sent, no
+  // release / E-stop since). Otherwise the filter state was never reseeded from
+  // the robot: the real deadman sample with withhold (liveness, E-stop key, HOLD
+  // bookkeeping; nothing commanded), or the plain update while the HOLD stays
+  // latched through it (its HOLD path commands only the sent pose or the D8
+  // ramp from it); the resync stays armed (Python TeleopStep.on_source_timeout).
+  const bool held = safety_->deadman_held();  // this call's sample (as a frame's)
+  bool tracked = false;
+  if (loss_commanding_) {
+    tracked = safety_->update_tracked(c, 0.0, held);  // grace, then ramp
+    // A release (or E-stop) ends what was being commanded: a later press must
+    // not resume toward last_filtered_.
+    if (!(held && safety_->deadman_held()) || safety_->debug_state().estopped)
+      loss_commanding_ = false;
+  } else {
+    if (safety_->hold_pending(held))
+      safety_->update_tracked(c, 0.0, held);  // HOLD path: never tracks c
+    else
+      safety_->update_withheld(c, 0.0, held);
+    resync_ = true;
+  }
+  if (!tracked || safety_->debug_state().ramping) resync_ = true;
   if (lost_for >= cfg_.source_estop_s) safety_->trigger_estop("source lost");
   return res;
 }
@@ -777,17 +819,25 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
     return res;
   }
 
-  const bool deadman = resync_after_interruption(now);
-  if (!seeded_ && !last_filtered_) {
+  auto [deadman, withhold] = resync_after_interruption(now);
+  const bool hw_unseeded =
+      !seeded_ && safety_->require_reference() && safety_->sent_pose().empty();
+  if (!seeded_ && (!last_filtered_ || hw_unseeded)) {
     // Hardware (require_reference) with pose feedback: start from the robot pose.
+    // Retried on aligned frames until the feedback is there (the bus read is
+    // rate-limited by initial_reference_pose()); on hardware nothing is
+    // commanded before it (also with the deadman held from the start, when no
+    // resync runs). Python TeleopStep.on_frame.
     const JointMap pose = safety_->initial_reference_pose();
     if (!pose.empty()) {
       filter_.reseed(pose, now - cfg_.cycle_dt);
       for (const auto& [j, v] : pose) ik_seed_[j] = v;
+      seeded_ = true;
+    } else if (hw_unseeded) {
+      withhold = true;  // update() holds (nothing sent); seed retried next frame
     }
-    seeded_ = true;
   }
-  if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res), deadman);
+  if (ik_ != nullptr) return numik_frame(frame, aligned, now, std::move(res), deadman, withhold);
 
   if (!calibration_) {
     collector_.push(aligned);
@@ -882,8 +932,15 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   // Not tracked although the resync sample said held (e.g. update()'s own
   // deadman read saw a release): reseed on the next commanding frame
-  // (re-review #7 F3; Python TeleopStep).
-  if (!safety_->update_tracked(cmd, res.mean_confidence, deadman)) resync_ = true;
+  // (re-review #7 F3; Python TeleopStep). A withheld frame is never tracked.
+  const bool tracked = withhold ? safety_->update_withheld(cmd, res.mean_confidence, deadman)
+                                : safety_->update_tracked(cmd, res.mean_confidence, deadman);
+  if (!tracked) resync_ = true;
+  // A source loss after this frame may continue it only if it was tracked from
+  // a reseeded filter and sent (on hardware: something was sent). last_filtered_
+  // is recorded either way (it arms the source-loss HOLD / E-stop).
+  loss_commanding_ = !(resync_ || withhold) &&
+                     (!safety_->require_reference() || !safety_->sent_pose().empty());
   remember_filtered(cmd);
   last_usable_t_ = now;
   for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // the avoidance tracks from it
@@ -925,7 +982,8 @@ void check_numik_publisher(const YAML::Node& cfg, const std::string& publisher_k
 
 // Mode N (mirror of TeleopStep._numik_frame).
 StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned,
-                                        double now, StepResult res, bool deadman) {
+                                        double now, StepResult res, bool deadman,
+                                        bool withhold) {
   struct ArmPoints {
     const char* side;
     Eigen::Vector3d sh, el, wr;
@@ -988,8 +1046,15 @@ StepResult ControlPipeline::numik_frame(const SkeletonFrame& frame, const Aligne
   JointCommand cmd = filter_(targets, now, frame.timestamp);
   // Not tracked although the resync sample said held (e.g. update()'s own
   // deadman read saw a release): reseed on the next commanding frame
-  // (re-review #7 F3; Python TeleopStep).
-  if (!safety_->update_tracked(cmd, res.mean_confidence, deadman)) resync_ = true;
+  // (re-review #7 F3; Python TeleopStep). A withheld frame is never tracked.
+  const bool tracked = withhold ? safety_->update_withheld(cmd, res.mean_confidence, deadman)
+                                : safety_->update_tracked(cmd, res.mean_confidence, deadman);
+  if (!tracked) resync_ = true;
+  // A source loss after this frame may continue it only if it was tracked from
+  // a reseeded filter and sent (on hardware: something was sent). last_filtered_
+  // is recorded either way (it arms the source-loss HOLD / E-stop).
+  loss_commanding_ = !(resync_ || withhold) &&
+                     (!safety_->require_reference() || !safety_->sent_pose().empty());
   remember_filtered(cmd);
   last_usable_t_ = now;
   for (const auto& [j, v] : cmd.positions) ik_seed_[j] = v;  // next frame warm-starts here

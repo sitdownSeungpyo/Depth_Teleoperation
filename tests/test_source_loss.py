@@ -101,6 +101,7 @@ def test_on_source_timeout_rule(cfg: dict[str, Any]) -> None:
     # after a cmd: conf-0 update of the last filtered command, stamped `now`
     step._last_filtered = JointCommand(timestamp=11.0, positions={"r_elbow": 0.4}, source_frame_ts=11.0)
     step._last_usable_t = 11.0
+    step._loss_commanding = True  # as after a tracked, sent cmd frame
     spy.calls.clear()
     assert step.on_source_timeout(11.05) is None
     step.on_source_timeout(11.1)

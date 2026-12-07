@@ -638,6 +638,35 @@ TEST(Safety, FeedbackReadBackoffWhileReferenceMissing) {
   EXPECT_EQ(cap.count(LogLevel::Warn, "pose feedback unavailable for a"), 1);
 }
 
+// Review R2 (Python test_hw_safety_rr22
+// test_r2_initial_reference_pose_reads_at_most_once_per_retry_interval): the
+// pipeline retries initial_reference_pose() every aligned frame; the bus is
+// read at most once per kFeedbackRetryS after a read that returned nothing.
+TEST(Safety, ReviewR2InitialReferencePoseReadsOncePerRetryInterval) {
+  LogCapture cap;
+  CountingFeedbackPublisher pub;  // no feedback
+  FakeHotkey hot;
+  double t = 0.0;
+  auto cfg = base_cfg();
+  cfg.cycle_dt_s = 1.0 / 60.0;
+  cfg.require_reference = true;
+  SafetyLayer s(&pub, cfg, &hot, [&t] { return t; });
+  s.start();
+  const int start_reads = pub.feedback_calls;
+  for (int i = 0; i < 120; ++i) {  // 2 s at 60 Hz
+    t = i / 60.0;
+    EXPECT_TRUE(s.initial_reference_pose().empty());
+  }
+  EXPECT_EQ(pub.feedback_calls - start_reads, 4);  // t = 0, 0.5, 1.0, 1.5 (before: 120)
+  EXPECT_EQ(cap.count(LogLevel::Warn, "pose feedback unavailable (filter start reference)"), 1);
+  pub.pose = JointMap{{"a", 0.25}};
+  t = 2.0;  // due (last failed read at 1.5)
+  EXPECT_EQ(s.initial_reference_pose(), (JointMap{{"a", 0.25}}));
+  t = 2.0 + 1.0 / 60.0;  // a successful read sets no backoff
+  EXPECT_EQ(s.initial_reference_pose(), (JointMap{{"a", 0.25}}));
+  s.stop();
+}
+
 TEST(Safety, FeedbackBackoffClearedOnceFeedbackCoversJoint) {
   CountingFeedbackPublisher pub;
   FakeHotkey hot;

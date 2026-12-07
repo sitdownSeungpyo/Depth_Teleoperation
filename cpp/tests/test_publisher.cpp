@@ -57,10 +57,19 @@ void expect_cmd_eq(const JointCommand& got, const golden::json& exp, const std::
 }
 }  // namespace
 
+// The golden data records each set_target's arrival on the publisher clock;
+// replay it through set_clock().
 TEST(Publisher, InterpolateGolden) {
   LOAD_GOLDEN_OR_SKIP("publisher.json", data);
-  MockPublisher mp;  // not started — interpolate() is pure
+  double t = 0.0;
+  MockPublisher mp;  // not started — interpolate() called directly
+  mp.set_clock([&t] { return t; });
+  t = data["arrivalA"].get<double>();
   mp.set_target(cmd_from_json(data["cmdA"]));
+  auto w = mp.interpolate(data["warm"]["now"].get<double>());
+  ASSERT_TRUE(w.has_value());
+  expect_cmd_eq(*w, data["warm"]["expected"], "warm");
+  t = data["arrivalB"].get<double>();
   mp.set_target(cmd_from_json(data["cmdB"]));
   const auto& nows = data["nows"];
   const auto& interp = data["interp"];
@@ -73,7 +82,9 @@ TEST(Publisher, InterpolateGolden) {
 
 TEST(Publisher, InterpolateSingleSetpointGolden) {
   LOAD_GOLDEN_OR_SKIP("publisher.json", data);
+  const double arrival = data["single"]["arrival"].get<double>();
   MockPublisher mp;
+  mp.set_clock([arrival] { return arrival; });
   mp.set_target(cmd_from_json(data["single"]["cmd"]));
   auto c = mp.interpolate(data["single"]["now"].get<double>());
   ASSERT_TRUE(c.has_value());
@@ -291,7 +302,7 @@ TEST(Publisher, UdpLocalhostDeliversPythonPayloadAndRestarts) {
     c2.positions = {{"j1", 0.5}, {"j2", -0.25}};
     up.set_target(c2);  // second setpoint: prev=c, next=c2
     c2.timestamp = perf_now_seconds();
-    up.set_target(c2);  // prev=c2@0, next=c2@now: u clamps to 1 -> exactly c2 values
+    up.set_target(c2);  // first tick after start() emits the current target exactly
     up.start();
     bool restarted = false;
     for (int i = 0; i < 50 && !restarted; ++i) {
@@ -379,16 +390,20 @@ TEST(Publisher, StaleInputWarnsOncePerSetpoint) {
   EXPECT_EQ(cap.count(LogLevel::Warn, "publisher input is stale"), 3);
 }
 
-// Interleaved set_target / interpolate timing sequence: none yet, single
-// setpoint hold, u clamped to [0,1], stale hold, zero span, joints only in prev
-// (dropped) / only in next (carried).
+// Interleaved set_target (at the recorded arrival time) / interpolate sequence:
+// none yet, first target exact, ramp + hold before arrival, mid-ramp retarget,
+// joints dropped / carried, the snap cases (span 0, < 0, > stale threshold,
+// re-sent target), stale on arrival / mid-ramp, clock step back.
 TEST(Publisher, InterpolateTimingSequenceGolden) {
   LOAD_GOLDEN_OR_SKIP("publisher.json", data);
-  MockPublisher mp;  // not started — interpolate() is pure
+  double t = 0.0;
+  MockPublisher mp;  // not started — interpolate() called directly
+  mp.set_clock([&t] { return t; });
   int i = 0;
   for (const auto& op : data["ops"]) {
     const std::string ctx = "op " + std::to_string(i++);
     if (op["op"] == "set") {
+      t = op["arrival"].get<double>();
       mp.set_target(cmd_from_json(op["cmd"]));
       continue;
     }
@@ -400,4 +415,154 @@ TEST(Publisher, InterpolateTimingSequenceGolden) {
       expect_cmd_eq(*c, op["expected"], ctx);
     }
   }
+}
+
+// Ramp semantics (mirrors tests/test_publisher_interpolation.py): ramp from the
+// last emitted value to the newest target over one setpoint period, starting
+// when the target arrives (set_target, on the injected publisher clock).
+namespace {
+struct RampRig {
+  double t = 0.0;
+  MockPublisher mp;
+  RampRig() { mp.set_clock([this] { return t; }); }
+  void send(double pos, double ts, double arrival) {
+    JointCommand c;
+    c.timestamp = ts;
+    c.source_frame_ts = ts;
+    c.positions = {{"j", pos}};
+    t = arrival;
+    mp.set_target(c);
+  }
+  double at(double now) {
+    auto c = mp.interpolate(now);
+    EXPECT_TRUE(c.has_value());
+    if (!c.has_value()) return std::nan("");
+    if (!std::isnan(now)) EXPECT_EQ(c->timestamp, now);
+    return c->positions.at("j");
+  }
+};
+}  // namespace
+
+TEST(Publisher, RampReviewExampleInterpolatesInsteadOfStepping) {
+  RampRig r;
+  r.send(0.0, 10.000, 10.001);
+  EXPECT_EQ(r.at(10.010), 0.0);  // first target: nothing emitted yet -> exact
+  r.send(0.1, 10.033, 10.034);
+  const double span = 10.033 - 10.000;
+  const double v = r.at(10.036);  // old formula: u = 1.09 -> 0.1 at once
+  EXPECT_NEAR(v, 0.1 * (10.036 - 10.034) / span, 1e-12);
+  EXPECT_GT(v, 0.0);
+  EXPECT_LT(v, 0.01);
+  EXPECT_NEAR(r.at(10.050), 0.1 * (10.050 - 10.034) / span, 1e-12);
+  EXPECT_EQ(r.at(10.034 + span), 0.1);  // reaches the target within one span
+  EXPECT_EQ(r.at(10.150), 0.1);         // and stays (age 0.117 s: not stale)
+}
+
+TEST(Publisher, RampRetargetMidRampStartsFromLastEmitted) {
+  RampRig r;
+  r.send(0.0, 10.000, 10.001);
+  r.at(10.010);
+  r.send(0.1, 10.033, 10.034);
+  const double last = r.at(10.050);
+  EXPECT_NEAR(last, 0.1 * 0.016 / 0.033, 1e-12);
+  r.send(-0.05, 10.052, 10.053);  // early frame reversing: span 0.019
+  EXPECT_NEAR(r.at(10.053), last, 1e-15);  // no jump on arrival
+  const double mid = r.at(10.053 + 0.0095);  // u = 0.5 from the last EMITTED value
+  EXPECT_NEAR(mid, last + 0.5 * (-0.05 - last), 1e-12);
+  EXPECT_GT(mid, -0.05);
+  EXPECT_LT(mid, last);
+  EXPECT_EQ(r.at(10.053 + 0.019), -0.05);
+  EXPECT_EQ(r.at(10.100), -0.05);
+}
+
+TEST(Publisher, RampResendOfCurrentTargetSnaps) {
+  // SafetyLayer hold / E-stop re-sends the last sent command: no added latency.
+  RampRig r;
+  r.send(0.0, 5.0, 5.001);
+  r.at(5.002);
+  r.send(1.0, 5.033, 5.034);
+  const double v = r.at(5.040);
+  EXPECT_GT(v, 0.0);
+  EXPECT_LT(v, 1.0);
+  r.send(1.0, 5.033, 5.041);  // same command again: span 0
+  EXPECT_EQ(r.at(5.041), 1.0);
+}
+
+TEST(Publisher, RampDegenerateSpanSnapsToTarget) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // span == 0 (new positions), span < 0, non-finite timestamp, span > stale threshold
+  const double ts_b[] = {5.0, 4.9, nan, 5.0 + kStaleInputThresholdS + 0.05};
+  for (double tb : ts_b) {
+    RampRig r;
+    r.send(0.0, 5.0, 5.001);
+    r.at(5.002);
+    const double arr = (std::isfinite(tb) && tb > 5.1) ? 5.3 : 5.01;
+    r.send(1.0, tb, arr);
+    EXPECT_EQ(r.at(arr + 0.001), 1.0) << "ts_b " << tb;
+  }
+}
+
+TEST(Publisher, RampFirstTargetSnapsAndNoneBeforeAny) {
+  RampRig r;
+  EXPECT_FALSE(r.mp.interpolate(1.0).has_value());
+  r.send(0.7, 1.0, 1.01);
+  EXPECT_EQ(r.at(1.01), 0.7);
+}
+
+TEST(Publisher, RampClockBackwardsAndNanNowHoldLastEmitted) {
+  RampRig r;
+  r.send(0.0, 5.0, 5.001);
+  r.at(5.002);
+  r.send(1.0, 5.033, 5.034);
+  const double v = r.at(5.0505);  // u = 0.5
+  EXPECT_NEAR(v, 0.5, 1e-9);
+  EXPECT_NEAR(r.at(5.0), v, 1e-12);  // before arrival: hold, no jump back
+  auto c = r.mp.interpolate(std::numeric_limits<double>::quiet_NaN());
+  ASSERT_TRUE(c.has_value());
+  ASSERT_TRUE(std::isfinite(c->positions.at("j")));
+  EXPECT_NEAR(c->positions.at("j"), v, 1e-12);
+}
+
+TEST(Publisher, RampLateTargetHeldExactly) {
+  RampRig r;
+  r.send(0.0, 5.0, 5.001);
+  r.at(5.002);
+  r.send(1.0, 5.033, 5.30);  // already older than the stale threshold
+  EXPECT_EQ(r.at(5.301), 1.0);
+}
+
+TEST(Publisher, RampJointSetChangesCarryAndDrop) {
+  RampRig r;
+  JointCommand a, b;
+  a.timestamp = 1.0;
+  a.source_frame_ts = 0.9;
+  a.positions = {{"a", 0.0}, {"b", 1.0}};
+  b.timestamp = 1.1;
+  b.source_frame_ts = 1.05;
+  b.positions = {{"a", 1.0}, {"c", 0.5}};
+  r.t = 1.0;
+  r.mp.set_target(a);
+  r.mp.interpolate(1.0);
+  r.t = 1.1;
+  r.mp.set_target(b);
+  auto c = r.mp.interpolate(1.15);
+  ASSERT_TRUE(c.has_value());
+  ASSERT_EQ(c->positions.size(), 2u);  // b (only in the old target) dropped
+  EXPECT_NEAR(c->positions.at("a"), 0.5, 1e-12);
+  EXPECT_EQ(c->positions.at("c"), 0.5);  // only in the new target: carried
+  EXPECT_EQ(c->source_frame_ts, 1.05);
+}
+
+TEST(Publisher, RampRestartDoesNotResumeStaleRamp) {
+  RampRig r;
+  r.send(0.0, 5.0, 5.001);
+  r.at(5.002);
+  r.send(1.0, 5.033, 5.034);
+  const double v = r.at(5.040);
+  EXPECT_GT(v, 0.0);
+  EXPECT_LT(v, 1.0);
+  r.t = 5.041;
+  r.mp.start();
+  r.mp.stop();
+  EXPECT_EQ(r.at(5.041), 1.0);
 }

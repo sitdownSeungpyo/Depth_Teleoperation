@@ -62,6 +62,15 @@ class SafetyCalls {
     update(command, mean_confidence, deadman_sample);
     return true;
   }
+  // A frame the pipeline withholds (hardware, nothing to (re)seed from):
+  // SafetyLayer::update with withhold — nothing commanded, liveness and the
+  // per-cycle checks run, the HOLD bookkeeping sees the real deadman_sample
+  // (Python TeleopStep._safety_update). Default (test spies, which have no
+  // HOLD state): update_tracked() with the sample false (not commanding).
+  virtual bool update_withheld(const JointCommand& command, double mean_confidence,
+                               bool /*deadman_sample*/) {
+    return update_tracked(command, mean_confidence, false);
+  }
   virtual void note_alive() = 0;
   virtual void trigger_estop(const std::string& reason) = 0;
   // Interruption check (TeleopStep._resync_after_interruption). Defaults: never
@@ -73,6 +82,9 @@ class SafetyCalls {
   virtual std::optional<std::string> hold_latched() const { return std::nullopt; }
   virtual bool hold_pending(bool /*deadman_sample*/) { return false; }
   virtual JointMap initial_reference_pose() { return {}; }
+  // SafetyLayer::require_reference (hardware); default false (test spies,
+  // Python getattr default).
+  virtual bool require_reference() const { return false; }
   // Robot the self-collision backstop checks (nullopt: none; test spies).
   virtual std::optional<std::string> self_collision_robot() const { return std::nullopt; }
 };
@@ -86,6 +98,9 @@ class SafetyLayerCalls final : public SafetyCalls {
   bool update_tracked(const JointCommand& c, double conf, std::optional<bool> deadman) override {
     return s_.update(c, conf, deadman);
   }
+  bool update_withheld(const JointCommand& c, double conf, bool deadman) override {
+    return s_.update(c, conf, deadman, /*withhold=*/true);
+  }
   void note_alive() override { s_.note_alive(); }
   void trigger_estop(const std::string& reason) override { s_.trigger_estop(reason); }
   SafetyLayer::DebugState debug_state() const override { return s_.debug_state(); }
@@ -95,6 +110,7 @@ class SafetyLayerCalls final : public SafetyCalls {
   std::optional<std::string> hold_latched() const override { return s_.hold_latched(); }
   bool hold_pending(bool deadman) override { return s_.hold_pending(deadman); }
   JointMap initial_reference_pose() override { return s_.initial_reference_pose(); }
+  bool require_reference() const override { return s_.require_reference(); }
   std::optional<std::string> self_collision_robot() const override {
     return s_.self_collision_robot();
   }
@@ -291,8 +307,10 @@ class ControlPipeline {
   void remember_filtered(const JointCommand& cmd);
   // TeleopStep._remember_raw / _resync_after_interruption.
   void remember_raw(const JointMap& raw);
-  // Returns this frame's single deadman sample (passed to its update()).
-  bool resync_after_interruption(double now);
+  // Returns {deadman, withhold}: this frame's single deadman sample (passed to
+  // its update()) and whether the frame is withheld (hardware, nothing to
+  // reseed from; update_withheld() with the same real sample).
+  std::pair<bool, bool> resync_after_interruption(double now);
   void init_retarget_limits();
   // Shared by both constructors (see above): a SafetyLayer self-collision
   // backstop alone holds arms at contact, so it needs the avoidance in front
@@ -303,7 +321,7 @@ class ControlPipeline {
   // operator HOLD after source_estop_s. No-op when avoidance is off.
   JointMap avoid_self_collision(const JointMap& targets, double now);
   StepResult numik_frame(const SkeletonFrame& frame, const AlignedFrame& aligned, double now,
-                         StepResult res, bool deadman);
+                         StepResult res, bool deadman, bool withhold);
 
   ControlPipelineConfig cfg_;
   std::unique_ptr<SafetyLayerCalls> owned_calls_;
@@ -323,6 +341,9 @@ class ControlPipeline {
   int arm_missing_r_ = 0, arm_missing_l_ = 0;
   bool resync_ = false;
   bool seeded_ = false;  // filter seeded from pose feedback before the first cmd
+  // The last cmd frame was tracked from a reseeded filter and sent: only then
+  // may a source timeout re-command last_filtered_ (TeleopStep._loss_commanding).
+  bool loss_commanding_ = false;
   // Retarget-unit soft limits (filter soft range / output_gain).
   std::map<std::string, std::pair<double, double>> retarget_limits_;
   // Joint limits the avoidance keeps: the filter soft limits, Mode N the IK limits.

@@ -252,7 +252,26 @@ JointMap SafetyLayer::initial_reference_pose() {
   JointMap pose;
   {
     std::lock_guard<std::mutex> lk(mtx_);
-    if (cfg_.require_reference) pose = robot_pose_locked();
+    if (cfg_.require_reference) {
+      const double now = clock_();
+      if (!feedback_retry_at_.has_value() || now >= *feedback_retry_at_) {
+        pose = robot_pose_locked();
+        if (pose.empty()) {
+          // Rate-limited like feedback_with_backoff_locked (shared timer): a
+          // failing read blocks for the bus timeout under this lock and counts
+          // toward the publisher's read-fail limit.
+          feedback_retry_at_ = now + kFeedbackRetryS;
+          if (!feedback_logged_at_.has_value() ||
+              now - *feedback_logged_at_ >= kFeedbackLogIntervalS) {
+            char tail[48];
+            std::snprintf(tail, sizeof(tail), "; retrying every %.1fs", kFeedbackRetryS);
+            log_message(LogLevel::Warn,
+                        std::string("pose feedback unavailable (filter start reference)") + tail);
+            feedback_logged_at_ = now;
+          }
+        }
+      }
+    }
   }
   flush_pending_estop();  // a penetrating start reference (C1a)
   return pose;
@@ -745,12 +764,12 @@ void SafetyLayer::log_nonfinite_locked(double now) {
 }
 
 bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
-                         std::optional<bool> deadman_sample) {
+                         std::optional<bool> deadman_sample, bool withhold) {
   check_estop_key();  // may latch (takes mtx_ itself) — must run before we lock
   bool tracked = false, raised = false;
   try {
     std::lock_guard<std::mutex> lk(mtx_);
-    tracked = update_locked(command, mean_confidence, deadman_sample);
+    tracked = update_locked(command, mean_confidence, deadman_sample, withhold);
     raised = pending_estop_.has_value();
   } catch (...) {
     // Also when update_locked threw (e.g. the publisher): latch what it raised,
@@ -763,7 +782,7 @@ bool SafetyLayer::update(const JointCommand& command, double mean_confidence,
 }
 
 bool SafetyLayer::update_locked(const JointCommand& command, double mean_confidence,
-                                std::optional<bool> deadman_sample) {
+                                std::optional<bool> deadman_sample, bool withhold) {
   const double now = clock_();
   if (!all_finite(command.positions)) {
     // Not a valid command: hold, and do NOT refresh liveness.
@@ -782,7 +801,7 @@ bool SafetyLayer::update_locked(const JointCommand& command, double mean_confide
       hold_latched_.reset();
     }
   }
-  if (estopped_.load() || !held) {
+  if (estopped_.load() || !held || withhold) {
     // Hold the last command actually sent; never synthesise a pose.
     hold_locked(now);
     return false;

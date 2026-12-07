@@ -41,7 +41,12 @@ class _LevelHK:
 
 
 class _FakePynput(PynputHotkey):
-    """PynputHotkey without pynput: key objects are the key names."""
+    """PynputHotkey without pynput: key objects are the key names; the key
+    state is the event level (a keyboard whose events are never lost; never
+    the real keyboard)."""
+
+    def __init__(self, keys: list[str]) -> None:
+        super().__init__(keys, key_state=lambda k: k in self._held, remote_session=lambda: False)
 
     def _normalise(self, key: Any) -> str | None:
         return key

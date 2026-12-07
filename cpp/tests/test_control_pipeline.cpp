@@ -36,23 +36,40 @@ YAML::Node default_cfg() { return load_config(kRepo + "/config/default.yaml"); }
 
 class SpySafety : public SafetyCalls {
  public:
-  void update(const JointCommand& c, double conf, std::optional<bool>) override {
+  void update(const JointCommand& c, double conf, std::optional<bool> d) override {
     calls.push_back("update");
     updates.push_back(c);
     confs.push_back(conf);
+    deadman_samples.push_back(d);
   }
   void note_alive() override { calls.push_back("note_alive"); }
   void trigger_estop(const std::string& reason) override {
     calls.push_back("trigger_estop:" + reason);
   }
+  bool update_tracked(const JointCommand& c, double conf, std::optional<bool> d) override {
+    update(c, conf, d);
+    return tracked;
+  }
   SafetyLayer::DebugState debug_state() const override { return state; }
   JointMap sent_pose() const override { return sent; }
+  bool deadman_held() override { return deadman; }
   void latch_hold(const std::string& reason) override { holds.push_back(reason); }
   std::optional<std::string> hold_latched() const override { return hold; }
   bool hold_pending(bool) override { return pending; }
+  JointMap initial_reference_pose() override {
+    ++reference_calls;
+    return reference;
+  }
+  bool require_reference() const override { return require_ref; }
+  bool require_ref = false;  // require_reference() as reported (hardware)
+  std::vector<std::optional<bool>> deadman_samples;  // per update()
   std::vector<std::string> holds;
   std::optional<std::string> hold;  // HOLD latch as reported
   bool pending = false;             // hold_pending() as reported
+  bool tracked = true;              // update_tracked() as reported
+  bool deadman = true;              // deadman_held() as reported
+  JointMap reference;               // pose feedback (initial_reference_pose)
+  int reference_calls = 0;
   void clear() {
     calls.clear();
     updates.clear();
@@ -589,6 +606,172 @@ TEST(ControlPipeline, ResyncAfterRampOrEstopReseedsFromSentPose) {
   EXPECT_GT(std::abs(after.filtered->positions.at("r_shoulder_pitch") -
                      last.filtered->positions.at("r_shoulder_pitch")),
             1.0 - cap - 1e-9);
+}
+
+// Review finding C (Python test_hw_safety_rr21 test_c_*): one dropped frame
+// (gap = source_timeout_s) must not restart the filter from rest; a timeout
+// that changed what was sent (update() not tracking, ramp, HOLD) still resyncs.
+// spy.sent is 1 rad off on r_shoulder_pitch: a resync shows as a jump to it.
+namespace {
+struct GapResult {
+  double last;   // r_shoulder_pitch of the last filtered command before the gap
+  double after;  // ... of the first frame after it
+  double sent;   // ... of the sent pose
+  double cap;    // one-cycle filter step
+};
+GapResult run_gap(Fixture& fx, double gap, const std::function<void()>& during = {}) {
+  const auto frames = tpose_frames();
+  const StepResult last = fx.run_until_cmd(frames, 32);
+  EXPECT_EQ(last.stage, Stage::Cmd);
+  JointMap sent = last.filtered->positions;
+  sent["r_shoulder_pitch"] += 1.0;
+  fx.spy.sent = sent;
+  const double now = frames[31].timestamp + gap;
+  if (during) during();
+  EXPECT_TRUE(fx.pipe.on_source_timeout(now));
+  fx.spy.state.ramping = false;
+  fx.spy.tracked = true;
+  SkeletonFrame f = frames[33];
+  f.timestamp = now;
+  const StepResult r = fx.pipe.on_frame(f, now, std::nullopt);
+  EXPECT_EQ(r.stage, Stage::Cmd);
+  return {last.filtered->positions.at("r_shoulder_pitch"), r.filtered->positions.at("r_shoulder_pitch"),
+          sent.at("r_shoulder_pitch"),
+          fx.cfg.limiter.limits.at("r_shoulder_pitch").max_velocity * fx.cfg.cycle_dt};
+}
+}  // namespace
+
+TEST(ControlPipeline, ReviewCSingleDroppedFrameDoesNotRestartTheFilter) {
+  Fixture fx;
+  const GapResult g = run_gap(fx, fx.cfg.source_timeout_s + 1e-4);
+  EXPECT_LT(std::abs(g.after - g.last), 0.5);  // before: reseeded to the sent pose (~1 rad)
+  EXPECT_TRUE(fx.spy.holds.empty());
+}
+
+TEST(ControlPipeline, ReviewCTimeoutResyncsWhenTheSendChanged) {
+  {
+    SCOPED_TRACE("update() did not track");
+    Fixture fx;
+    const GapResult g = run_gap(fx, fx.cfg.source_timeout_s + 1e-4, [&] { fx.spy.tracked = false; });
+    EXPECT_LE(std::abs(g.after - g.sent), g.cap + 1e-9);
+  }
+  {
+    SCOPED_TRACE("ramping");
+    Fixture fx;
+    const GapResult g = run_gap(fx, fx.cfg.source_timeout_s + 1e-4, [&] { fx.spy.state.ramping = true; });
+    EXPECT_LE(std::abs(g.after - g.sent), g.cap + 1e-9);
+  }
+  {
+    SCOPED_TRACE("HOLD (hold_after_loss_s)");
+    Fixture fx;
+    const GapResult g = run_gap(fx, fx.cfg.hold_after_loss_s + 0.01);
+    EXPECT_LE(std::abs(g.after - g.sent), g.cap + 1e-9);
+    EXPECT_FALSE(fx.spy.holds.empty());
+  }
+}
+
+// Review finding B (Python test_hw_safety_rr21 test_b_*): the first deadman
+// press with nothing sent reseeds from the pose feedback; the filter tracked
+// the operator (tpose) while the deadman was released through calibration.
+TEST(ControlPipeline, ReviewBFirstPressWithNothingSentReseedsFromFeedback) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  ASSERT_GE(frames.size(), 61u);
+  for (const auto& kv : fx.cfg.limiter.limits) fx.spy.reference[kv.first] = 0.0;  // robot pose
+  fx.spy.deadman = false;
+  StepResult before;
+  for (std::size_t k = 0; k < 60; ++k) before = fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+  ASSERT_EQ(before.stage, Stage::Cmd);
+  double far = 0.0;
+  for (const auto& [j, v] : before.filtered->positions) far = std::max(far, std::abs(v));
+  EXPECT_GT(far, 0.5);  // the filter tracks the operator, away from the robot
+  fx.spy.deadman = true;  // first press; sent_pose() still empty
+  const StepResult press = fx.pipe.on_frame(frames[60], frames[60].timestamp, std::nullopt);
+  ASSERT_EQ(press.stage, Stage::Cmd);
+  for (const auto& [j, v] : press.filtered->positions)
+    EXPECT_LE(std::abs(v), fx.cfg.limiter.limits.at(j).max_velocity * fx.cfg.cycle_dt + 1e-9) << j;
+}
+
+TEST(ControlPipeline, ReviewBStartSeedRetriedWhileFeedbackIsEmpty) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  for (std::size_t k = 0; k < 10; ++k) {
+    if (k == 5)
+      for (const auto& kv : fx.cfg.limiter.limits) fx.spy.reference[kv.first] = 0.0;
+    fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+  }
+  // frames 0..4 (empty) and 5 (seeded); before: once, never retried
+  EXPECT_EQ(fx.spy.reference_calls, 6);
+  EXPECT_EQ(fx.pipe.ik_seed().at("r_shoulder_pitch"), 0.0);
+}
+
+// Review R1 (Python test_hw_safety_rr22 test_r1_*): on hardware
+// (require_reference) a press with nothing sent and no pose feedback at that
+// frame keeps the resync armed and does not command (deadman sample false)
+// until feedback is there; then the filter restarts from the robot pose.
+TEST(ControlPipeline, ReviewR1PressWithoutFeedbackKeepsTheResyncArmed) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  ASSERT_GE(frames.size(), 66u);
+  JointMap robot;
+  for (const auto& kv : fx.cfg.limiter.limits) robot[kv.first] = 0.0;
+  fx.spy.require_ref = true;
+  fx.spy.reference = robot;  // seeded at frame 0
+  fx.spy.deadman = false;
+  for (std::size_t k = 0; k < 60; ++k) fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+  fx.spy.deadman = true;     // first press, nothing sent ...
+  fx.spy.reference.clear();  // ... and the bus read fails
+  for (std::size_t k = 60; k < 65; ++k) {
+    SCOPED_TRACE("frame " + std::to_string(k));
+    const StepResult r = fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    ASSERT_EQ(r.stage, Stage::Cmd);
+    ASSERT_FALSE(fx.spy.deadman_samples.empty());
+    EXPECT_EQ(fx.spy.deadman_samples.back(), std::optional<bool>(false));  // before: true
+  }
+  fx.spy.reference = robot;  // feedback back
+  const StepResult r = fx.pipe.on_frame(frames[65], frames[65].timestamp, std::nullopt);
+  ASSERT_EQ(r.stage, Stage::Cmd);
+  EXPECT_EQ(fx.spy.deadman_samples.back(), std::optional<bool>(true));
+  for (const auto& [j, v] : r.filtered->positions)  // before: the operator pose (resync consumed)
+    EXPECT_LE(std::abs(v), fx.cfg.limiter.limits.at(j).max_velocity * fx.cfg.cycle_dt + 1e-9) << j;
+}
+
+// Review R1, startup variant: the deadman held from the start (no resync
+// runs) and no feedback until after the first filtered command: nothing is
+// commanded until the start seed succeeds (before: the seed stopped retrying at
+// the first filtered command).
+TEST(ControlPipeline, ReviewR1DeadmanHeldFromStartWaitsForTheSeed) {
+  LogCapture logs;
+  Fixture fx;
+  const auto frames = tpose_frames();
+  ASSERT_GE(frames.size(), 41u);
+  fx.spy.require_ref = true;
+  for (std::size_t k = 0; k < 40; ++k) {
+    const StepResult r = fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    if (r.stage == Stage::Cmd) {
+      EXPECT_EQ(fx.spy.deadman_samples.back(), std::optional<bool>(false)) << k;
+    }
+  }
+  ASSERT_FALSE(fx.spy.deadman_samples.empty());  // frames 29..39 were Cmd
+  for (const auto& kv : fx.cfg.limiter.limits) fx.spy.reference[kv.first] = 0.0;
+  const StepResult r = fx.pipe.on_frame(frames[40], frames[40].timestamp, std::nullopt);
+  ASSERT_EQ(r.stage, Stage::Cmd);
+  EXPECT_EQ(fx.spy.deadman_samples.back(), std::optional<bool>(true));
+  for (const auto& [j, v] : r.filtered->positions)
+    EXPECT_LE(std::abs(v), fx.cfg.limiter.limits.at(j).max_velocity * fx.cfg.cycle_dt + 1e-9) << j;
+}
+
+TEST(ControlPipeline, ReviewR1SimWithoutReferenceStillRestartsCanonically) {
+  Fixture fx;  // spy.require_ref false (sim), no reference
+  const auto frames = tpose_frames();
+  fx.spy.deadman = false;
+  for (std::size_t k = 0; k < 60; ++k) fx.pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+  fx.spy.deadman = true;
+  fx.pipe.on_frame(frames[60], frames[60].timestamp, std::nullopt);
+  EXPECT_EQ(fx.spy.deadman_samples.back(), std::optional<bool>(true));  // commands at once
 }
 
 // hw-safety re-review #3 item 1: operator re-acquisition and a source loss
@@ -1171,4 +1354,424 @@ TEST(ControlPipelineConfig, Rr10PositionLimitsRequiredForNonSim) {
     EXPECT_FALSE(
         build_safety_config(partial, loop_dt, false, sim).position_limits.count("head_pitch"));
   }
+}
+
+// Review R1 + R2 with the real SafetyLayer (Python test_hw_safety_rr22
+// test_r1_press_with_empty_feedback_keeps_the_resync_armed /
+// test_r2_pipeline_seed_and_resync_retries_share_one_backoff): require_reference,
+// a bus whose reads can fail, reads and sends recorded on the virtual clock.
+namespace {
+class HiccupPublisher : public Publisher {
+ public:
+  explicit HiccupPublisher(const double* t) : t_(t) {}
+  void start() override {}
+  void stop() override {}
+  void set_target(const JointCommand& c) override { sent.emplace_back(*t_, c.positions); }
+  std::optional<JointMap> joint_state_feedback() override {
+    reads.push_back(*t_);
+    if (!on) return std::nullopt;
+    return pose;
+  }
+  bool on = true;
+  JointMap pose;
+  std::vector<double> reads;
+  std::vector<std::pair<double, JointMap>> sent;
+
+ private:
+  const double* t_;
+};
+
+struct HwRig {
+  HwRig()
+      : yaml(load_config(kRepo + "/config/default.yaml")),
+        cfg(ControlPipelineConfig::from_yaml(yaml)),
+        scfg([this] {
+          SafetyConfig c = build_safety_config(yaml, 1.0 / 60.0, true, "mock");
+          c.watchdog_thread = false;
+          c.require_reference = true;
+          return c;
+        }()),
+        pub(&t),
+        safety(&pub, scfg, &hk, [this] { return t; }),
+        pipe(yaml, safety, kCycle) {
+    for (const auto& kv : cfg.limiter.limits) pub.pose[kv.first] = 0.0;  // robot pose
+    frames = tpose_frames();
+    safety.start();
+    pipe.start(0.0);
+  }
+  ~HwRig() { safety.stop(); }
+  // Frame i at t = i * kCycle (deadman / bus set by the caller).
+  StepResult frame(std::size_t i) {
+    t = static_cast<double>(i) * kCycle;
+    SkeletonFrame f = frames.at(i);
+    f.timestamp = t;
+    return pipe.on_frame(f, t, std::nullopt);
+  }
+  double cap(const std::string& j) const { return cfg.limiter.limits.at(j).max_velocity * kCycle; }
+  static constexpr double kCycle = 1.0 / 30.0;
+  double t = 0.0;
+  YAML::Node yaml;
+  ControlPipelineConfig cfg;
+  SafetyConfig scfg;
+  FlipHotkey hk;
+  HiccupPublisher pub;
+  SafetyLayer safety;
+  ControlPipeline pipe;
+  std::vector<SkeletonFrame> frames;
+};
+}  // namespace
+
+TEST(ControlPipeline, ReviewR1R2RealLayerPressWithBusHiccupReseedsFromTheRobotPose) {
+  LogCapture logs;
+  HwRig rig;
+  ASSERT_GE(rig.frames.size(), 100u);
+  rig.hk.deadman = false;  // released through calibration: the filter tracks the operator
+  StepResult before;
+  for (std::size_t i = 0; i < 60; ++i) before = rig.frame(i);
+  ASSERT_EQ(before.stage, Stage::Cmd);
+  double far = 0.0;
+  for (const auto& [j, v] : before.filtered->positions) far = std::max(far, std::abs(v));
+  EXPECT_GT(far, 0.5);
+  rig.hk.deadman = true;  // first press with one failed bus read (frames 60, 61)
+  std::optional<std::size_t> first_cmd;
+  StepResult at_first;
+  for (std::size_t i = 60; i < 100; ++i) {
+    rig.pub.on = !(i < 62);
+    const std::size_t before_sends = rig.pub.sent.size();
+    const StepResult r = rig.frame(i);
+    if (!first_cmd && rig.pub.sent.size() > before_sends) {
+      first_cmd = i;
+      at_first = r;
+    }
+  }
+  ASSERT_TRUE(first_cmd.has_value());
+  const double t_press = 60 * HwRig::kCycle;
+  // the next read is due kFeedbackRetryS after the failed one (R2)
+  const double t_first = static_cast<double>(*first_cmd) * HwRig::kCycle;
+  EXPECT_GE(t_first, t_press + kFeedbackRetryS);
+  EXPECT_LT(t_first, t_press + kFeedbackRetryS + HwRig::kCycle);
+  ASSERT_TRUE(at_first.filtered);
+  for (const auto& [j, v] : at_first.filtered->positions)  // before: the operator pose
+    EXPECT_LE(std::abs(v), rig.cap(j) + 1e-9) << j;
+  for (const auto& [j, v] : rig.pub.sent.front().second) EXPECT_LE(std::abs(v), rig.cap(j) + 1e-9) << j;
+}
+
+TEST(ControlPipeline, ReviewR2RealLayerSeedAndResyncRetriesShareOneBackoff) {
+  LogCapture logs;
+  HwRig rig;
+  rig.pub.on = false;  // no feedback for 3 s
+  const std::size_t start_reads = rig.pub.reads.size();  // SafetyLayer::start()
+  for (std::size_t i = 0; i < 90; ++i) {
+    rig.hk.deadman = i >= 60;  // start-seed retries, then resync retries
+    rig.frame(i);
+  }
+  const std::vector<double> reads(rig.pub.reads.begin() + static_cast<std::ptrdiff_t>(start_reads),
+                                  rig.pub.reads.end());
+  EXPECT_LE(reads.size(), 1u + static_cast<std::size_t>(rig.t / kFeedbackRetryS));  // before: >= 1 per frame
+  for (std::size_t k = 1; k < reads.size(); ++k)
+    EXPECT_GE(reads[k] - reads[k - 1], kFeedbackRetryS - 1e-12) << k;
+  EXPECT_TRUE(rig.pub.sent.empty());
+}
+
+// Review R7 (Python test_hw_safety_rr22 test_r7_*, test_teleop_step_numik
+// test_withheld_frames_do_not_fake_a_deadman_release): on hardware with nothing
+// to (re)seed from (no pose feedback yet / in its retry backoff) the pipeline
+// withholds the frame. It used to pass a deadman sample of false into update()
+// for that, which recorded a release: an operator HOLD then cleared on the next
+// frame without the operator ever letting go.
+namespace {
+class FixedSolver final : public ArmIkSolver {
+ public:
+  bool has_arm(const std::string&) const override { return true; }
+  void set_seed(const JointMap&) override {}
+  std::optional<JointMap> solve_arm(const std::string& side, const Eigen::Vector3d&,
+                                    const Eigen::Vector3d&, const Eigen::Vector3d&) override {
+    const std::string p = side == "right" ? "r" : "l";
+    return JointMap{{p + "_shoulder_pitch_joint", 0.4}, {p + "_elbow_joint", 0.8}};
+  }
+};
+
+struct HoldRig {
+  // reacquire: frame 0 is the first acquisition (HOLD "operator re-acquired").
+  // latch_from: the self-collision avoidance hook (avoid_fn: after the resync
+  // read hold_pending(), before update()) latches a HOLD on the first frame at
+  // or after it, as the stall escalation does.
+  HoldRig(bool reacquire, bool numik = false)
+      : yaml(load_config(kRepo + "/config/default.yaml")),
+        cfg([this] {
+          ControlPipelineConfig c = ControlPipelineConfig::from_yaml(yaml, kCycle);
+          c.avoid_fn = [this](const JointMap& targets, const JointMap&) {
+            if (latch_from && !latched_at && t >= *latch_from - 1e-9) {
+              safety.latch_hold("test: latched mid-frame");
+              latched_at = t;
+            }
+            return std::make_pair(targets, std::map<std::string, std::string>{});
+          };
+          return c;
+        }()),
+        scfg([this] {
+          SafetyConfig c = build_safety_config(yaml, 1.0 / 60.0, true, "mock");
+          c.watchdog_thread = false;
+          c.require_reference = true;
+          return c;
+        }()),
+        pub(&t),
+        safety(&pub, scfg, &hk, [this] { return t; }),
+        calls(safety),
+        pipe(cfg, calls, numik ? &ik : nullptr) {
+    for (const auto& kv : cfg.limiter.limits) pub.pose[kv.first] = 0.0;  // robot pose
+    frames = tpose_frames();
+    frames.at(0).operator_reacquired = reacquire;
+    safety.start();
+    pipe.start(0.0);
+  }
+  ~HoldRig() { safety.stop(); }
+  // Frames [0, n): deadman(i) / feedback(i) set the key and the bus per frame.
+  void run(std::size_t n, const std::function<bool(std::size_t)>& deadman,
+           const std::function<bool(std::size_t)>& feedback) {
+    for (std::size_t i = 0; i < n; ++i) {
+      t = static_cast<double>(i) * kCycle;
+      hk.deadman = deadman(i);
+      pub.on = feedback(i);
+      SkeletonFrame f = frames.at(i);
+      f.timestamp = t;
+      const std::size_t sends = pub.sent.size();
+      results.push_back(pipe.on_frame(f, t, std::nullopt));
+      holds.push_back(safety.hold_latched());
+      if (!first_send && pub.sent.size() > sends) first_send = i;
+    }
+  }
+  // Nothing sent before frame k; frame k commands from the robot pose within
+  // the per-frame step bound.
+  void expect_first_send_at(std::size_t k) const {
+    ASSERT_TRUE(first_send.has_value());
+    EXPECT_EQ(*first_send, k);
+    EXPECT_FALSE(holds.at(k).has_value());
+    const StepResult& r = results.at(k);
+    ASSERT_EQ(r.stage, Stage::Cmd);
+    ASSERT_TRUE(r.filtered);
+    for (const auto& [j, v] : r.filtered->positions) EXPECT_LE(std::abs(v), cap(j) + 1e-9) << j;
+    ASSERT_FALSE(pub.sent.empty());
+    for (const auto& [j, v] : pub.sent.front().second) EXPECT_LE(std::abs(v), cap(j) + 1e-9) << j;
+  }
+  // Frames [from, to) whose HOLD reason is not `reason`.
+  std::vector<std::size_t> not_held(std::size_t from, std::size_t to, const std::string& reason) const {
+    std::vector<std::size_t> out;
+    for (std::size_t i = from; i < to; ++i)
+      if (holds.at(i) != std::optional<std::string>(reason)) out.push_back(i);
+    return out;
+  }
+  double cap(const std::string& j) const { return cfg.limiter.limits.at(j).max_velocity * kCycle; }
+  static constexpr double kCycle = 1.0 / 30.0;
+  double t = 0.0;
+  YAML::Node yaml;
+  ControlPipelineConfig cfg;
+  SafetyConfig scfg;
+  FlipHotkey hk;
+  HiccupPublisher pub;
+  SafetyLayer safety;
+  SafetyLayerCalls calls;
+  FixedSolver ik;
+  ControlPipeline pipe;
+  std::vector<SkeletonFrame> frames;
+  std::vector<StepResult> results;
+  std::vector<std::optional<std::string>> holds;  // hold_latched() after each frame
+  std::optional<std::size_t> first_send;
+  std::optional<double> latch_from;
+  std::optional<double> latched_at;
+};
+}  // namespace
+
+TEST(ControlPipeline, ReviewR7DeadmanHeldThroughoutWithoutFeedbackKeepsTheHold) {
+  LogCapture logs;
+  HoldRig rig(true);
+  // held from app start (stuck / weighted key), HOLD latched at frame 0, no pose
+  // feedback until the read due at t = 1.5 s; a real release at frames 80-81
+  // and a press from frame 82
+  rig.run(100, [](std::size_t i) { return !(i >= 80 && i < 82); },
+          [](std::size_t i) { return i >= 40; });
+  bool withheld_cmd = false;
+  for (std::size_t i = 30; i < 45; ++i) withheld_cmd = withheld_cmd || rig.results[i].stage == Stage::Cmd;
+  EXPECT_TRUE(withheld_cmd);  // the withheld frames ran update()
+  // before: HOLD cleared and commands sent from the seed frame on
+  EXPECT_EQ(rig.not_held(0, 82, "operator re-acquired"), std::vector<std::size_t>{});
+  rig.expect_first_send_at(82);
+  EXPECT_FALSE(rig.safety.debug_state().estopped);  // liveness kept: no watchdog / E-stop
+}
+
+TEST(ControlPipeline, ReviewR7RealReleaseWhileWithheldStillCounts) {
+  LogCapture logs;
+  HoldRig rig(true);
+  // released at frames 33-59 (inside the no-feedback window), pressed at frame
+  // 60 after the feedback is back: the interlock clears the HOLD
+  rig.run(80, [](std::size_t i) { return !(i >= 33 && i < 60); },
+          [](std::size_t i) { return i >= 40; });
+  EXPECT_EQ(rig.not_held(0, 60, "operator re-acquired"), std::vector<std::size_t>{});
+  rig.expect_first_send_at(60);
+}
+
+// The other withheld site (resync_after_interruption: nothing sent, no feedback
+// at the press), with a HOLD latched by the avoidance stage on that frame (after
+// hold_pending() was read).
+// Before: the made-up release let the held press clear the HOLD once the
+// feedback was back.
+TEST(ControlPipeline, ReviewR7HoldLatchedOnAWithheldResyncFrameNeedsARealRelease) {
+  LogCapture logs;
+  HoldRig rig(false);
+  rig.latch_from = 60 * HoldRig::kCycle;
+  // seeded at frame 0; released through calibration; feedback lost from frame
+  // 55 to 89; pressed at 60 and held to frame 109; released 110-111; press 112
+  rig.run(120, [](std::size_t i) { return i >= 60 && !(i >= 110 && i < 112); },
+          [](std::size_t i) { return !(i >= 55 && i < 90); });
+  ASSERT_TRUE(rig.latched_at.has_value());
+  EXPECT_EQ(*rig.latched_at, 60 * HoldRig::kCycle);
+  EXPECT_EQ(rig.not_held(60, 112, "test: latched mid-frame"), std::vector<std::size_t>{});
+  rig.expect_first_send_at(112);
+}
+
+// Mode N: no calibration, so the frames are withheld from frame 0.
+TEST(ControlPipeline, ReviewR7NumikWithheldFramesDoNotFakeARelease) {
+  LogCapture logs;
+  HoldRig rig(true, /*numik=*/true);
+  rig.run(50, [](std::size_t i) { return !(i >= 40 && i < 42); },
+          [](std::size_t i) { return i >= 10; });
+  for (std::size_t i = 0; i < 15; ++i) EXPECT_EQ(rig.results[i].stage, Stage::Cmd) << i;
+  // before: HOLD cleared and commands sent from the seed frame (15)
+  EXPECT_EQ(rig.not_held(0, 42, "operator re-acquired"), std::vector<std::size_t>{});
+  rig.expect_first_send_at(42);
+  EXPECT_FALSE(rig.safety.debug_state().estopped);
+}
+
+// Source loss must not command a filter state that was never reseeded (Python
+// tests/test_source_loss_resync.py). on_source_timeout used to call update(last
+// filtered, conf 0) with no withhold, whatever the resync state; last_filtered_
+// follows the operator also on withheld frames and while the deadman is
+// released, and the loss grace passes the command through. Route 1: hardware,
+// nothing sent, the HOLD-clearing press lands on a withheld frame, the tracker
+// drops and a feedback read succeeds in the gap -> slewed toward the stale
+// operator pose. Route 2: released while the filter tracks the operator, the
+// tracker drops, a press in the gap -> tracked the stale pose without a reseed.
+namespace {
+StepResult loss_frame(HoldRig& rig, std::size_t i, bool deadman, bool feedback) {
+  rig.t = static_cast<double>(i) * HoldRig::kCycle;
+  rig.hk.deadman = deadman;
+  rig.pub.on = feedback;
+  SkeletonFrame f = rig.frames.at(i);
+  f.timestamp = rig.t;
+  return rig.pipe.on_frame(f, rig.t, std::nullopt);
+}
+
+// on_source_timeout every cycle from the first timeout after t_last through
+// `until` (deadman held, bus as given).
+std::size_t loss_timeouts(HoldRig& rig, double t_last, double until, bool feedback) {
+  std::size_t n = 0;
+  for (int k = 2; t_last + k * HoldRig::kCycle <= until + 1e-9; ++k) {
+    rig.t = t_last + k * HoldRig::kCycle + 1e-6;  // past the threshold (float ulp)
+    rig.hk.deadman = true;
+    rig.pub.on = feedback;
+    EXPECT_TRUE(rig.pipe.on_source_timeout(rig.t).has_value());
+    ++n;
+  }
+  return n;
+}
+
+double max_dist(const JointMap& a, const JointMap& ref) {
+  double d = 0.0;
+  for (const auto& [j, v] : a) d = std::max(d, std::abs(v - (ref.count(j) ? ref.at(j) : 0.0)));
+  return d;
+}
+}  // namespace
+
+TEST(ControlPipeline, SourceLossResyncRoute1HoldClearedOnAWithheldFrameSendsNothing) {
+  LogCapture logs;
+  HoldRig rig(true);  // HOLD latched at frame 0
+  // released through calibration and the first cmd frames; the press at frame
+  // 35 clears the HOLD on a withheld frame (nothing sent, no feedback)
+  StepResult last;
+  for (std::size_t i = 0; i < 36; ++i) last = loss_frame(rig, i, i >= 35, false);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  ASSERT_TRUE(last.filtered);
+  EXPECT_FALSE(rig.safety.hold_latched().has_value());
+  EXPECT_TRUE(rig.pub.sent.empty());
+  EXPECT_GT(max_dist(last.filtered->positions, rig.pub.pose), 0.5);  // tracked the operator
+  // the tracker drops for 1 s (deadman held); the bus answers again
+  const double t_last = 35 * HoldRig::kCycle;
+  EXPECT_GT(loss_timeouts(rig, t_last, t_last + 1.0, true), 0u);
+  // before: slewed from the feedback pose toward the stale operator pose
+  EXPECT_TRUE(rig.pub.sent.empty()) << rig.pub.sent.size();
+  EXPECT_FALSE(rig.safety.debug_state().estopped);  // liveness kept
+}
+
+TEST(ControlPipeline, SourceLossResyncRoute2PressInTheGapDoesNotTrackTheStalePose) {
+  LogCapture logs;
+  HoldRig rig(false);
+  // seeded at frame 0, held from the start: frames 29-31 tracked and sent;
+  // released at 32-59 (the filter keeps tracking the operator)
+  StepResult last;
+  for (std::size_t i = 0; i < 60; ++i) last = loss_frame(rig, i, i < 32, true);
+  ASSERT_FALSE(rig.pub.sent.empty());
+  ASSERT_TRUE(last.filtered);
+  const std::size_t n_sent = rig.pub.sent.size();
+  const JointMap held_pose = rig.pub.sent.back().second;
+  EXPECT_GT(max_dist(last.filtered->positions, held_pose), 0.3);
+  // the tracker drops for 0.3 s (< hold_after_loss_s); the operator presses at once
+  const double t_last = 59 * HoldRig::kCycle;
+  EXPECT_GT(loss_timeouts(rig, t_last, t_last + 0.3, true), 0u);
+  // before: slewed from the held pose toward the stale filtered pose
+  for (std::size_t k = n_sent; k < rig.pub.sent.size(); ++k)
+    EXPECT_EQ(rig.pub.sent[k].second, held_pose) << k;
+  // the next real frame reseeds from the sent pose and commands one step from it
+  const StepResult r = loss_frame(rig, 69, true, true);
+  ASSERT_EQ(r.stage, Stage::Cmd);
+  ASSERT_TRUE(r.filtered);
+  for (const auto& [j, v] : r.filtered->positions) EXPECT_LE(std::abs(v - held_pose.at(j)), rig.cap(j) + 1e-9) << j;
+  for (const auto& [j, v] : rig.pub.sent.back().second)
+    EXPECT_LE(std::abs(v - held_pose.at(j)), rig.cap(j) + 1e-9) << j;
+}
+
+// Reviewer test (a): the HOLD-clearing press is itself withheld (nothing sent,
+// no feedback): the HOLD clears, nothing is sent until a feedback read
+// succeeds, the first command is one step from the robot pose.
+TEST(ControlPipeline, SourceLossResyncHoldClearingPressOnAWithheldFrameWaitsForFeedback) {
+  LogCapture logs;
+  HoldRig rig(true);
+  rig.run(80, [](std::size_t i) { return i >= 35; }, [](std::size_t i) { return i >= 40; });
+  EXPECT_EQ(rig.results.at(35).stage, Stage::Cmd);
+  EXPECT_FALSE(rig.holds.at(35).has_value());  // cleared on the withheld press
+  ASSERT_TRUE(rig.first_send.has_value());
+  EXPECT_GE(*rig.first_send, 40u);  // nothing before the feedback is back
+  rig.expect_first_send_at(*rig.first_send);
+}
+
+// Reviewer test (b): deadman held from the start, no feedback, so the cmd
+// frames are withheld; the tracker drops and the bus answers in the gap:
+// nothing is sent, and the next real frame seeds from the robot pose.
+TEST(ControlPipeline, SourceLossResyncTimeoutWhileWithheldSendsNothing) {
+  LogCapture logs;
+  HoldRig rig(false);
+  StepResult last;
+  for (std::size_t i = 0; i < 40; ++i) last = loss_frame(rig, i, true, false);
+  ASSERT_EQ(last.stage, Stage::Cmd);
+  EXPECT_TRUE(rig.pub.sent.empty());
+  const double t_last = 39 * HoldRig::kCycle;
+  EXPECT_GT(loss_timeouts(rig, t_last, t_last + 0.4, true), 0u);  // < hold_after_loss_s
+  EXPECT_TRUE(rig.pub.sent.empty()) << rig.pub.sent.size();  // before: slewed toward the stale pose
+  const StepResult r = loss_frame(rig, 52, true, true);
+  ASSERT_EQ(r.stage, Stage::Cmd);
+  ASSERT_TRUE(r.filtered);
+  ASSERT_EQ(rig.pub.sent.size(), 1u);
+  EXPECT_EQ(rig.pub.sent.front().first, rig.t);
+  for (const auto& [j, v] : r.filtered->positions) EXPECT_LE(std::abs(v), rig.cap(j) + 1e-9) << j;
+  for (const auto& [j, v] : rig.pub.sent.front().second) EXPECT_LE(std::abs(v), rig.cap(j) + 1e-9) << j;
+}
+
+// Mode N (no calibration: withheld from frame 0): the same timeout rule.
+TEST(ControlPipeline, SourceLossResyncNumikTimeoutWhileWithheldSendsNothing) {
+  LogCapture logs;
+  HoldRig rig(false, /*numik=*/true);
+  for (std::size_t i = 0; i < 10; ++i) EXPECT_EQ(loss_frame(rig, i, true, false).stage, Stage::Cmd) << i;
+  EXPECT_TRUE(rig.pub.sent.empty());
+  const double t_last = 9 * HoldRig::kCycle;
+  EXPECT_GT(loss_timeouts(rig, t_last, t_last + 0.4, true), 0u);
+  EXPECT_TRUE(rig.pub.sent.empty()) << rig.pub.sent.size();
 }

@@ -544,25 +544,41 @@ def _cmd_json(c) -> dict:
 
 
 def gen_publisher() -> dict:
-    """InterpolatingPublisherBase._interpolate + Dynamixel rad->unit conversion."""
+    """InterpolatingPublisherBase._interpolate + Dynamixel rad->unit conversion.
+
+    The publisher clock (``_clock``: set_target arrival times) is a fake driven
+    by the script; every set_target records its arrival so the C++ test replays
+    it through set_clock()."""
     from core.types import JointCommand
     from publisher.dynamixel_publisher import angle_rad_to_dxl_unit
     from publisher.mock_publisher import MockPublisher
 
+    def fake_clock_pub() -> tuple[MockPublisher, list[float]]:
+        clk = [0.0]
+        p = MockPublisher()
+        p._clock = lambda: clk[0]  # noqa: SLF001 (test seam)
+        return p, clk
+
     a = JointCommand(timestamp=0.0, positions={"j1": 0.0, "j2": 1.0}, source_frame_ts=0.0)
     b = JointCommand(timestamp=0.1, positions={"j1": 1.0, "j2": -1.0, "j3": 0.5},
                      source_frame_ts=0.05)
-    mp = MockPublisher()
+    arr_a, warm_now, arr_b = 0.001, 0.005, 0.102
+    mp, clk = fake_clock_pub()
+    clk[0] = arr_a
     mp.set_target(a)
-    mp.set_target(b)
-    nows = [0.0, 0.05, 0.1, 0.4]  # last one is stale (age 0.3 > 0.2) -> hold b
+    warm = _cmd_json(mp._interpolate(warm_now))  # noqa: SLF001 first target: a exactly
+    clk[0] = arr_b
+    mp.set_target(b)  # ramp a -> b over 0.1 s from arrival 0.102; j3 carried
+    # before arrival (hold), u = 0, 0.48, >= 1 (b exactly), stale (age 0.3) -> b
+    nows = [0.05, 0.102, 0.15, 0.25, 0.4]
     interp = []
     for now in nows:
         c = mp._interpolate(now)  # noqa: SLF001 (pinning the reference behaviour)
         interp.append(None if c is None else _cmd_json(c))
 
-    mp1 = MockPublisher()
-    mp1.set_target(a)  # single setpoint -> prev is next -> hold a
+    mp1, clk1 = fake_clock_pub()
+    clk1[0] = 0.0
+    mp1.set_target(a)  # first target after start -> a exactly
     single = _cmd_json(mp1._interpolate(0.2))  # noqa: SLF001
 
     angles = [0.0, 1.5707963267948966, -1.5707963267948966, 3.14159, -3.14159, 0.5, 10.0, -10.0]
@@ -575,32 +591,53 @@ def gen_publisher() -> dict:
                 "model": d.to_model(ang), "unit": int(angle_rad_to_dxl_unit(d.to_servo(ang)))}
                for d in dirs for ang in angles if abs(ang) < 5.0]
 
-    # Interleaved set_target / _interpolate timing sequence (pure function of the
-    # setpoint timestamps + now): none-yet, single-setpoint hold (even when old),
-    # u clamped below 0 / above 1, stale hold, zero span (same timestamps), joints
-    # only in prev (dropped) / only in next (carried).
+    # Interleaved set_target (at an arrival time on the fake publisher clock) /
+    # _interpolate sequence: none-yet, first target exact, ramp from the last
+    # emitted value (u = 0, clock behind arrival -> hold, mid-ramp), mid-ramp
+    # retarget (ramp restarts from the emitted value; joint only in the old
+    # target dropped, only in the new one carried), the snap cases (span 0 with
+    # new positions, span < 0, span > stale threshold, re-sent current target),
+    # a target already stale on arrival, stale mid-ramp, and a clock step back
+    # after a stale snap (never moves back toward the ramp start).
     def J(ts: float, pos: dict, sft: float) -> JointCommand:
         return JointCommand(timestamp=ts, positions=pos, source_frame_ts=sft)
 
+    h = J(1.47, {"j1": 1.0}, 1.46)
     script = [
         ("interp", 0.0),
-        ("set", J(1.0, {"j1": 0.0, "j2": 1.0}, 0.95)),
-        ("interp", 1.0), ("interp", 1.5),
-        ("set", J(1.1, {"j1": 1.0, "j2": -1.0, "j3": 0.5}, 1.05)),
-        ("interp", 1.05), ("interp", 0.9), ("interp", 1.2), ("interp", 1.31),
-        ("set", J(1.1, {"j1": 2.0}, 1.08)),
-        ("interp", 1.1), ("interp", 1.15),
-        ("set", J(2.0, {"j1": -1.0, "j4": 3.0}, 1.9)),
-        ("interp", 1.5), ("interp", 2.0), ("interp", 2.13),
-        ("set", J(2.05, {"j1": 0.5}, 2.0)),
-        ("interp", 2.02), ("interp", 2.5), ("interp", 2.26),
+        ("set", J(1.0, {"j1": 0.0, "j2": 1.0}, 0.95), 1.002),
+        ("interp", 1.005),                                       # first target: exact
+        ("set", J(1.1, {"j1": 1.0, "j2": -1.0, "j3": 0.5}, 1.05), 1.103),  # span 0.1
+        ("interp", 1.103), ("interp", 1.09), ("interp", 1.133), ("interp", 1.153),
+        ("set", J(1.15, {"j1": -1.0, "j2": 0.5}, 1.12), 1.155),  # retarget, span 0.05
+        ("interp", 1.155), ("interp", 1.17), ("interp", 1.2), ("interp", 1.21),
+        ("set", J(1.2, {"j1": 2.0, "j4": 3.0}, 1.18), 1.212),    # span 0.05
+        ("interp", 1.222),
+        ("set", J(1.2, {"j1": 0.3, "j4": 3.0}, 1.19), 1.225),    # span 0: snap
+        ("interp", 1.226),
+        ("set", J(1.19, {"j1": -0.4}, 1.2), 1.23),               # span < 0: snap
+        ("interp", 1.231),
+        ("set", J(1.44, {"j1": 0.6}, 1.43), 1.441),              # span 0.25 > 0.2: snap
+        ("interp", 1.442),
+        ("set", h, 1.471),                                       # span 0.03
+        ("interp", 1.48),
+        ("set", h, 1.482),                                       # re-sent: snap
+        ("interp", 1.483),
+        ("set", J(1.5, {"j1": 0.0}, 1.49), 1.75),                # stale on arrival
+        ("interp", 1.751), ("interp", 2.0),
+        ("set", J(1.6, {"j1": -1.0}, 1.59), 2.001),              # span 0.1, ts old
+        ("interp", 2.002),
+        ("set", J(2.1, {"j1": 1.0}, 2.09), 2.101),               # span 0.5, never emitted
+        ("set", J(2.2, {"j1": 0.5}, 2.19), 2.201),               # span 0.1 from -1.0
+        ("interp", 2.22), ("interp", 2.41), ("interp", 2.25),    # stale, then clock back
     ]
-    mp2 = MockPublisher()
+    mp2, clk2 = fake_clock_pub()
     ops = []
-    for kind, arg in script:
+    for kind, arg, *rest in script:
         if kind == "set":
+            clk2[0] = rest[0]
             mp2.set_target(arg)
-            ops.append({"op": "set", "cmd": _cmd_json(arg)})
+            ops.append({"op": "set", "cmd": _cmd_json(arg), "arrival": rest[0]})
         else:
             c = mp2._interpolate(arg)  # noqa: SLF001
             ops.append({"op": "interp", "now": arg,
@@ -610,9 +647,12 @@ def gen_publisher() -> dict:
         "ops": ops,
         "cmdA": _cmd_json(a),
         "cmdB": _cmd_json(b),
+        "arrivalA": arr_a,
+        "arrivalB": arr_b,
+        "warm": {"now": warm_now, "expected": warm},
         "nows": nows,
         "interp": interp,
-        "single": {"cmd": _cmd_json(a), "now": 0.2, "expected": single},
+        "single": {"cmd": _cmd_json(a), "arrival": 0.0, "now": 0.2, "expected": single},
         "dxl": dxl,
         "dxl_dir": dxl_dir,
     }

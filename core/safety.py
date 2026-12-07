@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -52,6 +53,102 @@ class HotkeyBackend(Protocol):
     def stop(self) -> None: ...
 
 
+# Key name -> Windows virtual-key code; names are pynput's (Key.<name> or one
+# character). Same table as C++ hotkey_vk_from_name (cpp/src/win32_hotkey.cpp).
+_VK_NAMED = {
+    "space": 0x20, "esc": 0x1B, "enter": 0x0D, "tab": 0x09, "backspace": 0x08,
+    "shift": 0x10, "shift_l": 0xA0, "shift_r": 0xA1, "ctrl": 0x11, "ctrl_l": 0xA2,
+    "ctrl_r": 0xA3, "alt": 0x12, "alt_l": 0xA4, "alt_r": 0xA5, "up": 0x26, "down": 0x28,
+    "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "page_up": 0x21,
+    "page_down": 0x22, "insert": 0x2D, "delete": 0x2E,
+}
+
+
+def hotkey_vk_from_name(name: str) -> int:
+    """Windows virtual-key code of a pynput key name (case-insensitive): a-z,
+    0-9, the names in ``_VK_NAMED``, f1-f12. Anything else: ValueError."""
+    n = name.lower()
+    if len(n) == 1 and ("a" <= n <= "z" or "0" <= n <= "9"):
+        return ord(n.upper())  # VK 'A'..'Z' / '0'..'9' = ASCII
+    if n in _VK_NAMED:
+        return _VK_NAMED[n]
+    if 2 <= len(n) <= 3 and n[0] == "f" and n[1:].isdigit() and n[1] != "0" and 1 <= int(n[1:]) <= 12:
+        return 0x70 + int(n[1:]) - 1  # VK_F1..VK_F12
+    raise ValueError(
+        f"unknown hotkey name {name!r} (expected a-z, 0-9, space, esc, enter, tab, backspace, "
+        "shift[_l|_r], ctrl[_l|_r], alt[_l|_r], f1-f12, up, down, left, right, home, end, "
+        "page_up, page_down, insert, delete)"
+    )
+
+
+def key_state_supported() -> bool:
+    """Whether this platform has a real key-state source (Windows:
+    GetAsyncKeyState). Elsewhere the deadman level cannot be confirmed."""
+    return sys.platform == "win32"
+
+
+def platform_key_state(keys: list[str]) -> Callable[[str], bool] | None:
+    """Real key state of ``keys`` (key name -> down now), None when the platform
+    has none. Windows: ``GetAsyncKeyState(vk) & 0x8000`` via ctypes (no
+    dependency; never blocks), as C++ win32_key_state(). Unknown key names
+    raise ValueError here (startup), not on the control path. Like C++, every
+    key reads up while the input desktop is not ours (lock screen, UAC secure
+    desktop, Ctrl+Alt+Del) or, per UIPI, an elevated window has the focus."""
+    if not key_state_supported():
+        return None
+    import ctypes
+
+    vks = {k.lower(): hotkey_vk_from_name(k) for k in keys}
+    get = ctypes.WinDLL("user32").GetAsyncKeyState  # type: ignore[attr-defined]
+    get.argtypes = [ctypes.c_int]
+    get.restype = ctypes.c_short
+
+    def key_state(name: str) -> bool:
+        return (get(vks[name.lower()]) & 0x8000) != 0
+
+    return key_state
+
+
+def platform_remote_session() -> bool:
+    """Whether this process runs in a Remote Desktop session (Windows:
+    ``GetSystemMetrics(SM_REMOTESESSION) != 0`` via ctypes, as C++
+    win32_remote_session(); never blocks). Off Windows: True (no real check ->
+    refuse, as C++ AppRunner off Windows)."""
+    if not key_state_supported():
+        return True
+    import ctypes
+
+    sm_remotesession = 0x1000  # winuser.h SM_REMOTESESSION
+    return ctypes.WinDLL("user32").GetSystemMetrics(sm_remotesession) != 0  # type: ignore[attr-defined]
+
+
+# Names a hardware run refuses: pynput reports modifier events under names that
+# do not follow the per-side virtual-key table (on Windows the left Shift is
+# Key.shift — shift_l is its alias and never reported — while GetAsyncKeyState
+# (VK_SHIFT) is down for EITHER side; generic ctrl / alt are never reported by
+# the low-level hook), so "event AND key state" could never engage or could
+# read the wrong key. Unverifiable here (pynput version / platform dependent):
+# refused (C++ reads the virtual-key state only, so it accepts them).
+_HW_REFUSED_KEYS = frozenset(
+    {"shift", "shift_l", "shift_r", "ctrl", "ctrl_l", "ctrl_r", "alt", "alt_l", "alt_r"}
+)
+_MODIFIER_GROUP = {
+    "shift": "shift", "shift_l": "shift", "shift_r": "shift",
+    "ctrl": "ctrl", "ctrl_l": "ctrl", "ctrl_r": "ctrl",
+    "alt": "alt", "alt_l": "alt", "alt_r": "alt",
+}
+
+
+def _keys_overlap(a: str, b: str) -> bool:
+    """Same key, or a generic modifier and one of its sides (GetAsyncKeyState of
+    the generic code is down whenever either side is). C++ overlap()."""
+    a, b = a.lower(), b.lower()
+    if a == b:
+        return True
+    g = _MODIFIER_GROUP.get(a)
+    return g is not None and g == _MODIFIER_GROUP.get(b) and (a == g or b == g)
+
+
 class PynputHotkey:
     """Global hotkey state via pynput. Listener runs on a background thread.
 
@@ -61,11 +158,114 @@ class PynputHotkey:
     keeps its estop edge "unread" the same way). Each edge carries the clock
     time of the listener's press event (``take_press_time``): the reset key's
     edge must not clear an E-stop that latched after it (re-review #6 item 1).
-    ``clock`` is replaced by the SafetyLayer's own (``set_clock``)."""
+    ``clock`` is replaced by the SafetyLayer's own (``set_clock``).
 
-    def __init__(self, keys: list[str], clock: Callable[[], float] = time.perf_counter) -> None:
+    The level is confirmed against the real key state on every read
+    (``key_state``: key name -> down now; default platform_key_state(),
+    GetAsyncKeyState on Windows, as C++ Win32HotkeyBackend polls it): events
+    alone stay "held" after a lost key-up (Win+L, UAC secure desktop, a
+    low-level hook Windows removed after a slow callback). The
+    ``deadman_key`` is held only while its last event was a press AND the key
+    is down now; the ``estop_key`` level is the key state alone (events give
+    its tap edges), so it is seen even when no events arrive; any other key:
+    event AND key state. A key whose key state reads up is dropped from the
+    event level (a lost key-up), so its next real press is a press edge again.
+
+    Remote Desktop is NOT handled by the key state (a stalled RDP link leaves
+    both the events and GetAsyncKeyState reading "down"): with
+    ``require_key_state`` (non-sim) a remote session refuses to construct
+    (ValueError) and is re-checked on every read (``remote_session``, default
+    platform_remote_session(); C++ "hotkey error: remote session", checked at
+    construction and on every poll) -> permanent fault.
+
+    Fail-closed (``health_fault()`` not None): the listener thread is not
+    alive after start() (died / never installed), pynput is missing, a
+    key-state read raised, or a remote session -> the deadman (and every
+    other key) reads released and the estop key reads pressed; SafetyLayer
+    latches E-stop with the fault as reason. Permanent (as C++ "hotkey error:
+    ..."): restart the app. C++ differences: no poll thread here (the key
+    state is read when the safety layer samples, so there is no staleness to
+    check), no deadman arming / console-focus rule (C++ only), and a non-sim
+    run refuses the shift / ctrl / alt names (_HW_REFUSED_KEYS; C++ accepts
+    them).
+
+    The deadman, E-stop and reset keys (when given) must be different keys,
+    a generic modifier and one of its sides included (C++ rule; ValueError).
+
+    No key-state source (not Windows) or a key name outside the virtual-key
+    table: ``require_key_state`` (default) refuses to construct (ValueError) —
+    app/main.py passes False only for sim publishers, which then use the
+    event level (warned)."""
+
+    def __init__(
+        self,
+        keys: list[str],
+        clock: Callable[[], float] = time.perf_counter,
+        *,
+        deadman_key: str | None = None,
+        estop_key: str | None = None,
+        reset_key: str | None = None,
+        key_state: Callable[[str], bool] | None = None,
+        require_key_state: bool = True,
+        remote_session: Callable[[], bool] | None = None,
+        listener_factory: Callable[..., Any] | None = None,
+    ) -> None:
         self._wanted = {k.lower() for k in keys}
+        self._deadman_key = None if deadman_key is None else deadman_key.lower()
+        self._estop_key = None if estop_key is None else estop_key.lower()
+        roles = [(n, k) for n, k in (("deadman", deadman_key), ("estop", estop_key),
+                                     ("reset", reset_key)) if k is not None]
+        for i, (na, a) in enumerate(roles):
+            for nb, b in roles[i + 1:]:
+                if _keys_overlap(a, b):
+                    raise ValueError(
+                        f"hotkey: the {na} and {nb} keys must be different keys (deadman="
+                        f"{deadman_key!r}, estop={estop_key!r}, reset={reset_key!r})"
+                    )
+        if require_key_state:
+            refused = sorted(k for k in self._wanted if k in _HW_REFUSED_KEYS)
+            if refused:
+                raise ValueError(
+                    f"hotkey: {', '.join(refused)} cannot be used for a non-sim publisher: "
+                    "pynput's modifier events do not map onto the per-side key state "
+                    "(use a non-modifier key, e.g. space / esc / r)"
+                )
+            for k in keys:
+                hotkey_vk_from_name(k)  # unknown name: ValueError (no key state for it)
+        if key_state is None:
+            try:
+                key_state = platform_key_state(keys)
+            except ValueError as exc:
+                if require_key_state:
+                    raise
+                log.warning("hotkey: %s; no key state for these keys, event level only "
+                            "(sim only)", exc)
+                key_state = None
+            else:
+                if key_state is None and not require_key_state:
+                    log.warning("hotkey: no key-state source on %s; event level only (sim only)",
+                                sys.platform)
+        self._key_state = key_state
+        if self._key_state is None and require_key_state:
+            raise ValueError(
+                "the deadman level cannot be confirmed against the real key state on this "
+                f"platform ({sys.platform}; GetAsyncKeyState is Windows-only): refusing to "
+                "use the event level alone for a non-sim publisher"
+            )
+        if remote_session is None and require_key_state:
+            remote_session = platform_remote_session
+        self._remote_session = remote_session
+        if self._remote_session is not None and self._remote_session():
+            raise ValueError(
+                "hotkey: refused in a Remote Desktop session (a stalled link leaves the key "
+                "events and the key state reading 'down'); run at the robot's console"
+            )
+        self._listener_factory = listener_factory
+        self._fault: str | None = None  # permanent fault reason (health_fault)
         self._held: set[str] = set()
+        # Press events per key (OS repeats included): a lost-key-up reconcile
+        # (is_pressed) must not drop a press that arrived after its key-state read.
+        self._press_seq: dict[str, int] = {}
         self._pressed: dict[str, float] = {}  # press edges not consumed yet -> press time
         self._polled: dict[str, float] = {}  # key -> clock time of its last take_press_edge()
         self._clock = clock
@@ -94,6 +294,7 @@ class PynputHotkey:
                 if name not in self._held:  # OS key repeat is not a new edge
                     self._pressed[name] = self._clock()  # latest press edge wins
                 self._held.add(name)
+                self._press_seq[name] = self._press_seq.get(name, 0) + 1
 
     def _on_release(self, key: Any) -> None:
         name = self._normalise(key)
@@ -101,9 +302,62 @@ class PynputHotkey:
             with self._lock:
                 self._held.discard(name)
 
-    def is_pressed(self, key: str) -> bool:
+    def _set_fault(self, reason: str) -> None:
         with self._lock:
-            return key.lower() in self._held
+            first = self._fault is None
+            if first:
+                self._fault = reason
+        if first:
+            log.error("%s; deadman reads released, E-stop key reads pressed (restart the app)",
+                      reason)
+
+    def health_fault(self) -> str | None:
+        """The fault reason ("hotkey error: ...") once the backend failed
+        (permanent), else None (also before start() and after stop())."""
+        with self._lock:
+            fault, listener = self._fault, self._listener
+        if fault is None and listener is not None and not listener.is_alive():
+            self._set_fault("hotkey error: listener stopped")
+            with self._lock:
+                fault = self._fault
+        return fault
+
+    def is_pressed(self, key: str) -> bool:
+        k = key.lower()
+        if self.health_fault() is not None:
+            return k == self._estop_key
+        if k not in self._wanted:
+            return False
+        if self._remote_session is not None:
+            try:  # every read, as C++ every poll (a session can turn remote later)
+                remote = bool(self._remote_session())
+            except Exception as exc:  # noqa: BLE001 - fail closed, reported once
+                self._set_fault(f"hotkey error: remote session check: {exc}")
+                return k == self._estop_key
+            if remote:
+                self._set_fault("hotkey error: remote session")
+                return k == self._estop_key
+        with self._lock:
+            held = k in self._held
+            seq = self._press_seq.get(k, 0)
+        if self._key_state is None:
+            return held  # sim only (require_key_state=False)
+        try:  # outside the lock: the listener callbacks never wait on it
+            down = bool(self._key_state(k))
+        except Exception as exc:  # noqa: BLE001 - fail closed, reported once
+            self._set_fault(f"hotkey error: key state: {exc}")
+            return k == self._estop_key
+        if held and not down:
+            # Key up but still in the event level: its key-up was lost. Drop it
+            # so the next real press is a press edge again (an E-stop reset or
+            # an ESC tap after a lost key-up) — unless a press event arrived
+            # after the read above.
+            with self._lock:
+                if self._press_seq.get(k, 0) == seq:
+                    self._held.discard(k)
+        if k == self._estop_key:
+            return down
+        return held and down
 
     def consume_press(self, key: str) -> bool:
         """True once per press edge of ``key`` since the last call."""
@@ -136,19 +390,26 @@ class PynputHotkey:
             self._pressed.clear()  # no edge from before this run
             now = self._clock()
             self._polled = {k: now for k in self._wanted}  # first poll window opens here
-        try:
-            from pynput.keyboard import Listener  # type: ignore
-        except ImportError:
-            log.warning("pynput unavailable; hotkey disabled (commands will not flow)")
-            return
-        self._listener = Listener(on_press=self._on_press, on_release=self._on_release)
-        self._listener.daemon = True
-        self._listener.start()
+        factory = self._listener_factory
+        if factory is None:
+            try:
+                from pynput.keyboard import Listener  # type: ignore
+            except ImportError:
+                self._set_fault("hotkey error: pynput unavailable")
+                return
+            factory = Listener
+        listener = factory(on_press=self._on_press, on_release=self._on_release)
+        listener.daemon = True
+        listener.start()
+        with self._lock:
+            self._listener = listener
 
     def stop(self) -> None:
-        if self._listener is not None:
-            self._listener.stop()
-            self._listener = None
+        with self._lock:  # detach first: a stopped listener is not a fault
+            listener, self._listener = self._listener, None
+            self._held.clear()
+        if listener is not None:
+            listener.stop()
 
 
 @dataclass
@@ -537,11 +798,35 @@ class SafetyLayer:
                 "arm_refused": self._arm_refused,
             }
 
+    @property
+    def require_reference(self) -> bool:
+        """Whether a joint with no slew reference is withheld (hardware): the
+        pipeline must not command before it could (re)seed from a reference."""
+        return self._cfg.require_reference
+
     def initial_reference_pose(self) -> dict[str, float]:
         """Finite pose feedback when ``require_reference`` (hardware), else {}:
-        the pose the filter should start from before anything was sent."""
+        the pose the filter should start from before anything was sent.
+
+        After a read that returned nothing, the bus is not read again for
+        FEEDBACK_RETRY_S ({} meanwhile): the retry interval and timer of the
+        slew stage's feedback backoff (_feedback_with_backoff), so callers
+        retrying every frame cost at most one read per interval in total — a
+        failing read blocks for the bus timeout under this lock and counts
+        toward the publisher's read-fail limit."""
         with self._lock:
-            pose = self._robot_pose() if self._cfg.require_reference else {}
+            pose: dict[str, float] = {}
+            if self._cfg.require_reference:
+                now = self._clock()
+                if self._feedback_retry_at is None or now >= self._feedback_retry_at:
+                    pose = self._robot_pose()
+                    if not pose:
+                        self._feedback_retry_at = now + FEEDBACK_RETRY_S
+                        last = self._feedback_logged_at
+                        if last is None or now - last >= FEEDBACK_LOG_INTERVAL_S:
+                            log.warning("pose feedback unavailable (filter start reference); "
+                                        "retrying every %.1fs", FEEDBACK_RETRY_S)
+                            self._feedback_logged_at = now
         self._flush_pending_estop()  # a penetrating start reference (C1a)
         return pose
 
@@ -623,6 +908,8 @@ class SafetyLayer:
             elif press_t is not None and self._estop_time is not None and press_t < self._estop_time:
                 refused = ("E-stop reset refused: the reset was pressed before this E-stop "
                            "latched (press it again)")
+            elif (fault := self._hotkey_fault()) is not None:
+                refused = f"E-stop reset refused: {fault} (restart the app)"
             elif self._estop_key_active():
                 # Held (or tapped, edge unread): the next check would re-latch at
                 # once; refuse instead of reporting a reset (re-review #7 F4).
@@ -653,9 +940,21 @@ class SafetyLayer:
         check (edge latch, when the backend has ``consume_press``). Called by
         update(), note_alive() and watchdog_tick(): a tap during update()-free
         stretches (calibration, retarget errors, before the first command) is
-        not lost (hw-safety re-review #5 item 1). Lock NOT held."""
-        if self._estop_key_active():
+        not lost (hw-safety re-review #5 item 1). A hotkey backend fault
+        (``health_fault()``, e.g. a dead listener) latches with its reason.
+        Lock NOT held."""
+        active = self._estop_key_active()
+        fault = self._hotkey_fault()  # after the read: it may have just failed
+        if fault is not None:
+            self.trigger_estop(fault)
+        elif active:
             self.trigger_estop("estop hotkey")
+
+    def _hotkey_fault(self) -> str | None:
+        """The hotkey backend's fault reason (optional ``health_fault()``), None
+        when healthy or the backend has no health check."""
+        get = getattr(self._hotkey, "health_fault", None)
+        return get() if callable(get) else None
 
     def _estop_key_active(self) -> bool:
         """The estop key is held or was pressed since the last check (the edge
@@ -1015,7 +1314,8 @@ class SafetyLayer:
 
     # ------------------------------------------------------------------ main path
     def update(
-        self, command: JointCommand, mean_confidence: float = 1.0, deadman: bool | None = None
+        self, command: JointCommand, mean_confidence: float = 1.0, deadman: bool | None = None,
+        withhold: bool = False,
     ) -> bool:
         """Forward a (possibly safety-adjusted) command to the wrapped publisher.
 
@@ -1025,6 +1325,13 @@ class SafetyLayer:
         reads neither commands nor clears a HOLD on a frame the pipeline judged
         paused (it resyncs on the next one), and a release in between is still
         honoured now (re-review #6 item 2). None = this call's read only.
+
+        ``withhold``: the pipeline has nothing to (re)seed from this frame
+        (hardware, no pose feedback yet): the frame is handled as if the
+        deadman were released — nothing tracked, the last sent pose held, False
+        returned — while liveness, the E-stop key poll and the operator HOLD
+        release/press bookkeeping run on the REAL deadman reading, so a held
+        deadman is never recorded as a release (a released one still is).
 
         Returns True when this call TRACKED ``command`` (the teleop path: held,
         not E-stopped, no HOLD, no group held by the self-collision backstop;
@@ -1036,7 +1343,7 @@ class SafetyLayer:
         self._check_estop_key()
         try:
             with self._lock:
-                tracked = self._update_locked(command, mean_confidence, deadman)
+                tracked = self._update_locked(command, mean_confidence, deadman, withhold)
                 raised = self._pending_estop is not None
         finally:
             # Also when _update_locked raised (e.g. the publisher): latch what it
@@ -1045,7 +1352,8 @@ class SafetyLayer:
         return False if raised else tracked
 
     def _update_locked(
-        self, command: JointCommand, mean_confidence: float, deadman: bool | None
+        self, command: JointCommand, mean_confidence: float, deadman: bool | None,
+        withhold: bool,
     ) -> bool:
         """update() under the lock (see there)."""
         now = self._clock()
@@ -1063,7 +1371,7 @@ class SafetyLayer:
             elif self._hold_release_seen:
                 log.warning("operator HOLD (%s) cleared by deadman press", self._hold_latched)
                 self._hold_latched = None
-        if self._estopped or not held:
+        if self._estopped or not held or withhold:
             # Hold the last command actually sent; never synthesise a pose.
             self._hold(now)
             return False

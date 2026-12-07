@@ -455,7 +455,7 @@ def test_30fps_with_dropped_frames_no_estop() -> None:
         s.stop()
 
 
-def test_app_watchdog_budget_uses_camera_frame_period() -> None:
+def test_app_watchdog_budget_uses_camera_frame_period(fake_key_state_platform: None) -> None:
     from app.main import _build_safety, _load_config
 
     cfg = _load_config(REPO_ROOT / "config" / "default.yaml")

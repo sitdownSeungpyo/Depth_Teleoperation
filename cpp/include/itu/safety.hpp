@@ -188,8 +188,14 @@ class SafetyLayer {
   // reseed from); false when it held, ramped under a HOLD, the backstop held a
   // group or an E-stop was raised in this call (C1a / D8 ramp blocked). On false the pipeline resyncs on its next commanding frame, also
   // when its own deadman sample said held (re-review #7 F3; Python update()).
+  // withhold: the pipeline has nothing to (re)seed from this frame (hardware, no
+  // pose feedback yet): handled as if the deadman were released (nothing
+  // tracked, the last sent pose held, false returned) while liveness, the E-stop
+  // key poll and the operator HOLD release/press bookkeeping run on the REAL
+  // deadman reading, so a held deadman is never recorded as a release (Python
+  // update(withhold=)).
   bool update(const JointCommand& command, double mean_confidence = 1.0,
-              std::optional<bool> deadman_sample = std::nullopt);
+              std::optional<bool> deadman_sample = std::nullopt, bool withhold = false);
   // E-stop on a main-loop stall (armed by the first update()/note_alive()) or a
   // publisher fault. Called by the watchdog thread; public for tests. Both
   // watchdog_tick() and note_alive() also sample the E-stop key, as update()
@@ -225,8 +231,15 @@ class SafetyLayer {
   // #6 item 2); nullopt = read it now.
   bool hold_pending(std::optional<bool> deadman_sample = std::nullopt);
   // Finite pose feedback when require_reference, else {} (filter start seed).
-  // A penetrating start reference read here latches the E-stop (C1a).
+  // A penetrating start reference read here latches the E-stop (C1a). After a
+  // read that returned nothing the bus is not read again for kFeedbackRetryS
+  // ({} meanwhile; the same timer as the slew stage's feedback backoff), so a
+  // caller retrying every frame costs at most one read per interval in total
+  // (Python initial_reference_pose).
   JointMap initial_reference_pose();
+  // cfg.require_reference (hardware): the pipeline must not command before it
+  // could (re)seed from a reference (Python require_reference).
+  bool require_reference() const { return cfg_.require_reference; }
 
   // Robot whose collision model the backstop uses (nullopt: no backstop).
   std::optional<std::string> self_collision_robot() const;
@@ -270,7 +283,7 @@ class SafetyLayer {
   void send_locked(const JointMap& out, const JointCommand& command, double now);
   void log_nonfinite_locked(double now);
   bool update_locked(const JointCommand& command, double mean_confidence,
-                     std::optional<bool> deadman_sample);
+                     std::optional<bool> deadman_sample, bool withhold);
   void latch_hold_locked(const std::string& reason);
   // C1a: the first feedback / first pose before anything was sent must not
   // penetrate; otherwise arm_refused_ + pending_estop_.

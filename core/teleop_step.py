@@ -490,6 +490,9 @@ class TeleopStep:
         self._arm_missing: dict[str, int] = {"r": 0, "l": 0}
         self._resync = False
         self._seeded = False  # filter seeded from pose feedback before the first cmd
+        # The last cmd frame was tracked from a reseeded filter and sent: only
+        # then may a source timeout re-command _last_filtered (on_source_timeout).
+        self._loss_commanding = False
         # Retarget-unit soft limits (filter soft range / output_gain) for the
         # limit-aware shoulder branch choice.
         self._retarget_limits: dict[str, tuple[float, float]] = {}
@@ -636,19 +639,43 @@ class TeleopStep:
                 for j in [k for k in self._last_raw if k.startswith(f"{p}_")]:
                     del self._last_raw[j]
 
-    def _resync_after_interruption(self, now: float) -> bool:
+    def _requires_reference(self) -> bool:
+        """SafetyLayer.require_reference (hardware); False for a safety object
+        without it (test spies; C++ SafetyCalls::require_reference default)."""
+        return bool(getattr(self._safety, "require_reference", False))
+
+    def _safety_update(self, cmd: JointCommand, mean_conf: float, deadman: bool,
+                       withhold: bool) -> Any:
+        """This frame's safety.update() with the real deadman sample; on a
+        withheld frame (nothing to reseed from, hardware) with withhold=True, so
+        nothing is commanded while the HOLD bookkeeping still sees the real
+        deadman (C++ SafetyCalls::update_withheld). Test spies without
+        require_reference never withhold and keep the plain call."""
+        if withhold:
+            return self._safety.update(cmd, mean_confidence=mean_conf, deadman=deadman,
+                                       withhold=True)
+        return self._safety.update(cmd, mean_confidence=mean_conf, deadman=deadman)
+
+    def _resync_after_interruption(self, now: float) -> tuple[bool, bool]:
         """After source loss (D8), a D8 ramp, an E-stop reset, a deadman press
         or an operator-HOLD clear: restart the filter from the pose actually
         SENT and take the decomposition's continuity reference from it too
         (sent / output_gain), so output resumes from where the robot was
         commanded to be — on ITS shoulder branch (hw-safety re-review #4 F1: a
         canonical restart switched branch at the press, hand 0.5-0.7 m off,
-        158-198 deg of joint travel). Canonical only when nothing was sent.
+        158-198 deg of joint travel). Nothing sent yet (e.g. the first deadman
+        press after calibrating with it released, while the filter tracked the
+        operator): from the pose feedback (initial_reference_pose(), hardware)
+        instead; canonical only when there is neither — on hardware
+        (require_reference) never: the resync stays armed and the frame is
+        withheld (not commanded) until a feedback read succeeds.
 
-        Returns this frame's single deadman sample: the same reading decides
-        "paused" here (hold_pending too) and is passed to this frame's
-        safety.update(), so a press landing between the two cannot command
-        toward a target that was not reseeded (hw-safety re-review #6 item 2)."""
+        Returns (deadman, withhold). deadman: this frame's single deadman
+        sample: the same reading decides "paused" here (hold_pending too) and
+        is passed to this frame's safety.update(), so a press landing between
+        the two cannot command toward a target that was not reseeded (hw-safety
+        re-review #6 item 2). withhold: nothing to reseed from (above); the
+        sample stays the real one, so update() never sees a made-up release."""
         st = self._safety.debug_state()
         held = bool(self._safety.deadman_held())
         # Not commanding: E-stopped, deadman released (the filter keeps tracking
@@ -661,8 +688,19 @@ class TeleopStep:
             self._resync = True
             self._avoid_stalled, self._avoid_stalled_since = {}, {}  # not commanding
         if not self._resync or paused:
-            return held
+            return held, False
         sent = self._safety.sent_pose()
+        if not sent:
+            sent = self._safety.initial_reference_pose()
+            if sent:
+                self._seeded = True  # the start seed is this reseed
+            elif self._requires_reference():
+                # Hardware with nothing to reseed from (feedback read failed or
+                # in its retry backoff): keep the resync armed and do not
+                # command this frame — the filter tracked the operator, and the
+                # slew stage would otherwise move from the robot pose toward
+                # it once a feedback read succeeds. Retried on the next frame.
+                return held, True
         if sent:
             # Reference time one cycle back: this frame's step is a normal
             # one-cycle step from the sent pose (at `now` itself dt would be
@@ -675,12 +713,15 @@ class TeleopStep:
             if g != 0.0:
                 self._last_raw[j] = v / g
         self._resync = False
-        return held
+        return held, False
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
         """D8 hold pose = per-joint UNION of every filtered command so far (latest
         value per joint), so a joint missing from the last cmd (one arm dropped)
-        still ramps to safe_pose on source loss."""
+        still ramps to safe_pose on source loss. Also recorded on withheld /
+        paused frames (it arms the source-loss HOLD latch and E-stop, and keeps
+        the joint union current); whether a timeout may command it is decided
+        by _loss_commanding."""
         prev = self._last_filtered
         positions = dict(cmd.positions) if prev is None else {**prev.positions, **cmd.positions}
         self._last_filtered = JointCommand(
@@ -694,6 +735,26 @@ class TeleopStep:
         E-stops); after it, ``safety.update(last filtered @ now, conf=0)`` so the
         safety layer's grace + ramp runs, and once the loss lasts
         >= source_estop_s, ``trigger_estop("source lost")``.
+
+        That update may track the last filtered command only while it continues
+        what was being commanded: the last cmd frame was tracked from a
+        reseeded filter and sent (_loss_commanding), and no deadman release or
+        E-stop was seen since. Otherwise (nothing sent yet on hardware, a resync
+        pending: paused, released, withheld, E-stopped, untracked) the filter
+        state was never reseeded from the robot: the update gets this call's
+        real deadman sample with withhold=True (liveness, E-stop key, HOLD
+        release/press bookkeeping; nothing commanded, the sent pose held), or,
+        while the operator HOLD stays latched through it, the plain update (its
+        HOLD path commands only the sent pose or the D8 ramp from it), and the
+        resync stays armed.
+
+        The next frame resyncs (filter restart from the sent pose) only when
+        the loss changed what was sent: HOLD (>= hold_after_loss_s), the D8
+        ramp running, or update() not tracking the last filtered command. A
+        single dropped frame (gap = source_timeout_s) re-sends the last
+        filtered command, the filter state still matches it, and it continues
+        without a restart from rest (no hitch). Loss detection and the hold
+        timing are unchanged.
         """
         lost_for = now - self._last_usable_t
         if lost_for < self.source_timeout_s:
@@ -703,19 +764,35 @@ class TeleopStep:
         if last is None:
             safety.note_alive()
             return StepResult("source_lost", None, None, 0.0)
-        self._resync = True
         if lost_for >= self.hold_after_loss_s:
             # Source / operator lock lost >= hold_after_loss_s: HOLD until a
             # deadman release -> press edge (hw-safety re-review #3, item 1).
             safety.latch_hold("source lost")
-        safety.update(
-            JointCommand(
-                timestamp=now,
-                positions=dict(last.positions),
-                source_frame_ts=last.source_frame_ts,
-            ),
-            mean_confidence=0.0,
+            self._resync = True
+        cmd = JointCommand(
+            timestamp=now,
+            positions=dict(last.positions),
+            source_frame_ts=last.source_frame_ts,
         )
+        held = bool(safety.deadman_held())  # this call's deadman sample (as a frame's)
+        if self._loss_commanding:
+            tracked = safety.update(cmd, mean_confidence=0.0, deadman=held)
+            if not (held and safety.deadman_held()) or safety.debug_state()["estopped"]:
+                # A release (or E-stop) ends what was being commanded: a later
+                # press must not resume toward the last filtered command.
+                self._loss_commanding = False
+        else:
+            if safety.hold_pending(held):
+                # The HOLD stays latched through this update: its HOLD path
+                # never tracks `cmd` (sent pose held, or the D8 ramp from it).
+                safety.update(cmd, mean_confidence=0.0, deadman=held)
+            else:
+                self._safety_update(cmd, 0.0, held, True)
+            tracked = False
+            self._resync = True
+        # False: held / backstop / ramp under HOLD (None, a test spy: tracked).
+        if tracked is False or safety.debug_state()["ramping"]:
+            self._resync = True
         if lost_for >= self.source_estop_s:
             safety.trigger_estop("source lost")
         return StepResult("source_lost", None, None, 0.0)
@@ -759,18 +836,26 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
-        deadman = self._resync_after_interruption(now)
-        if not self._seeded and self._last_filtered is None:
+        deadman, withhold = self._resync_after_interruption(now)
+        hw_unseeded = (not self._seeded and self._requires_reference()
+                       and not safety.sent_pose())
+        if not self._seeded and (self._last_filtered is None or hw_unseeded):
             # Hardware (require_reference) with pose feedback: the filter starts
             # from where the robot is, so the first command does not step from
             # the operator's pose toward it at full speed.
+            # Retried on aligned frames until the feedback is there (the bus
+            # read itself is rate-limited by initial_reference_pose()); on
+            # hardware nothing is commanded before it (also with the deadman
+            # held from the start, when no resync runs).
             pose = safety.initial_reference_pose()
             if pose:
                 self._filt.reseed(pose, now - self.cycle_dt)
                 self.ik_seed.update(pose)
-            self._seeded = True
+                self._seeded = True
+            elif hw_unseeded:
+                withhold = True  # update() holds (nothing sent); seed retried next frame
         if self._rm is not None:
-            return self._numik_frame(frame, aligned, now, mean_conf, deadman)
+            return self._numik_frame(frame, aligned, now, mean_conf, deadman, withhold)
 
         calibration_done: Calibration | None = None
         if self.calibration is None:
@@ -848,12 +933,16 @@ class TeleopStep:
 
         joint_targets = self._avoid_self_collision(joint_targets, now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
+        if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s
             # own deadman read saw a release): reseed on the next commanding
             # frame (hw-safety re-review #7 F3; None, a test spy: tracked, as
             # C++ SafetyCalls::update_tracked's default).
             self._resync = True
+        # A source loss after this frame may continue it only if it was tracked
+        # from a reseeded filter and sent (on hardware: something was sent).
+        self._loss_commanding = not (self._resync or withhold) and (
+            not self._requires_reference() or bool(safety.sent_pose()))
         self._remember_filtered(cmd)
         self._last_usable_t = now
         self.ik_seed.update(cmd.positions)  # self-collision avoidance tracks from it
@@ -915,7 +1004,7 @@ class TeleopStep:
 
     def _numik_frame(
         self, frame: SkeletonFrame, aligned: AlignedFrame, now: float, mean_conf: float,
-        deadman: bool,
+        deadman: bool, withhold: bool,
     ) -> StepResult:
         safety = self._safety
         kp = aligned.keypoints
@@ -965,12 +1054,16 @@ class TeleopStep:
 
         joint_targets = self._avoid_self_collision(joint_targets, now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
-        if safety.update(cmd, mean_confidence=mean_conf, deadman=deadman) is False:
+        if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s
             # own deadman read saw a release): reseed on the next commanding
             # frame (hw-safety re-review #7 F3; None, a test spy: tracked, as
             # C++ SafetyCalls::update_tracked's default).
             self._resync = True
+        # A source loss after this frame may continue it only if it was tracked
+        # from a reseeded filter and sent (on hardware: something was sent).
+        self._loss_commanding = not (self._resync or withhold) and (
+            not self._requires_reference() or bool(safety.sent_pose()))
         self._remember_filtered(cmd)
         self._last_usable_t = now
         self.ik_seed.update(cmd.positions)  # next frame warm-starts from the filtered pose

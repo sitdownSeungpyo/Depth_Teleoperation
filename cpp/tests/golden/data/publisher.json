@@ -14,25 +14,14 @@
           "j1": 0.0,
           "j2": 1.0
         }
-      }
+      },
+      "arrival": 1.002
     },
     {
       "op": "interp",
-      "now": 1.0,
+      "now": 1.005,
       "expected": {
-        "timestamp": 1.0,
-        "source_frame_ts": 0.95,
-        "positions": {
-          "j1": 0.0,
-          "j2": 1.0
-        }
-      }
-    },
-    {
-      "op": "interp",
-      "now": 1.5,
-      "expected": {
-        "timestamp": 1.5,
+        "timestamp": 1.005,
         "source_frame_ts": 0.95,
         "positions": {
           "j1": 0.0,
@@ -50,26 +39,14 @@
           "j2": -1.0,
           "j3": 0.5
         }
-      }
+      },
+      "arrival": 1.103
     },
     {
       "op": "interp",
-      "now": 1.05,
+      "now": 1.103,
       "expected": {
-        "timestamp": 1.05,
-        "source_frame_ts": 1.05,
-        "positions": {
-          "j1": 0.5,
-          "j2": 0.0,
-          "j3": 0.5
-        }
-      }
-    },
-    {
-      "op": "interp",
-      "now": 0.9,
-      "expected": {
-        "timestamp": 0.9,
+        "timestamp": 1.103,
         "source_frame_ts": 1.05,
         "positions": {
           "j1": 0.0,
@@ -80,26 +57,39 @@
     },
     {
       "op": "interp",
-      "now": 1.2,
+      "now": 1.09,
       "expected": {
-        "timestamp": 1.2,
+        "timestamp": 1.09,
         "source_frame_ts": 1.05,
         "positions": {
-          "j1": 1.0,
-          "j2": -1.0,
+          "j1": 0.0,
+          "j2": 1.0,
           "j3": 0.5
         }
       }
     },
     {
       "op": "interp",
-      "now": 1.31,
+      "now": 1.133,
       "expected": {
-        "timestamp": 1.31,
+        "timestamp": 1.133,
         "source_frame_ts": 1.05,
         "positions": {
-          "j1": 1.0,
-          "j2": -1.0,
+          "j1": 0.3,
+          "j2": 0.39999999999999997,
+          "j3": 0.5
+        }
+      }
+    },
+    {
+      "op": "interp",
+      "now": 1.153,
+      "expected": {
+        "timestamp": 1.153,
+        "source_frame_ts": 1.05,
+        "positions": {
+          "j1": 0.5,
+          "j2": 0.0,
           "j3": 0.5
         }
       }
@@ -107,55 +97,218 @@
     {
       "op": "set",
       "cmd": {
-        "timestamp": 1.1,
-        "source_frame_ts": 1.08,
+        "timestamp": 1.15,
+        "source_frame_ts": 1.12,
         "positions": {
-          "j1": 2.0
+          "j1": -1.0,
+          "j2": 0.5
+        }
+      },
+      "arrival": 1.155
+    },
+    {
+      "op": "interp",
+      "now": 1.155,
+      "expected": {
+        "timestamp": 1.155,
+        "source_frame_ts": 1.12,
+        "positions": {
+          "j1": 0.5,
+          "j2": 0.0
         }
       }
     },
     {
       "op": "interp",
-      "now": 1.1,
+      "now": 1.17,
       "expected": {
-        "timestamp": 1.1,
-        "source_frame_ts": 1.08,
+        "timestamp": 1.17,
+        "source_frame_ts": 1.12,
+        "positions": {
+          "j1": 0.05000000000000132,
+          "j2": 0.14999999999999955
+        }
+      }
+    },
+    {
+      "op": "interp",
+      "now": 1.2,
+      "expected": {
+        "timestamp": 1.2,
+        "source_frame_ts": 1.12,
+        "positions": {
+          "j1": -0.8500000000000028,
+          "j2": 0.4500000000000009
+        }
+      }
+    },
+    {
+      "op": "interp",
+      "now": 1.21,
+      "expected": {
+        "timestamp": 1.21,
+        "source_frame_ts": 1.12,
+        "positions": {
+          "j1": -1.0,
+          "j2": 0.5
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.2,
+        "source_frame_ts": 1.18,
+        "positions": {
+          "j1": 2.0,
+          "j4": 3.0
+        }
+      },
+      "arrival": 1.212
+    },
+    {
+      "op": "interp",
+      "now": 1.222,
+      "expected": {
+        "timestamp": 1.222,
+        "source_frame_ts": 1.18,
+        "positions": {
+          "j1": -0.4,
+          "j4": 3.0000000000000004
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.2,
+        "source_frame_ts": 1.19,
+        "positions": {
+          "j1": 0.3,
+          "j4": 3.0
+        }
+      },
+      "arrival": 1.225
+    },
+    {
+      "op": "interp",
+      "now": 1.226,
+      "expected": {
+        "timestamp": 1.226,
+        "source_frame_ts": 1.19,
+        "positions": {
+          "j1": 0.3,
+          "j4": 3.0
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.19,
+        "source_frame_ts": 1.2,
+        "positions": {
+          "j1": -0.4
+        }
+      },
+      "arrival": 1.23
+    },
+    {
+      "op": "interp",
+      "now": 1.231,
+      "expected": {
+        "timestamp": 1.231,
+        "source_frame_ts": 1.2,
+        "positions": {
+          "j1": -0.4
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.44,
+        "source_frame_ts": 1.43,
+        "positions": {
+          "j1": 0.6
+        }
+      },
+      "arrival": 1.441
+    },
+    {
+      "op": "interp",
+      "now": 1.442,
+      "expected": {
+        "timestamp": 1.442,
+        "source_frame_ts": 1.43,
+        "positions": {
+          "j1": 0.6
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.47,
+        "source_frame_ts": 1.46,
+        "positions": {
+          "j1": 1.0
+        }
+      },
+      "arrival": 1.471
+    },
+    {
+      "op": "interp",
+      "now": 1.48,
+      "expected": {
+        "timestamp": 1.48,
+        "source_frame_ts": 1.46,
+        "positions": {
+          "j1": 0.7199999999999985
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 1.47,
+        "source_frame_ts": 1.46,
+        "positions": {
+          "j1": 1.0
+        }
+      },
+      "arrival": 1.482
+    },
+    {
+      "op": "interp",
+      "now": 1.483,
+      "expected": {
+        "timestamp": 1.483,
+        "source_frame_ts": 1.46,
         "positions": {
           "j1": 1.0
         }
       }
     },
     {
-      "op": "interp",
-      "now": 1.15,
-      "expected": {
-        "timestamp": 1.15,
-        "source_frame_ts": 1.08,
-        "positions": {
-          "j1": 2.0
-        }
-      }
-    },
-    {
       "op": "set",
       "cmd": {
-        "timestamp": 2.0,
-        "source_frame_ts": 1.9,
+        "timestamp": 1.5,
+        "source_frame_ts": 1.49,
         "positions": {
-          "j1": -1.0,
-          "j4": 3.0
+          "j1": 0.0
         }
-      }
+      },
+      "arrival": 1.75
     },
     {
       "op": "interp",
-      "now": 1.5,
+      "now": 1.751,
       "expected": {
-        "timestamp": 1.5,
-        "source_frame_ts": 1.9,
+        "timestamp": 1.751,
+        "source_frame_ts": 1.49,
         "positions": {
-          "j1": 0.6666666666666667,
-          "j4": 3.0
+          "j1": 0.0
         }
       }
     },
@@ -164,30 +317,73 @@
       "now": 2.0,
       "expected": {
         "timestamp": 2.0,
-        "source_frame_ts": 1.9,
+        "source_frame_ts": 1.49,
         "positions": {
-          "j1": -1.0,
-          "j4": 3.0
-        }
-      }
-    },
-    {
-      "op": "interp",
-      "now": 2.13,
-      "expected": {
-        "timestamp": 2.13,
-        "source_frame_ts": 1.9,
-        "positions": {
-          "j1": -1.0,
-          "j4": 3.0
+          "j1": 0.0
         }
       }
     },
     {
       "op": "set",
       "cmd": {
-        "timestamp": 2.05,
-        "source_frame_ts": 2.0,
+        "timestamp": 1.6,
+        "source_frame_ts": 1.59,
+        "positions": {
+          "j1": -1.0
+        }
+      },
+      "arrival": 2.001
+    },
+    {
+      "op": "interp",
+      "now": 2.002,
+      "expected": {
+        "timestamp": 2.002,
+        "source_frame_ts": 1.59,
+        "positions": {
+          "j1": -1.0
+        }
+      }
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 2.1,
+        "source_frame_ts": 2.09,
+        "positions": {
+          "j1": 1.0
+        }
+      },
+      "arrival": 2.101
+    },
+    {
+      "op": "set",
+      "cmd": {
+        "timestamp": 2.2,
+        "source_frame_ts": 2.19,
+        "positions": {
+          "j1": 0.5
+        }
+      },
+      "arrival": 2.201
+    },
+    {
+      "op": "interp",
+      "now": 2.22,
+      "expected": {
+        "timestamp": 2.22,
+        "source_frame_ts": 2.19,
+        "positions": {
+          "j1": -0.7149999999999984
+        }
+      }
+    },
+    {
+      "op": "interp",
+      "now": 2.41,
+      "expected": {
+        "timestamp": 2.41,
+        "source_frame_ts": 2.19,
         "positions": {
           "j1": 0.5
         }
@@ -195,32 +391,10 @@
     },
     {
       "op": "interp",
-      "now": 2.02,
+      "now": 2.25,
       "expected": {
-        "timestamp": 2.02,
-        "source_frame_ts": 2.0,
-        "positions": {
-          "j1": -0.3999999999999973
-        }
-      }
-    },
-    {
-      "op": "interp",
-      "now": 2.5,
-      "expected": {
-        "timestamp": 2.5,
-        "source_frame_ts": 2.0,
-        "positions": {
-          "j1": 0.5
-        }
-      }
-    },
-    {
-      "op": "interp",
-      "now": 2.26,
-      "expected": {
-        "timestamp": 2.26,
-        "source_frame_ts": 2.0,
+        "timestamp": 2.25,
+        "source_frame_ts": 2.19,
         "positions": {
           "j1": 0.5
         }
@@ -244,15 +418,29 @@
       "j3": 0.5
     }
   },
+  "arrivalA": 0.001,
+  "arrivalB": 0.102,
+  "warm": {
+    "now": 0.005,
+    "expected": {
+      "timestamp": 0.005,
+      "source_frame_ts": 0.0,
+      "positions": {
+        "j1": 0.0,
+        "j2": 1.0
+      }
+    }
+  },
   "nows": [
-    0.0,
     0.05,
-    0.1,
+    0.102,
+    0.15,
+    0.25,
     0.4
   ],
   "interp": [
     {
-      "timestamp": 0.0,
+      "timestamp": 0.05,
       "source_frame_ts": 0.05,
       "positions": {
         "j1": 0.0,
@@ -261,16 +449,25 @@
       }
     },
     {
-      "timestamp": 0.05,
+      "timestamp": 0.102,
       "source_frame_ts": 0.05,
       "positions": {
-        "j1": 0.5,
-        "j2": 0.0,
+        "j1": 0.0,
+        "j2": 1.0,
         "j3": 0.5
       }
     },
     {
-      "timestamp": 0.1,
+      "timestamp": 0.15,
+      "source_frame_ts": 0.05,
+      "positions": {
+        "j1": 0.48,
+        "j2": 0.040000000000000036,
+        "j3": 0.5
+      }
+    },
+    {
+      "timestamp": 0.25,
       "source_frame_ts": 0.05,
       "positions": {
         "j1": 1.0,
@@ -297,6 +494,7 @@
         "j2": 1.0
       }
     },
+    "arrival": 0.0,
     "now": 0.2,
     "expected": {
       "timestamp": 0.2,

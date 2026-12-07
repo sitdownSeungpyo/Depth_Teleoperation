@@ -186,13 +186,13 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
     throw std::invalid_argument("AppRunner: hotkey_key_state / hotkey_focus are test hooks, sim "
                                 "publishers only (publisher '" + config_.publisher_kind + "')");
   bool with_hotkey = config_.with_hotkey || human;
-  if (!with_hotkey && !sim && !config_.allow_no_deadman) {
-    // Fail closed: a non-sim publisher never runs without a deadman by default.
+  if (!with_hotkey && !sim) {
+    // Fail closed: a non-sim publisher never runs without a deadman (no
+    // override exists; --allow-no-deadman was refused above).
     with_hotkey = true;
     log_message(LogLevel::Warn, "deadman required for publisher '" + config_.publisher_kind +
                                     "' (not a sim): nothing moves without a human deadman "
-                                    "(--hotkey win32); pass --allow-no-deadman to override "
-                                    "(bench only)");
+                                    "(--hotkey win32)");
   }
   // Mode A (app/main.py's mode="analytic"): with mock, the self-collision
   // backstop checks the Mode A kinematics model. Non-sim publishers throw
@@ -213,21 +213,11 @@ AppRunner::AppRunner(AppConfig config, std::unique_ptr<Publisher> publisher,
                                                        "is the foreground window; estop always)")));
   } else if (with_hotkey) {
     hotkey_ = std::make_unique<ScriptedHotkey>(scfg.deadman_key, scfg.estop_key);
-    if (!sim && config_.allow_scripted_operator)
-      log_message(LogLevel::Warn,
-                  "!!! --allow-scripted-operator: SCRIPTED deadman/reset events drive NON-SIM "
-                  "publisher '" + config_.publisher_kind +
-                  "' (a file, not a human, holds the deadman). Bench only, never on a robot "
-                  "with people near it. Scripted resets still cannot clear fault E-stops. !!!");
-  } else if (sim) {
+  } else {
+    // Sim only: a non-sim publisher always has with_hotkey (forced above).
     log_message(LogLevel::Warn,
                 "!!! DEADMAN DISABLED: running without a deadman switch "
                 "(allow_without_deadman=True). Sim/CI only. !!!");
-  } else {
-    log_message(LogLevel::Warn, "!!! --allow-no-deadman: commands flow to NON-SIM publisher '" +
-                                    config_.publisher_kind +
-                                    "' WITHOUT a deadman switch. Bench only, never on a robot "
-                                    "with people near it. !!!");
   }
   gravity_cfg_ = config_gravity_up(config_.cfg);
   // Safety clock = default monotonic perf counter, the same base the

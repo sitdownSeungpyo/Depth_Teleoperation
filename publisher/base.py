@@ -6,7 +6,7 @@ import logging
 import sys
 import threading
 import time
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 from core.types import JointCommand
 
@@ -34,12 +34,29 @@ class Publisher(Protocol):
     def current(self) -> JointCommand | None: ...
 
 
+def _blend(a: float, b: float, u: float) -> float:
+    """a at u <= 0, b at u >= 1 (exactly), linear in between."""
+    if u <= 0.0:
+        return a
+    if u >= 1.0:
+        return b
+    return a * (1.0 - u) + b * u
+
+
 class InterpolatingPublisherBase:
     """Linear-interpolation publisher running at a fixed rate.
 
-    Holds the two most recent setpoints and interpolates between them on a worker
-    thread. Subclasses override :meth:`_emit` to send the interpolated command
-    elsewhere (UDP, ROS, mock log).
+    On a worker thread, ramps from what it last emitted to the newest setpoint.
+    The ramp starts when the setpoint ARRIVES (set_target, on ``_clock``) and
+    lasts one setpoint period (``nxt.timestamp - prev.timestamp``), so the output
+    always lies between the last emitted value and the newest target and reaches
+    the target one period after it arrived (normal motion lags up to one period).
+    No ramp — the target is emitted exactly on the next tick, as before — for
+    the first target after start(), a re-sent current target (SafetyLayer hold
+    / E-stop: no added latency), a period <= 0, non-finite or above
+    STALE_INPUT_THRESHOLD_S, and a stale target. Subclasses override
+    :meth:`_emit` to send the interpolated command elsewhere (UDP, ROS, mock log).
+    Mirrors InterpolatingPublisherBase in cpp/src/interpolating_publisher.cpp.
     """
 
     def __init__(self, rate_hz: int = 100) -> None:
@@ -53,6 +70,19 @@ class InterpolatingPublisherBase:
         self._stale_warned = False
         self._thread: threading.Thread | None = None
         self._faulted = False
+        # Monotonic clock for set_target arrival times and the worker's `now`
+        # (tests inject a fake one before start()).
+        self._clock: Callable[[], float] = time.perf_counter
+        self._next_arrival = 0.0  # _clock() at the set_target of _next (lock)
+        self._seq = 0  # bumped by every set_target (lock)
+        # Ramp state, touched only by _interpolate (the worker, or a test while
+        # the worker is not running). _ramp_to is None: nothing emitted yet.
+        self._ramp_seq = -1
+        self._ramp_from: dict[str, float] = {}
+        self._ramp_to: dict[str, float] | None = None
+        self._ramp_t0 = 0.0
+        self._ramp_dur = 0.0
+        self._ramp_u = 1.0  # u of the last emitted value
 
     def start(self) -> None:
         if self._thread is not None:
@@ -60,6 +90,10 @@ class InterpolatingPublisherBase:
         _raise_windows_timer_resolution()
         self._stop.clear()
         self._faulted = False
+        # A new session never continues the previous one's ramp (the robot may
+        # have moved meanwhile): its first tick emits the current target exactly.
+        self._ramp_seq = -1
+        self._ramp_to = None
         self._thread = threading.Thread(target=self._loop, name="publisher", daemon=True)
         self._thread.start()
 
@@ -70,9 +104,12 @@ class InterpolatingPublisherBase:
             self._thread = None
 
     def set_target(self, command: JointCommand) -> None:
+        arrival = self._clock()
         with self._lock:
             self._prev = self._next if self._next is not None else command
             self._next = command
+            self._next_arrival = arrival
+            self._seq += 1
             self._stale_warned = False
 
     def current(self) -> JointCommand | None:
@@ -102,18 +139,32 @@ class InterpolatingPublisherBase:
         with self._lock:
             prev = self._prev
             nxt = self._next
+            seq = self._seq
+            arrival = self._next_arrival
             stale_warned = self._stale_warned
         if nxt is None:
             return None
-        if prev is None or prev is nxt:
-            return JointCommand(
-                timestamp=now,
-                positions=dict(nxt.positions),
-                source_frame_ts=nxt.source_frame_ts,
-            )
-        span = max(nxt.timestamp - prev.timestamp, 1e-6)
-        age = now - nxt.timestamp
-        if age > STALE_INPUT_THRESHOLD_S:
+        if seq != self._ramp_seq:
+            # New target: ramp from the value last emitted (no jump), over one
+            # setpoint period, starting at its arrival.
+            old_to = self._ramp_to
+            if old_to is None:
+                self._ramp_from = {}  # nothing emitted yet: the target exactly
+            else:
+                u0 = self._ramp_u
+                self._ramp_from = {
+                    j: _blend(self._ramp_from.get(j, v), v, u0) for j, v in old_to.items()
+                }
+            self._ramp_to = nxt.positions
+            self._ramp_seq = seq
+            self._ramp_u = 0.0
+            self._ramp_t0 = arrival
+            span = nxt.timestamp - prev.timestamp if prev is not None else 0.0
+            # Not (0 < span <= threshold), NaN included: no ramp. Covers a
+            # re-sent target (span 0: SafetyLayer hold / E-stop, immediate).
+            ok = span > 0.0 and span <= STALE_INPUT_THRESHOLD_S
+            self._ramp_dur = span if ok else 0.0
+        if now - nxt.timestamp > STALE_INPUT_THRESHOLD_S:
             if not stale_warned:
                 log.warning(
                     "publisher input is stale (>%dms), holding last value",
@@ -121,22 +172,22 @@ class InterpolatingPublisherBase:
                 )
                 with self._lock:
                     self._stale_warned = True
-            return JointCommand(
-                timestamp=now,
-                positions=dict(nxt.positions),
-                source_frame_ts=nxt.source_frame_ts,
-            )
-        # Extrapolate slightly past nxt by the same dt cadence; clamp to [0, 1+small].
-        u = (now - prev.timestamp) / span
-        u = max(0.0, min(u, 1.0))
-        positions = {
-            joint: prev.positions[joint] * (1 - u) + nxt.positions[joint] * u
-            for joint in nxt.positions
-            if joint in prev.positions
-        }
-        # Carry over any joints unique to nxt unchanged.
-        for joint, value in nxt.positions.items():
-            positions.setdefault(joint, value)
+            u = 1.0
+        elif self._ramp_dur > 0.0:
+            u = (now - self._ramp_t0) / self._ramp_dur
+            # Within [last u, 1]: a clock that steps back or a NaN `now` holds
+            # the last emitted value (never moves back toward the ramp start).
+            if not u >= self._ramp_u:
+                u = self._ramp_u
+            elif not u < 1.0:
+                u = 1.0
+        else:
+            u = 1.0
+        self._ramp_u = u
+        ramp_from = self._ramp_from
+        # Joints only in the target are carried unchanged; joints no longer in
+        # it are dropped.
+        positions = {j: _blend(ramp_from.get(j, v), v, u) for j, v in nxt.positions.items()}
         return JointCommand(
             timestamp=now,
             positions=positions,
@@ -146,7 +197,7 @@ class InterpolatingPublisherBase:
     def _loop(self) -> None:
         next_tick = time.perf_counter()
         while not self._stop.is_set():
-            now = time.perf_counter()
+            now = self._clock()
             cmd = self._interpolate(now)
             try:
                 if cmd is not None:

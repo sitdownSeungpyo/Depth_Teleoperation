@@ -196,12 +196,14 @@ class Session:
     def send(self, msg_type: int, body: dict[str, Any]) -> bool:
         with self._send_lock:
             data = P.encode_json(msg_type, self._tx_seq, body)
-            return self._send_locked(data)
+            err = self._send_locked(data)
+        return self._sent(err)
 
     def send_raw(self, data: bytes, consume_seq: bool = False) -> bool:
         """Fault injection: write bytes as they are (consume_seq: count as one message)."""
         with self._send_lock:
-            return self._send_locked(data, count=consume_seq)
+            err = self._send_locked(data, count=consume_seq)
+        return self._sent(err)
 
     def next_tx_seq(self) -> int:
         return self._tx_seq
@@ -211,18 +213,27 @@ class Session:
         with self._send_lock:
             self._tx_seq = (self._tx_seq + 1) & 0xFFFFFFFF
 
-    def _send_locked(self, data: bytes, count: bool = True) -> bool:
+    def _send_locked(self, data: bytes, count: bool = True) -> OSError | None:
+        """Writes `data` (caller holds _send_lock); returns the send error, if any.
+        Never calls _fail(): that sends the queued frame's "dropped" RESULT through
+        send(), and _send_lock is not reentrant (self-deadlock)."""
         if self.sock is None:
-            return False
+            return OSError("not connected")
         try:
             self.sock.sendall(data)
         except OSError as e:
-            if not self.stop.is_set():
-                self._fail(EXIT_LOST, f"send failed: {e}")
-            return False
+            return e
         if count:
             self._tx_seq = (self._tx_seq + 1) & 0xFFFFFFFF
-        return True
+        return None
+
+    def _sent(self, err: OSError | None) -> bool:
+        """After _send_lock is released: a send error ends the session."""
+        if err is None:
+            return True
+        if not self.stop.is_set():
+            self._fail(EXIT_LOST, f"send failed: {err}")
+        return False
 
     def _recv_exact(self, n: int) -> bytes:
         assert self.sock is not None

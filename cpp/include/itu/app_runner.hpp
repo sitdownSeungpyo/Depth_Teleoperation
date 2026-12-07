@@ -101,7 +101,7 @@ struct AppConfig {
   // required. false: no hotkey -> allow_without_deadman, but ONLY for sim
   // publishers (is_sim_publisher; loud warning). For any other publisher the
   // deadman stays required (a ScriptedHotkey that only source events can press;
-  // with none, nothing moves) unless allow_no_deadman is set explicitly.
+  // with none, nothing moves); no override exists (allow_no_deadman is refused).
   bool with_hotkey = false;
   // itu_replay --allow-no-deadman / --allow-scripted-operator: REFUSED for a
   // non-sim publisher (constructor throws std::invalid_argument; Python parity,

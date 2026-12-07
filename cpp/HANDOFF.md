@@ -384,8 +384,8 @@ they land (the assembler runs on the IPC rx thread).
   | `--duration S` | stop after S s |
   | `--loop` | repeat the replay (soak) |
   | `--deadman-script` | (both modes) deadman required, scripted by replay events |
-  | `--allow-no-deadman` | NON-sim publishers only: let commands flow without a deadman. Bench only; loud warning |
-  | `--allow-scripted-operator` | NON-sim publishers only: apply the replay's / `--deadman-script`'s deadman + reset events. Bench only; loud warning |
+  | `--allow-no-deadman` | REFUSED (exit 2) for a non-sim publisher (Python parity, hw-safety re-review #4 F9); a sim publisher does not need it (it runs without a deadman anyway) |
+  | `--allow-scripted-operator` | REFUSED (exit 2) for a non-sim publisher; a sim publisher applies the scripted deadman + reset events without it |
   | `--hotkey scripted\|win32` | default scripted. `win32`: human keyboard (§8.10; Windows only); deadman required and satisfied for every publisher |
   | `--hotkey-any-window` | sim publishers only, with `--hotkey win32`: deadman/reset count in whatever normal window has the focus (default: only while the console is foreground; estop counts regardless of our focus, not on the secure desktop) |
   | `--log-level L` | (both modes) DEBUG / INFO / WARNING / ERROR |
@@ -393,8 +393,10 @@ they land (the assembler runs on the IPC rx thread).
   Deadman rule: replay with deadman/estop/reset events or `--deadman-script` → deadman
   required (ScriptedHotkey). Otherwise sim publishers (`is_sim_publisher`: mock, mujoco,
   pybullet) run without one (loud warning, as main.py without `--deadman`); any other
-  publisher (udp, future real ones) **keeps the deadman required — nothing is sent —
-  unless `--allow-no-deadman`** (`AppConfig::allow_no_deadman`; loud warning).
+  publisher (udp, future real ones) **keeps the deadman required — nothing is sent
+  without a human deadman (`--hotkey win32`)**; no override exists
+  (`AppConfig::allow_no_deadman` / `allow_scripted_operator` make the `AppRunner`
+  constructor throw for a non-sim publisher).
 - Stop handling (`include/itu/stop_signal.hpp`, `StopSignal`): Ctrl+C / Ctrl+Break
   (`SetConsoleCtrlHandler`), SIGINT/SIGTERM elsewhere → `request()` only (atomic store).
   Console close / logoff / shutdown (`CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` /
@@ -411,12 +413,12 @@ they land (the assembler runs on the IPC rx thread).
   would hold the deadman, and its `reset` (repeated every `--loop` pass) would re-arm
   latched faults. So for a NON-sim publisher (`is_sim_publisher` false) `AppRunner`
   rejects scripted `deadman` / `reset` events (not applied, counted in
-  `AppStats::rejected_events`, one warning) unless `AppConfig::allow_scripted_operator`
-  (`--allow-scripted-operator`, bench only, loud warning). `estop` presses are always
-  applied (fail-safe direction). Even with the flag, a scripted reset on a non-sim
-  publisher clears only an E-stop latched as `"estop hotkey"`
-  (`SafetyLayer::reset_estop_if_reason`, checked and cleared under one lock); fault
-  latches (`watchdog`, `source lost`, `control error: …`, `sidecar session lost: …`,
+  `AppStats::rejected_events`, one warning); `AppConfig::allow_scripted_operator`
+  (`--allow-scripted-operator`) is refused for a non-sim publisher (constructor throws).
+  `estop` presses are always applied (fail-safe direction). (`AppRunner` still routes
+  a non-sim scripted reset through `SafetyLayer::reset_estop_if_reason("estop hotkey")`,
+  checked and cleared under one lock, but with the flag refused that path is not
+  reached.) Fault latches (`watchdog`, `source lost`, `control error: …`, `sidecar session lost: …`,
   `publisher fault`, `event overflow`) need a real operator: `--hotkey win32` (§8.10,
   the human keyboard backend; a human reset may clear any latch).
   Sim publishers keep the unrestricted scripted behaviour (E2E parity). Python

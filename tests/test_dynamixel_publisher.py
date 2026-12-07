@@ -723,7 +723,7 @@ def test_jog_script_target_within_jog_window_and_speed() -> None:
 
 
 # ----------------------------------------------------------- app/main.py gates
-def test_hardware_publisher_refused_without_deadman() -> None:
+def test_hardware_publisher_refused_without_deadman(fake_key_state_platform: None) -> None:
     from app.main import DeadmanRequiredError, check_deadman_policy, run
 
     for kind, jog in (("dynamixel", None), ("dynamixel", "a"), ("udp", None)):
