@@ -490,8 +490,10 @@ class TeleopStep:
         self._arm_missing: dict[str, int] = {"r": 0, "l": 0}
         self._resync = False
         self._seeded = False  # filter seeded from pose feedback before the first cmd
-        # The last cmd frame was tracked from a reseeded filter and sent: only
-        # then may a source timeout re-command _last_filtered (on_source_timeout).
+        # The last frame was a cmd frame tracked from a reseeded filter and
+        # sent: only then may a source timeout re-command _last_filtered
+        # (on_source_timeout). Cleared by an interruption seen on any frame
+        # and by an operator re-acquisition (hw-safety F1, fail closed).
         self._loss_commanding = False
         # Retarget-unit soft limits (filter soft range / output_gain) for the
         # limit-aware shoulder branch choice.
@@ -687,6 +689,12 @@ class TeleopStep:
         if paused or st["ramping"]:
             self._resync = True
             self._avoid_stalled, self._avoid_stalled_since = {}, {}  # not commanding
+        if paused:
+            # A source loss must not resume the pre-interruption target (F1).
+            # Not on ramping alone: the D8 ramp of a loss runs through the
+            # commanding timeout path and must not be stalled by an unusable
+            # frame in between.
+            self._loss_commanding = False
         if not self._resync or paused:
             return held, False
         sent = self._safety.sent_pose()
@@ -714,6 +722,20 @@ class TeleopStep:
                 self._last_raw[j] = v / g
         self._resync = False
         return held, False
+
+    def _end_loss_commanding_if_paused(self) -> None:
+        """no_body / align_err return before _resync_after_interruption: the
+        same "paused" check (E-stopped, deadman released or the operator HOLD
+        blocking) on this frame's own sample, so an interruption seen on such
+        a frame also ends what was being commanded (hw-safety F1). The later
+        non-commanding returns (calib, retarget_err, nan_hold, no_arms) come
+        after _resync_after_interruption, which clears it itself. With no
+        interruption the flag stays: the D8 grace -> ramp keeps running from
+        the first timeout of a sustained unusable stream (occlusion)."""
+        st = self._safety.debug_state()
+        held = bool(self._safety.deadman_held())
+        if st["estopped"] or not held or self._safety.hold_pending(held):
+            self._loss_commanding = False
 
     def _remember_filtered(self, cmd: JointCommand) -> None:
         """D8 hold pose = per-joint UNION of every filtered command so far (latest
@@ -751,10 +773,28 @@ class TeleopStep:
         The next frame resyncs (filter restart from the sent pose) only when
         the loss changed what was sent: HOLD (>= hold_after_loss_s), the D8
         ramp running, or update() not tracking the last filtered command. A
-        single dropped frame (gap = source_timeout_s) re-sends the last
-        filtered command, the filter state still matches it, and it continues
-        without a restart from rest (no hitch). Loss detection and the hold
-        timing are unchanged.
+        single dropped frame (no frame at all, gap = source_timeout_s) right
+        after a cmd frame re-sends the last filtered command, the filter state
+        still matches it, and it continues without a restart from rest (no
+        hitch); so does a sustained unusable stream (no_body, align_err,
+        nan_hold, no_arms frames: the D8 grace -> ramp runs from the first
+        timeout). An interruption seen on any frame in between (E-stopped,
+        deadman released, operator HOLD blocking), an operator re-acquisition
+        (and in C++ a new session) clears _loss_commanding (F1): the timeout
+        then withholds and the next commanding frame resyncs.
+
+        Timing: loss detection (source_timeout_s), the HOLD latch
+        (hold_after_loss_s) and the E-stop (source_estop_s) count from the last
+        usable frame on both branches. The D8 grace -> ramp does not: the
+        SafetyLayer starts its loss grace at the first conf-0 update that is
+        not withheld and has the deadman held (_maybe_ramp). Commanding, that
+        is the first timeout (lost_for ~ source_timeout_s). Not commanding with
+        the deadman held and no HOLD pending, the timeouts are withheld updates
+        (no grace) until the HOLD latches at lost_for >= hold_after_loss_s and
+        its HOLD-path update starts the grace: the ramp then starts
+        (hold_after_loss_s - source_timeout_s) later (~0.43 s at 0.5 s /
+        2 x 1/30 s) and has that much less time before the E-stop. With the
+        deadman released nothing ramps (the sent pose is held) until the E-stop.
         """
         lost_for = now - self._last_usable_t
         if lost_for < self.source_timeout_s:
@@ -811,6 +851,7 @@ class TeleopStep:
             self._resync = True
         if frame is None:  # no body detected (not produced by app/main.py today)
             safety.note_alive()
+            self._end_loss_commanding_if_paused()
             return StepResult("no_body", None, None, 0.0)
 
         if frame.operator_reacquired:
@@ -821,6 +862,7 @@ class TeleopStep:
             # #4 F11). Numik has no calibration.
             safety.latch_hold("operator re-acquired")
             self._resync = True
+            self._loss_commanding = False  # the previous operator's target (F1)
             if self.calibration is not None:
                 log.warning("operator re-acquired: recalibrating (%d frames)",
                             self.target_calib_frames)
@@ -834,6 +876,7 @@ class TeleopStep:
         except AlignmentError as exc:
             log.warning("aligner skipped frame: %s", exc)
             safety.note_alive()
+            self._end_loss_commanding_if_paused()
             return StepResult("align_err", None, None, mean_conf, smoothed=frame)
 
         deadman, withhold = self._resync_after_interruption(now)

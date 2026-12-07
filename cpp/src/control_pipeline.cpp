@@ -656,6 +656,10 @@ std::pair<bool, bool> ControlPipeline::resync_after_interruption(double now) {
     avoid_stalled_.clear();  // not commanding: no stall episode
     avoid_stalled_since_.clear();
   }
+  // A source loss must not resume the pre-interruption target (F1). Not on
+  // ramping alone: the D8 ramp of a loss runs through the commanding timeout
+  // path and must not be stalled by an unusable frame in between.
+  if (paused) loss_commanding_ = false;
   if (!resync_ || paused) return {held, false};
   // Nothing sent yet (e.g. the first deadman press after calibrating with it
   // released, while the filter tracked the operator): from the pose feedback
@@ -689,11 +693,22 @@ std::pair<bool, bool> ControlPipeline::resync_after_interruption(double now) {
   return {held, false};
 }
 
+void ControlPipeline::end_loss_commanding_if_paused() {
+  // NoBody / AlignErr return before resync_after_interruption: the same
+  // "paused" check on this frame's own sample (F1). With no interruption the
+  // flag stays, so the D8 grace -> ramp of a sustained unusable stream keeps
+  // running from the first timeout. Python _end_loss_commanding_if_paused.
+  const bool held = safety_->deadman_held();
+  if (safety_->debug_state().estopped || !held || safety_->hold_pending(held))
+    loss_commanding_ = false;
+}
+
 void ControlPipeline::on_operator_reacquired() {
   // HOLD until a deadman release -> press, resync, and calibrate again: arm
   // length / rest offsets belong to the previous person (re-review #4 F11).
   safety_->latch_hold("operator re-acquired");
   resync_ = true;
+  loss_commanding_ = false;  // the previous operator's target (F1)
   if (calibration_)
     log_message(LogLevel::Warn, "operator re-acquired: recalibrating (" +
                                     std::to_string(cfg_.calibration_frames) + " frames)");
@@ -706,6 +721,7 @@ void ControlPipeline::on_new_session(bool require_recalibration) {
   filter_.reset();
   last_raw_.clear();  // the old session's decomposition must not shape the new one
   resync_ = true;     // resume from the sent pose (hw-safety re-review #3)
+  loss_commanding_ = false;  // the old session's target is never re-commanded (F1)
   if (require_recalibration) {
     calibration_.reset();
     collector_ = CalibrationCollector(cfg_.calibration_frames);
@@ -757,8 +773,17 @@ std::optional<StepResult> ControlPipeline::on_source_timeout(double now) {
   c.source_frame_ts = last_filtered_->source_frame_ts;
   // Resync (restart from the sent pose) only when the loss changed what was
   // sent: HOLD, the D8 ramp, or update() not tracking the last filtered
-  // command. A single dropped frame re-sends it and the filter continues
-  // without a restart from rest (Python TeleopStep.on_source_timeout).
+  // command. A single dropped frame right after a cmd frame re-sends it and the
+  // filter continues without a restart from rest (so does a sustained unusable
+  // stream); an interruption seen on any frame in between, a new session or an
+  // operator re-acquisition cleared loss_commanding_ (F1). Timing: detection,
+  // HOLD latch and E-stop count from the last usable frame on both branches;
+  // the D8 grace starts at the first conf-0 update that is not withheld with
+  // the deadman held (SafetyLayer maybe_ramp): commanding, the first timeout;
+  // not commanding (deadman held, no HOLD pending), only the HOLD-path update
+  // once the HOLD latches at hold_after_loss_s, so the ramp starts
+  // (hold_after_loss_s - source_timeout_s) later. Released: no ramp until the
+  // E-stop (Python TeleopStep.on_source_timeout).
   if (lost_for >= cfg_.hold_after_loss_s) {
     safety_->latch_hold("source lost");  // HOLD until a deadman release -> press
     resync_ = true;
@@ -800,6 +825,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   }
   if (!frame_in) {  // no body detected
     safety_->note_alive();
+    end_loss_commanding_if_paused();
     res.stage = StepResult::Stage::NoBody;
     return res;
   }
@@ -815,6 +841,7 @@ StepResult ControlPipeline::on_frame(const std::optional<SkeletonFrame>& frame_i
   } catch (const AlignmentError& e) {
     log_message(LogLevel::Warn, std::string("aligner skipped frame: ") + e.what());
     safety_->note_alive();
+    end_loss_commanding_if_paused();
     res.stage = StepResult::Stage::AlignErr;
     return res;
   }

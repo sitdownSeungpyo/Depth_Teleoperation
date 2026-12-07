@@ -22,14 +22,21 @@ deadman and leaves the resync armed."""
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
+import numpy as np
 import pytest
 
+import core.teleop_step as teleop_step_mod
+from core.config import load_config
+from core.retarget import SingularConfigurationError
 from core.safety import FEEDBACK_RETRY_S
-from tests.test_hw_safety_rr22 import CYCLE, _caps, _frames, _hw_step, _robot_pose
+from core.teleop_step import TeleopStep
+from core.types import JointCommand
+from tests.test_hw_safety_rr22 import CYCLE, ROOT, _caps, _frames, _hw_step, _robot_pose
 
 
 class _Rig:
@@ -162,3 +169,164 @@ def test_source_timeout_while_withheld_sends_nothing(rig: _Rig) -> None:
     assert rig.pub.sent and rig.pub.sent[0][0] == 52 * CYCLE
     rig.assert_within_step(res_k.filtered.positions, rig.pose_a)
     rig.assert_within_step(rig.pub.sent[0][1], rig.pose_a)
+
+
+# ---- hw-safety review F1: _loss_commanding stale across a non-commanding frame
+# A tracked, sent cmd frame sets _loss_commanding. The frames after it that send
+# no tracked command (calib, retarget_err, align_err, nan_hold, no_body; Mode N
+# no_arms) used to leave it set, also across a deadman release -> press seen
+# (or not even seen) on those frames, so the next source timeout re-commanded
+# the pre-release "last tracked target" once. An interruption (E-stopped,
+# released, HOLD blocking) seen on any of those frames, and an operator
+# re-acquisition, now clear it (fail closed): the timeout only keeps liveness /
+# HOLD / E-stop bookkeeping (withhold) and the next commanding frame resyncs.
+def _record_updates(safety: Any) -> list[tuple[dict[str, float], bool]]:
+    """Wrap safety.update: records (positions, withhold) of every call."""
+    calls: list[tuple[dict[str, float], bool]] = []
+    orig = safety.update
+
+    def update(command: JointCommand, mean_confidence: float = 1.0,
+               deadman: bool | None = None, withhold: bool = False) -> bool:
+        calls.append((dict(command.positions), withhold))
+        return orig(command, mean_confidence=mean_confidence, deadman=deadman, withhold=withhold)
+
+    safety.update = update
+    return calls
+
+
+def _tracked_then(rig: _Rig, n: int = 40) -> dict[str, float]:
+    """Frames [0, n) with the deadman held and feedback: seeded at frame 0, the
+    cmd frames tracked and sent. Returns the last tracked target."""
+    res = [rig.frame(i, held=True, feedback=True) for i in range(n)]
+    assert res[-1].stage == "cmd" and rig.pub.sent
+    assert rig.step._loss_commanding  # tracked from a reseeded filter and sent
+    return dict(rig.step._last_filtered.positions)
+
+
+def test_f1_release_and_press_on_retarget_err_frames_then_loss_does_not_track_stale_target(
+        rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    stale = _tracked_then(rig)
+
+    def _singular(*_a: Any, **_k: Any) -> dict[str, float]:
+        raise SingularConfigurationError("test: degenerate")
+
+    monkeypatch.setattr(teleop_step_mod, "retarget_full_upper_body", _singular)
+    # released at frames 40-44, pressed again at 45-49; every frame retarget_err
+    # (the press resyncs from the sent pose, then the frame returns early)
+    res = [rig.frame(i, held=i >= 45, feedback=True) for i in range(40, 50)]
+    assert [r.stage for r in res] == ["retarget_err"] * 10
+    calls = _record_updates(rig.safety)
+    rig.timeouts(49 * CYCLE, 49 * CYCLE + 0.3, held=lambda _t: True, feedback=True)
+    assert calls
+    # before: update(stale pre-release target) without withhold -> tracked
+    assert [(p == stale, w) for p, w in calls if not w] == []
+    assert rig.step._resync  # the next real frame reseeds
+
+
+def test_f1_release_and_press_on_align_err_frames_then_loss_does_not_track_stale_target(
+        rig: _Rig) -> None:
+    stale = _tracked_then(rig)
+    # align_err returns before the interruption check: the release at frame 40
+    # and the press at 41 are never seen by the pipeline
+    for i, held in ((40, False), (41, True)):
+        rig.clock[0] = t = i * CYCLE
+        rig.hk.held["space"] = held
+        f = rig.frames[i]
+        bad = replace(f, timestamp=t, keypoints={k: v for k, v in f.keypoints.items() if k != "head"})
+        assert rig.step.on_frame(bad, now=t, gravity_up=None).stage == "align_err"
+    calls = _record_updates(rig.safety)
+    rig.timeouts(39 * CYCLE, 39 * CYCLE + 0.3, held=lambda _t: True, feedback=True)
+    assert calls
+    assert [(p == stale, w) for p, w in calls if not w] == []  # before: tracked the stale target
+    assert rig.step._resync
+
+
+class _WithholdSpy:
+    """Safety double with the deadman held throughout: records (kind, withhold)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, bool]] = []
+        self.holds: list[str] = []
+        self.held = True
+
+    def note_alive(self) -> None:
+        self.calls.append(("note_alive", False))
+
+    def update(self, command: JointCommand, mean_confidence: float = 1.0,
+               deadman: bool | None = None, withhold: bool = False) -> None:
+        self.calls.append(("update", withhold))
+
+    def trigger_estop(self, reason: str = "manual") -> None:
+        self.calls.append(("trigger_estop", False))
+
+    def debug_state(self) -> dict[str, Any]:
+        return {"estopped": False, "ramping": False, "loss_started_at": None, "armed": True}
+
+    def sent_pose(self) -> dict[str, float]:
+        return {}
+
+    def deadman_held(self) -> bool:
+        return self.held
+
+    def hold_latched(self) -> str | None:
+        return None
+
+    def hold_pending(self, deadman: bool | None = None) -> bool:
+        return False
+
+    def initial_reference_pose(self) -> dict[str, float]:
+        return {}
+
+    def latch_hold(self, reason: str) -> None:
+        self.holds.append(reason)
+
+
+def _no_head(f: Any) -> Any:
+    return replace(f, keypoints={k: v for k, v in f.keypoints.items() if k != "head"})
+
+
+def _nan_wrist(f: Any) -> Any:
+    kp = dict(f.keypoints)
+    kp["right_wrist"] = np.array([math.nan, 0.0, 0.0])
+    return replace(f, keypoints=kp)
+
+
+@pytest.mark.parametrize("path", ["calib", "retarget_err", "align_err", "nan_hold", "no_body"])
+def test_f1_every_non_commanding_frame_path_clears_loss_commanding(
+        path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each Mode A early return after a tracked cmd frame, with the deadman
+    released on that frame and held again for the timeout: the timeout does
+    not re-command the last tracked target (withheld update). (With the
+    deadman held throughout the flag stays: a sustained unusable stream keeps
+    its D8 grace -> ramp, tests/test_teleop_step_numik.py occlusion tests.)"""
+    logging.disable(logging.ERROR)
+    try:
+        spy = _WithholdSpy()
+        step = TeleopStep(load_config(ROOT / "config" / "default.yaml"), spy,  # type: ignore[arg-type]
+                          cycle_dt=CYCLE, publisher_kind="mock")
+        step.start(0.0)
+        frames = _frames()
+        for i in range(30):
+            r = step.on_frame(replace(frames[i], timestamp=i * CYCLE), now=i * CYCLE, gravity_up=None)
+        assert r.stage == "cmd" and step._loss_commanding
+        t = 30 * CYCLE
+        f = replace(frames[30], timestamp=t)
+        if path == "calib":
+            f = replace(f, operator_reacquired=True)  # recalibrates
+        elif path == "retarget_err":
+            def _singular(*_a: Any, **_k: Any) -> dict[str, float]:
+                raise SingularConfigurationError("test: degenerate")
+            monkeypatch.setattr(teleop_step_mod, "retarget_full_upper_body", _singular)
+        elif path == "align_err":
+            f = _no_head(f)
+        elif path == "nan_hold":
+            f = _nan_wrist(f)
+        spy.held = False  # released on this frame only
+        res = step.on_frame(None if path == "no_body" else f, now=t, gravity_up=None)
+        assert res.stage == path
+        spy.held = True  # pressed again before the timeout
+        spy.calls.clear()
+        assert step.on_source_timeout(t + 2.0 * CYCLE + 1e-3) is not None
+        assert spy.calls == [("update", True)]  # before: ("update", False), the stale target
+    finally:
+        logging.disable(logging.NOTSET)

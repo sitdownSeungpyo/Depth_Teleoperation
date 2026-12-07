@@ -311,6 +311,9 @@ class ControlPipeline {
   // its update()) and whether the frame is withheld (hardware, nothing to
   // reseed from; update_withheld() with the same real sample).
   std::pair<bool, bool> resync_after_interruption(double now);
+  // NoBody / AlignErr frames: clear loss_commanding_ when this frame's sample
+  // shows an interruption (E-stopped, released, HOLD blocking); F1.
+  void end_loss_commanding_if_paused();
   void init_retarget_limits();
   // Shared by both constructors (see above): a SafetyLayer self-collision
   // backstop alone holds arms at contact, so it needs the avoidance in front
@@ -341,8 +344,10 @@ class ControlPipeline {
   int arm_missing_r_ = 0, arm_missing_l_ = 0;
   bool resync_ = false;
   bool seeded_ = false;  // filter seeded from pose feedback before the first cmd
-  // The last cmd frame was tracked from a reseeded filter and sent: only then
-  // may a source timeout re-command last_filtered_ (TeleopStep._loss_commanding).
+  // The last frame was a cmd frame tracked from a reseeded filter and sent:
+  // only then may a source timeout re-command last_filtered_
+  // (TeleopStep._loss_commanding). Cleared by an interruption seen on any
+  // frame, a new session and an operator re-acquisition (F1).
   bool loss_commanding_ = false;
   // Retarget-unit soft limits (filter soft range / output_gain).
   std::map<std::string, std::pair<double, double>> retarget_limits_;

@@ -1491,6 +1491,43 @@ class FixedSolver final : public ArmIkSolver {
   }
 };
 
+// SafetyLayerCalls that also records every command update_tracked() TRACKED
+// (SafetyLayer::update returned true), for the F1 source-loss tests.
+class RecordingCalls final : public SafetyCalls {
+ public:
+  explicit RecordingCalls(SafetyLayer& s) : inner_(s) {}
+  void update(const JointCommand& c, double conf, std::optional<bool> d) override {
+    inner_.update(c, conf, d);
+  }
+  bool update_tracked(const JointCommand& c, double conf, std::optional<bool> d) override {
+    const bool t = inner_.update_tracked(c, conf, d);
+    if (t) tracked.push_back(c.positions);
+    return t;
+  }
+  bool update_withheld(const JointCommand& c, double conf, bool d) override {
+    ++withheld;
+    return inner_.update_withheld(c, conf, d);
+  }
+  void note_alive() override { inner_.note_alive(); }
+  void trigger_estop(const std::string& reason) override { inner_.trigger_estop(reason); }
+  SafetyLayer::DebugState debug_state() const override { return inner_.debug_state(); }
+  JointMap sent_pose() const override { return inner_.sent_pose(); }
+  bool deadman_held() override { return inner_.deadman_held(); }
+  void latch_hold(const std::string& reason) override { inner_.latch_hold(reason); }
+  std::optional<std::string> hold_latched() const override { return inner_.hold_latched(); }
+  bool hold_pending(bool d) override { return inner_.hold_pending(d); }
+  JointMap initial_reference_pose() override { return inner_.initial_reference_pose(); }
+  bool require_reference() const override { return inner_.require_reference(); }
+  std::optional<std::string> self_collision_robot() const override {
+    return inner_.self_collision_robot();
+  }
+  std::vector<JointMap> tracked;  // commands update_tracked() tracked
+  int withheld = 0;
+
+ private:
+  SafetyLayerCalls inner_;
+};
+
 struct HoldRig {
   // reacquire: frame 0 is the first acquisition (HOLD "operator re-acquired").
   // latch_from: the self-collision avoidance hook (avoid_fn: after the resync
@@ -1570,7 +1607,7 @@ struct HoldRig {
   FlipHotkey hk;
   HiccupPublisher pub;
   SafetyLayer safety;
-  SafetyLayerCalls calls;
+  RecordingCalls calls;
   FixedSolver ik;
   ControlPipeline pipe;
   std::vector<SkeletonFrame> frames;
@@ -1774,4 +1811,146 @@ TEST(ControlPipeline, SourceLossResyncNumikTimeoutWhileWithheldSendsNothing) {
   const double t_last = 9 * HoldRig::kCycle;
   EXPECT_GT(loss_timeouts(rig, t_last, t_last + 0.4, true), 0u);
   EXPECT_TRUE(rig.pub.sent.empty()) << rig.pub.sent.size();
+}
+
+// hw-safety review F1 (Python tests/test_source_loss_resync.py test_f1_*): a
+// tracked, sent cmd frame sets loss_commanding_; the frames after it that send
+// no tracked command (AlignErr, Calib, RetargetErr, NanHold, NoBody; Mode N
+// NoArms), a new session and an operator re-acquisition used to leave it set,
+// also across a deadman release -> press, so the next source timeout tracked
+// the pre-release / previous-session target once. An interruption seen on any
+// of those frames, a new session and a re-acquisition now clear it.
+namespace {
+// Frames [0, n) held with feedback: seeded at frame 0, the cmd frames tracked
+// and sent. Returns the last tracked target.
+JointMap tracked_then(HoldRig& rig, std::size_t n) {
+  StepResult last;
+  for (std::size_t i = 0; i < n; ++i) last = loss_frame(rig, i, true, true);
+  EXPECT_EQ(last.stage, Stage::Cmd);
+  EXPECT_FALSE(rig.pub.sent.empty());
+  EXPECT_FALSE(rig.calls.tracked.empty());
+  return last.filtered ? last.filtered->positions : JointMap{};
+}
+}  // namespace
+
+TEST(ControlPipeline, SourceLossResyncF1AlignErrReleasePressThenLossDoesNotTrackStaleTarget) {
+  LogCapture logs;
+  HoldRig rig(false);
+  const JointMap stale = tracked_then(rig, 40);
+  // AlignErr returns before the interruption check: the release at frame 40 and
+  // the press at 41 are never seen by the pipeline
+  for (std::size_t i : {40u, 41u}) {
+    rig.t = static_cast<double>(i) * HoldRig::kCycle;
+    rig.hk.deadman = i == 41;
+    SkeletonFrame bad = rig.frames.at(i);
+    bad.timestamp = rig.t;
+    bad.keypoints["head"] = Eigen::Vector3d(kNaN, kNaN, kNaN);
+    ASSERT_EQ(rig.pipe.on_frame(bad, rig.t, std::nullopt).stage, Stage::AlignErr) << i;
+  }
+  rig.calls.tracked.clear();
+  rig.calls.withheld = 0;
+  EXPECT_GT(loss_timeouts(rig, 39 * HoldRig::kCycle, 39 * HoldRig::kCycle + 0.3, true), 0u);
+  // before: the stale pre-release target tracked on every timeout
+  EXPECT_TRUE(rig.calls.tracked.empty()) << rig.calls.tracked.size()
+                                         << (rig.calls.tracked.empty() ? false : rig.calls.tracked[0] == stale);
+  EXPECT_GT(rig.calls.withheld, 0);
+}
+
+TEST(ControlPipeline, SourceLossResyncF1NumikNoArmsReleasePressThenLossDoesNotTrackStaleTarget) {
+  LogCapture logs;
+  HoldRig rig(false, /*numik=*/true);
+  const JointMap stale = tracked_then(rig, 10);
+  // released at frame 10 (the interruption check sees it), pressed at 11 (it
+  // reseeds from the sent pose); both frames have no solvable arm (elbows
+  // rejected) -> NoArms
+  for (std::size_t i : {10u, 11u}) {
+    rig.t = static_cast<double>(i) * HoldRig::kCycle;
+    rig.hk.deadman = i == 11;
+    rig.pub.on = true;
+    SkeletonFrame f = rig.frames.at(i);
+    f.timestamp = rig.t;
+    f.confidence["right_elbow"] = 0.0;
+    f.confidence["left_elbow"] = 0.0;
+    ASSERT_EQ(rig.pipe.on_frame(f, rig.t, std::nullopt).stage, Stage::NoArms) << i;
+  }
+  rig.calls.tracked.clear();
+  rig.calls.withheld = 0;
+  EXPECT_GT(loss_timeouts(rig, 9 * HoldRig::kCycle, 9 * HoldRig::kCycle + 0.3, true), 0u);
+  EXPECT_TRUE(rig.calls.tracked.empty()) << rig.calls.tracked.size()
+                                         << (rig.calls.tracked.empty() ? false : rig.calls.tracked[0] == stale);
+  EXPECT_GT(rig.calls.withheld, 0);
+}
+
+TEST(ControlPipeline, SourceLossResyncF1NewSessionThenLossDoesNotTrackOldSessionTarget) {
+  for (const bool recalibrate : {false, true}) {
+    SCOPED_TRACE(recalibrate ? "recalibrate (Calib frames)" : "no frame");
+    LogCapture logs;
+    HoldRig rig(false);
+    const JointMap stale = tracked_then(rig, 40);
+    rig.pipe.on_new_session(recalibrate);
+    double t_last = 39 * HoldRig::kCycle;
+    if (recalibrate) {  // the new session's frames calibrate (deadman held)
+      for (std::size_t i = 40; i < 45; ++i)
+        ASSERT_EQ(loss_frame(rig, i, true, true).stage, Stage::Calib) << i;
+      t_last = 44 * HoldRig::kCycle;
+    }
+    rig.calls.tracked.clear();
+    rig.calls.withheld = 0;
+    EXPECT_GT(loss_timeouts(rig, t_last, t_last + 0.3, true), 0u);
+    // before: the previous session's last target tracked
+    EXPECT_TRUE(rig.calls.tracked.empty()) << rig.calls.tracked.size()
+                                           << (rig.calls.tracked.empty() ? false : rig.calls.tracked[0] == stale);
+    EXPECT_GT(rig.calls.withheld, 0);
+  }
+}
+
+// Every non-commanding frame path (deadman released on that frame, held again
+// for the timeout) and handler, with a spy (no HOLD state): the next timeout is
+// a withheld update, not the tracked one. With the deadman held throughout the
+// flag stays (D8 ramp of a sustained unusable stream: ControlPipelineNumik
+// OcclusionAfterOneArmRampsBothArmsToSafePoseThenEstops).
+namespace {
+class WithheldSpy final : public SpySafety {
+ public:
+  bool update_withheld(const JointCommand&, double, bool) override {
+    calls.push_back("update_withheld");
+    return false;
+  }
+};
+}  // namespace
+
+TEST(ControlPipeline, SourceLossResyncF1EveryNonCommandingPathClearsLossCommanding) {
+  LogCapture logs;
+  const auto frames = tpose_frames();
+  for (const std::string path :
+       {"calib", "align_err", "nan_hold", "no_body", "operator_reacquired", "new_session"}) {
+    SCOPED_TRACE(path);
+    WithheldSpy spy;
+    ControlPipeline pipe(ControlPipelineConfig::from_yaml(default_cfg()), spy);
+    pipe.start(0.0);
+    StepResult r;
+    for (std::size_t k = 0; k < 30; ++k) r = pipe.on_frame(frames[k], frames[k].timestamp, std::nullopt);
+    ASSERT_EQ(r.stage, Stage::Cmd);
+    SkeletonFrame f = frames[30];
+    double t = f.timestamp;
+    if (path == "operator_reacquired") {
+      pipe.on_operator_reacquired();  // AppRunner, flag on a no_body item
+      t = frames[29].timestamp;
+    } else if (path == "new_session") {
+      pipe.on_new_session(false);
+      t = frames[29].timestamp;
+    } else {
+      if (path == "calib") f.operator_reacquired = true;  // recalibrates
+      if (path == "align_err") f.keypoints["head"] = Eigen::Vector3d(kNaN, kNaN, kNaN);
+      if (path == "nan_hold") f.keypoints["right_wrist"] = Eigen::Vector3d(kNaN, 0.0, 0.0);
+      spy.deadman = false;  // released on this frame only
+      const StepResult res =
+          path == "no_body" ? pipe.on_frame(std::nullopt, t, std::nullopt) : pipe.on_frame(f, t, std::nullopt);
+      EXPECT_STREQ(to_string(res.stage), path.c_str());
+      spy.deadman = true;  // pressed again before the timeout
+    }
+    spy.clear();
+    ASSERT_TRUE(pipe.on_source_timeout(t + 0.07));
+    EXPECT_EQ(spy.calls, (std::vector<std::string>{"update_withheld"}));  // before: {"update"}
+  }
 }
