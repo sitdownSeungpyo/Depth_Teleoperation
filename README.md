@@ -8,7 +8,7 @@ RealSense D435i &rarr; pose estimation &rarr; analytic / numerical IK &rarr; sel
 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4?logo=windows&logoColor=white)
-![C++20](https://img.shields.io/badge/C%2B%2B-20%20(MSVC)-00599C?logo=cplusplus&logoColor=white)
+![C++20](https://img.shields.io/badge/C%2B%2B-20%20%28MSVC%29-00599C?logo=cplusplus&logoColor=white)
 ![MuJoCo 3.9](https://img.shields.io/badge/MuJoCo-3.9.0-orange)
 ![License](https://img.shields.io/badge/license-TBD-lightgrey)
 
