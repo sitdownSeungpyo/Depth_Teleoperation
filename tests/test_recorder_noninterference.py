@@ -39,6 +39,8 @@ FIXTURE = REPO / "tests" / "fixtures" / "arm_circle.jsonl"
 PROFILES = {
     "mode_a_upperbody_sim": (REPO / "config" / "record_upperbody_sim.yaml", "analytic"),
     "mode_n_g1": (REPO / "config" / "record_g1.yaml", "numik"),
+    # WP4(a) gripper on (TALOS, sim): gripper joints recorded, commands still identical.
+    "mode_n_talos_gripper": (REPO / "config" / "record_talos_gripper.yaml", "numik"),
 }
 WAKE_DT = 1.0 / 60.0  # main.loop_rate_hz
 

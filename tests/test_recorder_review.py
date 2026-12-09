@@ -256,6 +256,26 @@ def test_mujoco_headless_episode_exports_without_manual_flags(
     assert plan["frames_total"] > 30
 
 
+# ------------------------------------------------------------- R4-4 gripper
+def test_gripper_joints_and_per_hand_g_are_recorded(tmp_path: Path) -> None:
+    out = drive("mode_n_talos_gripper", "normal", tmp_path)
+    ep = out["rec"].recorder.session_dir / "episode_000000"
+    meta = json.loads((ep / "meta.json").read_text("utf-8"))
+    assert {"r_gripper", "l_gripper"} <= set(meta["joint_order"])
+    actions = [json.loads(x) for x in (ep / "action.jsonl").read_text("utf-8").splitlines()]
+    assert {"r_gripper", "l_gripper"} <= set(actions[0]["positions"])
+    steps = _steps(ep)
+    g = steps[0]["gripper"]
+    assert set(g) == {"r_gripper", "l_gripper"}
+    assert set(g["r_gripper"]) == {"g", "r", "lost"} and 0.0 <= g["r_gripper"]["g"] <= 1.0
+
+
+def test_gripper_sidecar_absent_when_the_gripper_is_off(tmp_path: Path) -> None:
+    out = drive("mode_n_g1", "normal", tmp_path)
+    steps = _steps(out["rec"].recorder.session_dir / "episode_000000")
+    assert all(s["gripper"] is None for s in steps)
+
+
 # ---------------------------------------------------------------------- F3
 @pytest.mark.parametrize("key", ["f13", "nope", "ctrl+n", "é"])
 def test_unknown_record_key_names_are_refused(key: str) -> None:

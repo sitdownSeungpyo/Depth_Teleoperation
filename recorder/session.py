@@ -509,6 +509,11 @@ class RecordingController:
             "low_confidence": None if thr is None else float(res.mean_confidence) < thr,
         }
 
+    def _gripper_status(self, now: float) -> dict[str, Any] | None:
+        get = getattr(self._step, "gripper_status", None)  # TeleopStep read-only accessor
+        status = get(now) if callable(get) else None
+        return status or None
+
     def _step_record(self, now: float, res: Any, frame: Any, deadman: bool,
                      status: dict[str, Any], flags: dict[str, Any]) -> dict[str, Any]:
         sample = self._state.sample()
@@ -539,6 +544,9 @@ class RecordingController:
             "filtered": None if res.filtered is None else dict(res.filtered.positions),
             "operator_reacquired": bool(getattr(frame, "operator_reacquired", False)),
             "flags": flags,
+            # WP4(a) R4-4: per-hand normalised g / ratio / lost (diagnostic sidecar; the
+            # gripper joints themselves are in joint_order). None when the gripper is off.
+            "gripper": self._gripper_status(now),
             "safety": {
                 "deadman": deadman,
                 "estopped": bool(status["estopped"]),
