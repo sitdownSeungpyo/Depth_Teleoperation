@@ -269,7 +269,10 @@ class CameraTracker(PoseFrameTracker):
                             "frame interval)", self._source.describe(), p95 * 1000.0,
                             watch.limit_s * 1000.0)
         self._latest_color = bundle.color_bgr
-        return self._skeleton_from_color(bundle.color_bgr, None, bundle.ts)
+        frame = self._skeleton_from_color(bundle.color_bgr, None, bundle.ts)
+        if frame is not None and self.bundle_sink is not None:
+            self._pending_bundle = bundle  # handed to the recorder by _publish (WP1)
+        return frame
 
     def _run(self) -> None:
         try:

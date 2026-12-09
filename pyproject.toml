@@ -47,7 +47,7 @@ rtmpose = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["core*", "tracker*", "publisher*", "app*"]
+include = ["core*", "tracker*", "publisher*", "app*", "recorder*"]
 
 [tool.ruff]
 line-length = 100

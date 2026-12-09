@@ -59,7 +59,20 @@ class InterpolatingPublisherBase:
     Mirrors InterpolatingPublisherBase in cpp/src/interpolating_publisher.cpp.
     """
 
-    def __init__(self, rate_hz: int = 100) -> None:
+    def __init__(
+        self,
+        rate_hz: int = 100,
+        observer: Callable[[JointCommand], None] | None = None,
+    ) -> None:
+        # WP1 recorder hook (EXTENSION_SPEC R1-1): called by set_target with the
+        # command it was given, after the setpoint state is updated and outside
+        # self._lock. None (default): set_target does exactly what it did before
+        # (one attribute read and a None check). The observer runs on the
+        # caller's thread, i.e. under the SafetyLayer lock: it must only do an
+        # O(1) non-blocking hand-off. Its exceptions are swallowed and counted
+        # in observer_errors; they never reach the control path.
+        self._observer = observer
+        self.observer_errors = 0
         self._dt = 1.0 / rate_hz
         self._rate_hz = rate_hz
         self._lock = threading.Lock()
@@ -111,6 +124,17 @@ class InterpolatingPublisherBase:
             self._next_arrival = arrival
             self._seq += 1
             self._stale_warned = False
+        observer = self._observer
+        if observer is not None:
+            try:
+                observer(command)
+            except Exception:  # noqa: BLE001 - an observer never affects the command path
+                self.observer_errors += 1
+
+    def set_observer(self, observer: Callable[[JointCommand], None] | None) -> None:
+        """Install (or clear with None) the set_target observer (R1-1). Call it
+        before start(), from the thread that will call set_target."""
+        self._observer = observer
 
     def current(self) -> JointCommand | None:
         with self._lock:

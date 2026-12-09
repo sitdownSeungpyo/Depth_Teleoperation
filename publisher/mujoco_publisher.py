@@ -39,6 +39,13 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
         self._actuator_idx: dict[str, int] = {}
         self._sim_lock = threading.Lock()
         self._steps_per_emit: int = 1  # set after model load: real-time / timestep ratio
+        # WP1 recorder: qpos copied at the end of _emit (under _sim_lock) when
+        # enable_state_cache() was called; off by default (_emit unchanged
+        # apart from one bool check). The recorder reads only this reference
+        # and never calls current_joint_state() (which takes _sim_lock).
+        self._state_cache_on = False
+        self._state_cache: tuple[float, dict[str, float]] | None = None
+        self._qpos_addrs: tuple[Any, tuple[tuple[str, int], ...]] | None = None
 
     def _load(self) -> None:
         import mujoco
@@ -112,6 +119,34 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
                         self._viewer.sync()
                 except Exception as exc:  # noqa: BLE001
                     log.debug("viewer.sync failed: %s", exc)
+            if self._state_cache_on:
+                self._state_cache = (command.timestamp, self._read_qpos_locked())
+
+    def enable_state_cache(self) -> None:
+        """Copy the joint positions at the end of every _emit (WP1 recorder,
+        ``state_source="measured_sim"``). Call before start()."""
+        self._state_cache_on = True
+
+    def cached_joint_state(self) -> tuple[float, dict[str, float]] | None:
+        """(emit timestamp on the publisher clock, joint positions) of the last
+        _emit with the cache enabled, or None. Takes no lock (one reference read)."""
+        return self._state_cache
+
+    def _read_qpos_locked(self) -> dict[str, float]:
+        """Canonical joint name -> qpos. _sim_lock held."""
+        addrs = self._qpos_addrs
+        if addrs is None or addrs[0] is not self._model:
+            mujoco = self._mj
+            table = []
+            for j in range(self._model.njnt):
+                jname = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, j)
+                if jname is None:
+                    continue
+                canonical = jname[:-6] if jname.endswith("_joint") else jname
+                table.append((canonical, int(self._model.jnt_qposadr[j])))
+            addrs = self._qpos_addrs = (self._model, tuple(table))
+        qpos = self._data.qpos
+        return {name: float(qpos[a]) for name, a in addrs[1]}
 
     @property
     def actuator_names(self) -> list[str]:
