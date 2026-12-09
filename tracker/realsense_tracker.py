@@ -16,7 +16,6 @@ from numpy.typing import NDArray
 
 from core.types import SkeletonFrame
 from tracker.body_backend import BodyBackend
-from tracker.camera_source import FrameBundle
 from tracker.frame_tracker import PoseFrameTracker
 from tracker.hand_backend import HandBackend
 
@@ -290,6 +289,9 @@ class RealSenseTracker(PoseFrameTracker):
             # WP1 recorder only: librealsense reuses the frame buffers once the
             # frameset is released, so the recorder gets copies (made after
             # inference; nothing above changes). Not run on a real camera yet.
+            # Imported here so the RealSense import graph is unchanged when off.
+            from tracker.camera_source import FrameBundle
+
             self._bundle_seq += 1
             self._pending_bundle = FrameBundle(
                 frame_id=self._bundle_seq,
