@@ -1,0 +1,155 @@
+# Robot registry (docs/EXTENSION_SPEC.md WP0). TOOL-ONLY METADATA.
+#
+# One place that says which robot profiles exist and which files belong to each. Read by
+# tools (tools/robots/check_registry.py; later the WP1 recorder and the WP2 benchmark).
+# It is NOT read by core/ and grants nothing:
+#   - Hardware stays pinned in code: HARDWARE_ROBOT_MODEL = "ubp" (core/teleop_step.py) and
+#     kHardwareRobotModel = "ubp" (cpp/include/itu/control_pipeline.hpp). `sim_only` below
+#     only RECORDS that pin; check_registry.py fails if it disagrees with the code, so
+#     editing this file cannot make a robot hardware-capable.
+#   - The self-collision models the runtime uses are the ones in config/self_collision.yaml
+#     (self_collision.models); `collision` here must match it (checked), it does not set it.
+#
+# ubp is FROZEN (owner, 2026-12-10, EXTENSION_SPEC §1.3 / §6.9): its entry is recorded as the
+# files are today. If the checker fails on ubp, report it to the owner; do not edit ubp files
+# or tune ubp values to make it pass. Nothing here is a validated ubp number.
+#
+# Keys per robot (the mapping key is the robot name = model file stem = the name used in
+# self_collision.models and in the collision JSON "robot" field):
+#   profile             config file that runs this model (repo-relative)
+#   profile_model_keys  dotted keys of the MERGED profile (core.config.load_config) whose value
+#                       must be model_path
+#   model_path          MJCF model file (repo-relative)
+#   collision           collision model JSON path, or the string `none`
+#   collision_reason    required (non-empty) when collision is `none`; must be absent otherwise
+#   eval_config         tools/eval_video config whose include chain reaches `profile`
+#   sim_only            false only for the code-pinned hardware model (checked against code)
+#   golden              robot is in the C++ self-collision golden (cpp/tools/golden/gen_golden.py
+#                       SC_ROBOTS and cpp/tests/golden/data/self_collision.json "robots")
+#   generator           script that generates model_path, or null (hand-written model)
+#   tests               robot-specific test files (may be empty)
+#   license_dir         folder holding LICENSE for a third-party model (model_path must be inside),
+#                       or null for project-original models (refused when a LICENSE sits next to
+#                       the model or the model is in a subfolder of models/)
+# All paths are repo-relative (no absolute path, no '..'); duplicate keys are rejected.
+#   license_note        short licence statement (required; source in the comment above each entry)
+#   notes               optional free text
+robots:
+  # Sources: config/ubp.yaml + config/publisher.yaml (publisher.mujoco.model_path ./models/ubp.xml),
+  # config/retarget.yaml (Mode A kinematics ubp), config/self_collision.yaml models.ubp,
+  # models/collision/ubp.json, tools/eval_video/eval.yaml (includes ../../config/ubp.yaml),
+  # cpp/tools/golden/gen_golden.py SC_ROBOTS, models/ubp.urdf header (in-house robot),
+  # README.md "License" (repository licence TBD, no root LICENSE file).
+  ubp:
+    profile: config/ubp.yaml
+    profile_model_keys: [publisher.mujoco.model_path]
+    model_path: models/ubp.xml
+    collision: models/collision/ubp.json
+    eval_config: tools/eval_video/eval.yaml
+    sim_only: false
+    golden: true
+    generator: null
+    tests: []
+    license_dir: null
+    license_note: "In-house robot model (models/ubp.urdf header). Repository licence TBD: no root LICENSE file (README.md License)."
+    notes: >-
+      FROZEN (owner). Mode A kinematics table of config/ubp.yaml; also models/ubp.urdf (pybullet)
+      and models/ubp.xacro. Shoulder housing in the collision model is a 35 mm placeholder sphere
+      that protects nothing on the real robot (config/self_collision.yaml). Joint directions and
+      zero offsets are not validated (config/publisher.yaml validated: false).
+
+  # Sources: config/ubp.yaml includes config/robot.yaml (robot.model_path ./models/upperbody_sim.xml,
+  # the Mode N model of that profile), config/self_collision.yaml models.upperbody_sim,
+  # models/collision/upperbody_sim.json, tools/eval_video/eval.yaml, gen_golden.py SC_ROBOTS,
+  # models/upperbody_sim.xml header (arbitrary placeholder link lengths/masses).
+  upperbody_sim:
+    profile: config/ubp.yaml
+    profile_model_keys: [robot.model_path]
+    model_path: models/upperbody_sim.xml
+    collision: models/collision/upperbody_sim.json
+    eval_config: tools/eval_video/eval.yaml
+    sim_only: true
+    golden: true
+    generator: null
+    tests: []
+    license_dir: null
+    license_note: "Project-original placeholder model (models/upperbody_sim.xml header). Repository licence TBD: no root LICENSE file (README.md License)."
+    notes: >-
+      No profile of its own: it is the Mode N (numerical IK) model of config/ubp.yaml, and the
+      Mode A kinematics name the sim profiles (g1/apollo/booster_t1/talos) set so that Mode A is
+      refused on hardware / their mujoco model. Link lengths are arbitrary placeholders.
+
+  # Sources: config/g1.yaml (robot.model_path, publisher.mujoco.model_path), config/self_collision.yaml
+  # models.g1_upperbody, models/collision/g1_upperbody.json, tools/eval_video/eval_g1.yaml,
+  # gen_golden.py SC_ROBOTS, models/g1/README.md + LICENSE (BSD-3-Clause, Unitree Robotics).
+  g1_upperbody:
+    profile: config/g1.yaml
+    profile_model_keys: [robot.model_path, publisher.mujoco.model_path]
+    model_path: models/g1/g1_upperbody.xml
+    collision: models/collision/g1_upperbody.json
+    eval_config: tools/eval_video/eval_g1.yaml
+    sim_only: true
+    golden: true
+    generator: tools/models/make_g1_upperbody.py
+    tests: [tests/test_g1_profile.py]
+    license_dir: models/g1
+    license_note: "BSD-3-Clause, Copyright (c) 2016-2023 Unitree Robotics; derived from mujoco_menagerie unitree_g1 (models/g1/README.md)."
+
+  # Sources: config/apollo.yaml, config/self_collision.yaml models.apollo_upperbody ("sim only"),
+  # models/collision/apollo_upperbody.json, tools/eval_video/eval_apollo.yaml, gen_golden.py
+  # SC_ROBOTS and _SC_STABLE_ONLY, models/apollo/README.md + LICENSE (Apache-2.0).
+  apollo_upperbody:
+    profile: config/apollo.yaml
+    profile_model_keys: [robot.model_path, publisher.mujoco.model_path]
+    model_path: models/apollo/apollo_upperbody.xml
+    collision: models/collision/apollo_upperbody.json
+    eval_config: tools/eval_video/eval_apollo.yaml
+    sim_only: true
+    golden: true
+    generator: tools/models/make_apollo_upperbody.py
+    tests: [tests/test_apollo_profile.py]
+    license_dir: models/apollo
+    license_note: "Apache-2.0, Copyright 2024 Apptronik; derived from mujoco_menagerie apptronik_apollo (models/apollo/README.md)."
+    notes: >-
+      Golden parity covers numerically stable cases only (gen_golden.py _SC_STABLE_ONLY).
+      avoid_arms averages 407 ms on colliding targets, host Python (models/apollo/README.md).
+
+  # Sources: config/booster_t1.yaml, config/self_collision.yaml models.booster_t1_upperbody ("sim only"),
+  # models/collision/booster_t1_upperbody.json, tools/eval_video/eval_booster_t1.yaml, gen_golden.py
+  # SC_ROBOTS and _SC_STABLE_ONLY, models/booster_t1/README.md + LICENSE (Apache-2.0).
+  booster_t1_upperbody:
+    profile: config/booster_t1.yaml
+    profile_model_keys: [robot.model_path, publisher.mujoco.model_path]
+    model_path: models/booster_t1/booster_t1_upperbody.xml
+    collision: models/collision/booster_t1_upperbody.json
+    eval_config: tools/eval_video/eval_booster_t1.yaml
+    sim_only: true
+    golden: true
+    generator: tools/models/make_booster_t1_upperbody.py
+    tests: [tests/test_booster_t1_profile.py]
+    license_dir: models/booster_t1
+    license_note: "Apache-2.0 (LICENSE copied unchanged, copyright line is the unfilled template); derived from mujoco_menagerie booster_t1 (models/booster_t1/README.md)."
+    notes: "Golden parity covers numerically stable cases only (gen_golden.py _SC_STABLE_ONLY)."
+
+  # Sources: config/talos.yaml (header: no collision model, avoidance and backstop off),
+  # config/self_collision.yaml (no talos_upperbody entry), models/talos/README.md "Self-collision
+  # model", tools/eval_video/eval_talos.yaml, gen_golden.py SC_ROBOTS (absent), models/talos/LICENSE.
+  talos_upperbody:
+    profile: config/talos.yaml
+    profile_model_keys: [robot.model_path, publisher.mujoco.model_path]
+    model_path: models/talos/talos_upperbody.xml
+    collision: none
+    collision_reason: >-
+      Capsule fits p1-p8 were tried (tools/models/export_collision_model.py; models/talos/README.md
+      "Self-collision model"): p1-p4, p7 and p8 did not meet the targets used for G1 / Apollo
+      together, p5 was killed by the 1.5 GB memory watchdog with no result, and p6 was export
+      only. No collision model was made. Without a model, self-collision
+      avoidance and the SafetyLayer backstop are off for this profile: arm-arm and arm-body
+      contact is not prevented (simulation only).
+    eval_config: tools/eval_video/eval_talos.yaml
+    sim_only: true
+    golden: false
+    generator: tools/models/make_talos_upperbody.py
+    tests: [tests/test_talos_profile.py]
+    license_dir: models/talos
+    license_note: "Apache-2.0 (LICENSE copied unchanged); derived from mujoco_menagerie pal_talos (models/talos/README.md). Upstream talos_description licence not checked (same README)."
