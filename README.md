@@ -33,7 +33,8 @@ This GIF is a derivative (cropped, resized, with overlays added) and is shared u
 
 This project maps an operator's upper-body motion, captured by a single Intel RealSense D435i, to joint angles of a
 14-DOF upper-body humanoid ("ubp", Dynamixel servos) in real time. The same pipeline also drives simulated robots in
-MuJoCo, including a Unitree G1 upper body.
+MuJoCo, including a Unitree G1 upper body and three simulation-only upper bodies (Apptronik Apollo, Booster T1,
+PAL TALOS; see [Apollo, Booster T1 and TALOS](#apollo-booster-t1-and-talos-simulation-only)).
 
 It started from the analytic IK of Yi et al. (Humanoids 2012) and has grown into a pipeline where the safety
 properties are first-class: joint limits, slew and acceleration limits, deadman / E-stop / HOLD logic, source-loss
@@ -138,6 +139,7 @@ Measured on a development PC, not on the target machine.
 | C++ unit + golden + e2e tests | ✅ host-verified | `ctest`: 407 passed |
 | Python &harr; C++ parity | ✅ host-verified | golden checks at 1e-12 (avoidance outputs 1e-6) |
 | Self-collision avoidance + backstop | ✅ host-verified (offline replay, sim) | two public clips, see [Results](#results) |
+| Apollo / Booster T1 / TALOS sim profiles | ⚠️ simulation only | TALOS has no collision model; see [Apollo, Booster T1 and TALOS](#apollo-booster-t1-and-talos-simulation-only) |
 | Public-video evaluation harness | ✅ host-verified | [`tools/eval_video/CRITERIA.md`](tools/eval_video/CRITERIA.md) |
 | Real robot (ubp + Dynamixel) | ⚠️ **not verified** | shoulder-housing and elbow-stop geometry are placeholders |
 | Live RealSense input | ⚠️ not verified in this work session | RGB-D recording tool exists, see `tools/eval_video/capture_realsense.py` |
@@ -290,6 +292,36 @@ python -m app.debug_retarget --config .\config\ubp.yaml --duration 30
 Console columns: `r_elb` `l_elb` | `r_sp` `r_sr` | `r_shy` `r_wy` `r_wp` | confidence and whether the hand was
 detected.
 
+### Apollo, Booster T1 and TALOS (simulation only)
+
+Three more upper-body models run through the numerical-IK path (Mode N) of the G1 profile. They are **simulation
+only**.
+
+| Profile | Config | Model | Self-collision | Eval config |
+|---|---|---|---|---|
+| Apptronik Apollo | `config/apollo.yaml` | `models/apollo/` | capsule model `models/collision/apollo_upperbody.json` | `tools/eval_video/eval_apollo.yaml` |
+| Booster Robotics T1 | `config/booster_t1.yaml` | `models/booster_t1/` | capsule model `models/collision/booster_t1_upperbody.json` | `tools/eval_video/eval_booster_t1.yaml` |
+| PAL Robotics TALOS | `config/talos.yaml` | `models/talos/` | **none**: avoidance and the SafetyLayer backstop are off | `tools/eval_video/eval_talos.yaml` |
+
+- **Hardware is refused.** `dynamixel` and `udp` refuse these models at startup, and `pybullet` is refused too. Hardware
+  is pinned to the ubp model. The usable publishers are `mock` and `mujoco`.
+- **Run** (Mode N, `--ik numeric` is the default):
+
+```powershell
+python -m app.sim_teleop --config .\config\apollo.yaml
+python -m app.sim_teleop --config .\config\booster_t1.yaml
+python -m app.sim_teleop --config .\config\talos.yaml
+```
+
+- **Models** are derived from [mujoco_menagerie](https://github.com/google-deepmind/mujoco_menagerie) (Apache-2.0)
+  by `tools/models/make_<robot>_upperbody.py`. Each model folder has its own `README.md` and `LICENSE`.
+- **Known limits** (details in each model README):
+  - **Apollo:** too slow for real time in Python. `avoid_arms` averages 407 ms on colliding targets against a 33 ms
+    control cycle (host PC, simulation). Python/C++ golden parity covers only the numerically stable cases.
+  - **Booster T1:** IK-only shoulder-roll cap of 1.2 rad. A hanging arm stays 21.25 deg tilted out from the trunk.
+  - **TALOS:** no collision model. Capsule fits were tried, but none met the acceptance targets used for G1 and
+    Apollo, so arm self-collision is not protected.
+
 ## Safety notes (read before touching hardware)
 
 > The Dynamixel / UDP paths drive a physical robot. Nothing here has been run on one yet. Support the arms, keep a
@@ -302,7 +334,7 @@ detected.
 `--deadman`: commands flow only while `space` is held; `esc` triggers E-stop.
 
 - **Hardware publishers are pinned to the ubp.** `dynamixel` / `udp` refuse any other robot model (for example the
-  G1 profile) and refuse to start without a collision model and with avoidance disabled.
+  G1, Apollo, Booster T1 or TALOS profile) and refuse to start without a collision model and with avoidance disabled.
 - **Placeholder geometry.** The ubp shoulder housing (a 35 mm sphere) and elbow stop in `models/ubp.xml` are
   placeholders. Until they are measured and the collision model is re-exported
   (`tools/models/export_collision_model.py --robot ubp`), self-collision protection of the real housing is absent.
@@ -406,15 +438,20 @@ Depth_Teleoperation/
 ├── publisher/             # mock, udp, pybullet, mujoco, dynamixel
 ├── itu_sidecar/           # Python sidecar: pose inference behind an IPC protocol (used by the C++ port and
 │                          #   the evaluation harness)
-├── config/                # ubp.yaml / g1.yaml (entry points) + tracker, retarget, robot, filter, joint_limit,
-│                          #   publisher, safety, runtime, self_collision, bench_first_teleop, ...
+├── config/                # ubp.yaml / g1.yaml / apollo.yaml / booster_t1.yaml / talos.yaml (entry points) + tracker,
+│                          #   retarget, robot, filter, joint_limit, publisher, safety, runtime, self_collision,
+│                          #   bench_first_teleop, ...
 ├── models/
 │   ├── ubp.urdf / .xml / .xacro, upperbody_sim.xml   # robot models
 │   ├── g1/                # Unitree G1 upper body (sim), derived from mujoco_menagerie (BSD-3)
-│   └── collision/         # capsule collision models (ubp, upperbody_sim, g1_upperbody)
+│   ├── apollo/            # Apptronik Apollo upper body (sim only), derived from mujoco_menagerie (Apache-2.0)
+│   ├── booster_t1/        # Booster Robotics T1 upper body (sim only), derived from mujoco_menagerie (Apache-2.0)
+│   ├── talos/             # PAL Robotics TALOS upper body (sim only), derived from mujoco_menagerie (Apache-2.0)
+│   └── collision/         # capsule collision models (ubp, upperbody_sim, g1_upperbody, apollo_upperbody, booster_t1_upperbody)
 ├── tools/
 │   ├── eval_video/        # public-video / RGB-D evaluation harness (run_eval.py, render_follow.py, CRITERIA.md)
-│   └── models/            # export_collision_model.py, make_g1_upperbody.py
+│   └── models/            # export_collision_model.py, make_g1_upperbody.py, make_apollo_upperbody.py,
+│                          #   make_booster_t1_upperbody.py, make_talos_upperbody.py
 ├── scripts/               # setup_env, run, download_mediapipe_model, install_hmr2 / hamer / rtmpose (.ps1)
 ├── cpp/                   # C++ port (CMake / Ninja / vcpkg), golden data, e2e tools
 ├── tests/                 # Python unit, e2e and hardware-safety regression tests
@@ -456,6 +493,9 @@ never hidden. See [`tools/eval_video/CRITERIA.md`](tools/eval_video/CRITERIA.md)
 ```powershell
 python tools/eval_video/run_eval.py --clip wt_sofie --videos-root VIDEOS --backend mediapipe --mode both --out OUT\wt_sofie
 python tools/eval_video/run_eval.py --config tools/eval_video/eval_g1.yaml --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT\wt_sofie_g1
+python tools/eval_video/run_eval.py --config tools/eval_video/eval_apollo.yaml --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT\wt_sofie_apollo
+python tools/eval_video/run_eval.py --config tools/eval_video/eval_booster_t1.yaml --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT\wt_sofie_booster_t1
+python tools/eval_video/run_eval.py --config tools/eval_video/eval_talos.yaml --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT\wt_sofie_talos
 python tools/eval_video/render_follow.py --eval-dir OUT\wt_sofie_g1 --video VIDEOS\wt_sofie\video.webm --out OUT\follow.mp4
 ```
 
@@ -474,6 +514,9 @@ C++: `ctest --preset ninja-release` (407 passed in the last full run). These run
 commit `93695bb`; they do not cover the real robot, live RealSense input, the HMR2 / HaMeR GPU backends, or
 Win32 deadman tests that need a real console.
 
+Per-profile tests: `tests/test_g1_profile.py`, `tests/test_apollo_profile.py`, `tests/test_booster_t1_profile.py`,
+`tests/test_talos_profile.py`. The TALOS tests that need a collision model are marked `xfail` until one is registered.
+
 ## Known limitations
 
 - Single camera; assumes the operator faces it (accuracy drops from the side because of self-occlusion).
@@ -491,6 +534,9 @@ Win32 deadman tests that need a real console.
   derived from `unitree_g1` (commit `79a68d43c43bf2a2b281495be4c0fe7759506db2`), itself derived from Unitree's
   `unitree_ros` description. **BSD-3-Clause**, Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD.
   ("Unitree Robotics"); license copied unchanged to [`models/g1/LICENSE`](models/g1/LICENSE).
+  `models/apollo/`, `models/booster_t1/` and `models/talos/` are derived from the same repository (commit
+  `526cc497b73413ecd990200b926be9357c6e6b26`, folders `apptronik_apollo`, `booster_t1`, `pal_talos`) under Apache-2.0;
+  each model folder has a copy of its `LICENSE`.
 - [**MediaPipe**](https://github.com/google-ai-edge/mediapipe) (pose and hand landmarkers) and
   [**RTMPose / rtmlib**](https://github.com/Tau-J/rtmlib) for perception.
 - [**4D-Humans / HMR2.0**](https://github.com/shubham-goel/4D-Humans) and
@@ -506,7 +552,8 @@ Win32 deadman tests that need a real console.
 ## License
 
 **TBD.** There is no `LICENSE` file at the repository root yet, so no license is granted for the original code.
-Third-party components keep their own licenses: `models/g1/` is BSD-3-Clause (see above); SMPL and MANO (optional
+Third-party components keep their own licenses: `models/g1/` is BSD-3-Clause (see above); `models/apollo/`,
+`models/booster_t1/` and `models/talos/` are Apache-2.0 (see above); SMPL and MANO (optional
 backends) are free for non-commercial use only and must be obtained separately; the teaser GIF is a derivative of a
 CC BY-SA 4.0 video and is shared under CC BY-SA 4.0.
 
