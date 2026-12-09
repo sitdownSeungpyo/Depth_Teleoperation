@@ -317,8 +317,9 @@ def test_realsense_bundle_with_fake_frames_and_unchanged_output() -> None:
 
 # ------------------------------------------------------------ config and policy
 def test_recording_profiles_parse() -> None:
-    for name in ("record_upperbody_sim.yaml", "record_g1.yaml", "record_talos_gripper.yaml"):
-        cfg = load_config(REPO / "config" / name)
+    for name in ("config/record_upperbody_sim.yaml", "config/record_g1.yaml",
+                 "tests/fixtures/record_talos_gripper.yaml"):
+        cfg = load_config(REPO / name)
         rc = parse_recorder_config(cfg)
         assert rc.fps == 30.0 and rc.queue_frames == 256 and rc.arm == "key"
         check_record_keys(rc, cfg["safety"], hotkeys=True)

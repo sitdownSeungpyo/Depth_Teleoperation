@@ -40,7 +40,7 @@ PROFILES = {
     "mode_a_upperbody_sim": (REPO / "config" / "record_upperbody_sim.yaml", "analytic"),
     "mode_n_g1": (REPO / "config" / "record_g1.yaml", "numik"),
     # WP4(a) gripper on (TALOS, sim): gripper joints recorded, commands still identical.
-    "mode_n_talos_gripper": (REPO / "config" / "record_talos_gripper.yaml", "numik"),
+    "mode_n_talos_gripper": (REPO / "tests" / "fixtures" / "record_talos_gripper.yaml", "numik"),
 }
 WAKE_DT = 1.0 / 60.0  # main.loop_rate_hz
 
@@ -220,12 +220,17 @@ def _calls(set_target: Any, n: int) -> tuple[int, int, Any]:
     pub._clock = lambda: 1.0
     cmds = [JointCommand(timestamp=float(k), positions={"a": 0.1}) for k in range(n)]
     set_target(pub, cmds[0])  # warm-up
+    # Only allocations made by the set_target code itself (publisher/base.py, or
+    # this file for the pre-hook copy): other tests' daemon threads may still run.
+    only = [tracemalloc.Filter(True, InterpolatingPublisherBase.set_target.__code__.co_filename),
+            tracemalloc.Filter(True, __file__)]
     tracemalloc.start()
     try:
-        before = tracemalloc.get_traced_memory()[0]
+        before = tracemalloc.take_snapshot().filter_traces(only)
         for c in cmds[1:]:
             set_target(pub, c)
-        grown = tracemalloc.get_traced_memory()[0] - before
+        after = tracemalloc.take_snapshot().filter_traces(only)
+        grown = sum(s.size_diff for s in after.compare_to(before, "filename"))
     finally:
         tracemalloc.stop()
     return pub._lock.acquired, grown, (pub._seq, pub._next is cmds[-1], pub._prev is cmds[-2])
