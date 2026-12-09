@@ -48,10 +48,28 @@ rejected episodes with every reason, the feature schema. Default selection: `sta
 label `success`, not aborted, not too short, no drops, no joint outside `joint_order`, measured
 state, stale fraction <= the episode's `max_stale_frac`. Options widen it explicitly
 (`--labels`, `--include-aborted`, `--include-too-short`, `--allow-dropped`,
-`--allow-commanded-state`, `--max-stale-frac`). `--drop-joints` leaves a joint out of both
-`action` and `observation.state` (e.g. `torso_yaw`, which Mode A sends but
-`models/upperbody_sim.xml` has no joint for, so its measured state has no value); a missing
-value is never filled in.
+`--allow-commanded-state`, `--max-stale-frac`). `--drop-joints` leaves further export joints out
+of both `action` and `observation.state`; a missing value is never filled in.
+
+Safety-generated motion is never a demonstration (hardware-safety review F1). Every step in
+`steps.jsonl` carries `flags`: `ramping` (the SafetyLayer's ramp toward `safe_pose` is running,
+from `debug_state()`), `held` + `held_reason` (E-stop, deadman released, HOLD, self-collision
+backstop hold of any group, or a command the SafetyLayer re-sent unchanged; `action.jsonl` marks
+re-sent commands `"resent": true`) and `low_confidence` (below `safety.confidence_threshold`,
+still tracked during the grace period). The recorder aborts an episode when a ramp starts and does
+not start one while it runs. The exporter rule:
+
+- any `ramping` step rejects the episode (`--allow-ramping`: analysis only);
+- `held` steps at the start or the end are trimmed: the dataset window runs from the first to the
+  last non-held step (so the pose the SafetyLayer holds after a deadman release is never data);
+- a `held` step between non-held steps rejects the episode (`--allow-held`: analysis only);
+- `low_confidence` steps are counted in the plan notes, not rejected (they were tracked);
+- raw episodes without step flags (raw schema 1) are rejected.
+
+Joints: the exporter uses `export_joints` from the episode metadata (profile
+`recorder.export_joints`, default `joint_order`). `config/record_upperbody_sim.yaml` leaves
+`torso_yaw` out: Mode A commands it, `models/upperbody_sim.xml` has no such joint, and each
+`state.jsonl` line lists it under `absent` instead of inventing a value.
 
 Resampling: tick `t_k = t_start + k / fps`, each stream takes its newest sample with
 `ts <= t_k` (zero-order hold), its age is `t_k - ts`; a tick is stale when any age exceeds

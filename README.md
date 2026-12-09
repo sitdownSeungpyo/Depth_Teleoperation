@@ -422,7 +422,13 @@ python tools\dataset\export_lerobot.py recordings --dry-run
 ```
 
 - **Privacy**: episodes contain the operator's camera image. They are written under `recorder.root`
-  (default `recordings/`, gitignored) on this machine only; nothing uploads them.
+  on this machine only; nothing uploads them. A relative `recorder.root` (default `./recordings`) is
+  resolved against the repository root, not the current directory, so it is always the gitignored
+  `recordings/`; an absolute root outside the repository is logged as not ignored.
+- **Safety-generated motion is not data**: each step records `ramping` / `held` (+ reason) /
+  `low_confidence` flags from the SafetyLayer's read-only accessors; a ramp to `safe_pose` aborts the
+  episode, and the exporter rejects ramping episodes and trims (start / end) or rejects (middle) held
+  steps (tools/dataset/README.md).
 - **What is recorded**: every command after the SafetyLayer (an observer on the publisher's `set_target`),
   per-frame diagnostics (stage, raw / filtered targets, safety status), the observation state with an
   explicit `state_source` (`measured_sim` = MuJoCo qpos; `commanded` = mock / pybullet, the command, never
@@ -443,6 +449,14 @@ python tools\dataset\export_lerobot.py recordings --dry-run
   (`config/record_g1.yaml` is for Mode N pipelines). RealSense bundles (color + depth + intrinsics) are tested
   with fake frames only. Throughput, disk use and queue high water over a long session are not measured
   (A1-5). The LeRobot writer is unverified against lerobot (tools/dataset/README.md).
+- **Hardware recording: conditions (hardware-safety review, 2026-12-10) — none met, simulator only.**
+  Hardware publisher classes refuse an observer (`ALLOWS_OBSERVER`), and `--record` refuses every
+  non-sim publisher. Before any hardware recording: (1) a read-only SafetyLayer accessor for the pose
+  feedback it already read (the recorder must never read the bus); (2) the F1 / F3 / F5 fixes kept;
+  (3) non-interference shown on the real publisher class with a fake bus WITH the observer set;
+  (4) measured interpolation jitter and GIL contention with the writer under load (possibly a
+  separate writer process); (5) RealSense copy latency measured against the source timeout;
+  (6) a separate hardware-safety review.
 
 ### Apollo, Booster T1 and TALOS (simulation only)
 
