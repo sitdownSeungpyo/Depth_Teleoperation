@@ -1,0 +1,11 @@
+# Environment for tools/dataset/export_lerobot.py WITHOUT --dry-run (tools/dataset/README.md).
+# Separate venv, Python >= 3.12 (LeRobot's requirement; this repository is pinned to 3.11).
+#
+# NOT PINNED YET: no lerobot release was installed or tested when the exporter was written,
+# so there is no verified version to pin. ">=0.4.0" and the "dataset" extra come from
+# docs/EXTENSION_SPEC.md WP1 §8 (lerobot main-branch docs read 2026-12-09), unverified.
+# After the first verified round trip (tools/dataset/README.md "Unverified"), replace these
+# lines with exact `==` pins of the versions that passed.
+lerobot[dataset]>=0.4.0
+numpy
+pillow
