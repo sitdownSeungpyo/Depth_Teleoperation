@@ -38,6 +38,7 @@ from core.filter import (
     KeypointSmoother,
     OneEuroParams,
 )
+from core.gripper import GripperChannel, gripper_config
 from core.retarget import (
     Calibration,
     CalibrationCollector,
@@ -133,6 +134,13 @@ def build_filter(cfg: dict[str, Any]) -> FilterAndLimiter:
                 f"an empty soft range [{soft_lo!r}, {soft_hi!r}]"
             )
         limits[joint] = JointLimits(soft_min=soft_lo, soft_max=soft_hi, max_velocity=max_v)
+    gcfg = gripper_config(cfg)
+    if gcfg is not None:
+        # WP4(a): the gripper's own velocity limit on the filter OUTPUT too (the channel
+        # rate-limits the target; One-Euro catch-up can step slightly past it). Off: unchanged.
+        for gj in gcfg.joints:
+            lim = limits[gj.joint]  # present: gripper_config requires the mechanical limit
+            limits[gj.joint] = JointLimits(lim.soft_min, lim.soft_max, gcfg.max_velocity_rad_s)
     return FilterAndLimiter(
         one_euro=one_euro,
         limiter=JointLimiterConfig(
@@ -397,6 +405,21 @@ def check_numik_publisher(cfg: dict[str, Any], publisher_kind: str) -> None:
     check_publisher_model(cfg, publisher_kind, "numik")
 
 
+def check_gripper_publisher(cfg: dict[str, Any], publisher_kind: str) -> None:
+    """Refuse (ValueError) ``gripper.enabled`` with any publisher that is not a simulator:
+    the WP4(a) gripper channel (core/gripper.py) is simulation-only until it is validated on
+    hardware (EXTENSION_SPEC WP4, §7 Q7 / Q9). Also validates the gripper section; no-op
+    when the feature is off (the default)."""
+    if gripper_config(cfg) is None:
+        return
+    if publisher_kind not in SIM_PUBLISHERS:
+        raise ValueError(
+            f"gripper.enabled is simulation-only (not validated on hardware): refusing "
+            f"publisher {publisher_kind!r}; use one of {sorted(SIM_PUBLISHERS)} or set "
+            "gripper.enabled: false"
+        )
+
+
 Stage = Literal[
     "align_err", "no_body", "calib", "retarget_err", "cmd", "source_lost", "nan_hold",
     "no_arms",
@@ -466,6 +489,7 @@ class TeleopStep:
         if mode not in ("analytic", "numik"):
             raise ValueError(f"mode must be 'analytic' or 'numik', got {mode!r}")
         check_publisher_model(cfg, publisher_kind, mode)
+        check_gripper_publisher(cfg, publisher_kind)
         self.mode = mode
         self._cfg = cfg
         self._safety = safety
@@ -480,6 +504,10 @@ class TeleopStep:
         self._last_usable_t = 0.0
         self._last_filtered: JointCommand | None = None
         self._filt = build_filter(cfg)
+        # WP4(a) gripper channel (core/gripper.py, sim only): None when gripper.enabled is
+        # off (the default) — then no frame, target or reseed below involves it.
+        gcfg = gripper_config(cfg)
+        self._gripper = None if gcfg is None else GripperChannel(gcfg, self.cycle_dt)
         # Continuity reference of the analytic decomposition: the union of the
         # raw retarget outputs so far (retarget units, latest value per joint).
         # Invalidated (-> canonical solution) after an interruption (see
@@ -715,6 +743,8 @@ class TeleopStep:
             # ~0 and every joint would trip the velocity-violation hold).
             self._filt.reseed(sent, now - self.cycle_dt)
             self.ik_seed.update(sent)
+            if self._gripper is not None:
+                self._gripper.reseed(sent)
         self._last_raw = {}
         for j, v in sent.items():
             g = self._output_gain.get(j, 1.0)
@@ -868,6 +898,10 @@ class TeleopStep:
                             self.target_calib_frames)
             self.calibration = None
             self._collector = CalibrationCollector(target_frames=self.target_calib_frames)
+        if self._gripper is not None:
+            # The unsmoothed hand keypoints (the hysteresis absorbs their jitter; no
+            # smoother lag); applied on this frame only if it commands (_with_gripper).
+            self._gripper.observe(frame, now)
         # Smooth keypoints BEFORE alignment + IK (singularity 노이즈 억제)
         frame = self._kp_smoother.smooth(frame)
         mean_conf = frame.mean_confidence()
@@ -894,6 +928,8 @@ class TeleopStep:
             if pose:
                 self._filt.reseed(pose, now - self.cycle_dt)
                 self.ik_seed.update(pose)
+                if self._gripper is not None:
+                    self._gripper.reseed(pose)
                 self._seeded = True
             elif hw_unseeded:
                 withhold = True  # update() holds (nothing sent); seed retried next frame
@@ -974,7 +1010,7 @@ class TeleopStep:
                 smoothed=frame, aligned=aligned, calibration_done=calibration_done,
             )
 
-        joint_targets = self._avoid_self_collision(joint_targets, now)
+        joint_targets = self._with_gripper(self._avoid_self_collision(joint_targets, now), now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s
@@ -993,6 +1029,20 @@ class TeleopStep:
             "cmd", joint_targets, cmd, mean_conf,
             smoothed=frame, aligned=aligned, calibration_done=calibration_done,
         )
+
+    def _with_gripper(self, targets: dict[str, float], now: float) -> dict[str, float]:
+        """``targets`` plus the gripper joints' rate-limited targets (core/gripper.py),
+        after the self-collision avoidance (the gripper moves no capsule) and before the
+        filter: from here the gripper is an ordinary joint. ``targets`` itself, unchanged,
+        when the gripper is off."""
+        if self._gripper is None:
+            return targets
+        return {**targets, **self._gripper.targets(now)}
+
+    def gripper_status(self, now: float) -> dict[str, dict[str, Any]]:
+        """Per gripper joint g / r / lost (core/gripper.py GripperChannel.status); {} when
+        the gripper is off. Read-only."""
+        return {} if self._gripper is None else self._gripper.status(now)
 
     def _avoid_self_collision(self, targets: dict[str, float], now: float) -> dict[str, float]:
         """Self-collision avoidance (core/self_collision.avoid_arms) of the
@@ -1095,7 +1145,7 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
-        joint_targets = self._avoid_self_collision(joint_targets, now)
+        joint_targets = self._with_gripper(self._avoid_self_collision(joint_targets, now), now)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s

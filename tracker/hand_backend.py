@@ -38,6 +38,16 @@ HAND_LANDMARK_TO_SUFFIX: dict[int, str] = {
     HAND_MIDDLE_MCP_IDX: "hand_middle_mcp",
     HAND_PINKY_MCP_IDX: "hand_pinky_mcp",
 }
+# WP4(a) gripper (core/gripper.py): thumb / index fingertips. Forwarded only by a tracker
+# with ``forward_gripper_landmarks`` set (gripper.enabled), as keypoints WITHOUT a confidence
+# entry, so SkeletonFrame.mean_confidence and every gripper-off path stay unchanged. Kept
+# out of HAND_LANDMARK_TO_SUFFIX for that reason (and the C++ skeleton assembler mirrors it).
+HAND_THUMB_TIP_IDX = 4
+HAND_INDEX_TIP_IDX = 8
+HAND_GRIPPER_LANDMARK_TO_SUFFIX: dict[int, str] = {
+    HAND_THUMB_TIP_IDX: "hand_thumb_tip",
+    HAND_INDEX_TIP_IDX: "hand_index_tip",
+}
 
 
 @dataclass
