@@ -769,7 +769,7 @@ def test_cli_allows_sim_with_explicit_allow_no_deadman(monkeypatch: pytest.Monke
     got: dict = {}
     monkeypatch.setattr(app_main, "run", lambda **kw: got.update(kw))
     monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher", "mock",
-                                      "--allow-no-deadman"])
+                                      "--allow-no-deadman", "--replay", "tests/fixtures/tpose.jsonl"])
     app_main.main()
     assert got["publisher_kind"] == "mock" and got["require_deadman"] is False
     monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher",
@@ -816,7 +816,8 @@ def test_failed_publisher_start_still_stops_tracker_and_publisher(
     monkeypatch.setattr(app_main, "_build_publisher", lambda *a: FailingPublisher())
     with pytest.raises(RuntimeError, match="torque enable failed"):
         app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
-                     publisher_kind="mock", duration_s=1.0)
+                     publisher_kind="mock", duration_s=1.0,
+                     replay=app_main.Path("tests/fixtures/tpose.jsonl"))
     assert calls == ["tracker.start", "pub.start", "pub.stop", "tracker.stop"]
 
 
@@ -1135,5 +1136,6 @@ def test_main_run_latches_hold_for_a_reacquired_frame_dropped_in_the_slot(
 
     monkeypatch.setattr(app_main.queue.Queue, "get", slow_get)
     app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
-                 publisher_kind="mock", duration_s=1.0)
+                 publisher_kind="mock", duration_s=1.0,
+                 replay=app_main.Path("tests/fixtures/tpose.jsonl"))
     assert latched == ["hold"]
