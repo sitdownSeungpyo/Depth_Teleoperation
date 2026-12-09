@@ -830,8 +830,15 @@ def run(
         tracker = _build_tracker(cfg, tracker_kind, replay, publisher_kind=publisher_kind)
     else:
         tracker = _build_tracker(cfg, tracker_kind, replay)
-    if gripper_config(cfg) is not None and hasattr(tracker, "forward_gripper_landmarks"):
-        tracker.forward_gripper_landmarks = True  # WP4(a) thumb / index tips
+    if gripper_config(cfg) is not None:
+        from tracker.hand_backend import warn_if_no_gripper_landmarks
+
+        if hasattr(tracker, "forward_gripper_landmarks"):
+            tracker.forward_gripper_landmarks = True  # WP4(a) thumb / index tips
+            warn_if_no_gripper_landmarks(getattr(tracker, "_hand_backend", None),
+                                         f"{tracker_kind} tracker")
+        else:
+            warn_if_no_gripper_landmarks(None, f"{tracker_kind} tracker: tips only if the replay has them")
     try:
         if depthless:
             # The control cycle / watchdog / D8 default timeout follow

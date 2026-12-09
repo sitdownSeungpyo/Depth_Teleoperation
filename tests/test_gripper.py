@@ -89,6 +89,8 @@ def test_profile_values_are_the_proposed_ones(gcfg) -> None:  # noqa: ANN001
     assert (gcfg.mode, gcfg.r_closed, gcfg.r_open) == ("binary", 0.35, 0.55)
     assert gcfg.lost_hold_s == pytest.approx(0.1) and gcfg.max_velocity_rad_s == 1.0
     assert [(j.joint, j.side) for j in gcfg.joints] == [("r_gripper", "right"), ("l_gripper", "left")]
+    # q_open 0.03 rad inside the model's 0 bound (no factor margin at a 0 bound; F6).
+    assert all((j.q_open, j.q_closed) == (-0.03, -0.85) for j in gcfg.joints)
 
 
 @pytest.mark.parametrize("edit, msg", [
@@ -103,7 +105,8 @@ def test_profile_values_are_the_proposed_ones(gcfg) -> None:  # noqa: ANN001
     (lambda c: c["gripper"]["joints"].update(x={"q_open": 0, "q_closed": 1}), "unknown side"),
     (lambda c: c["filter"]["mechanical_limits"].pop("r_gripper"), "no entry for r_gripper"),
     (lambda c: c["gripper"]["joints"]["l"].update(q_closed=-0.95), "outside l_gripper's soft range"),
-    (lambda c: c["gripper"]["joints"]["r"].update(q_closed=0.0), "q_open == q_closed"),
+    (lambda c: c["gripper"]["joints"]["r"].update(q_closed=c["gripper"]["joints"]["r"]["q_open"]),
+     "q_open == q_closed"),
     (lambda c: c["safety"]["safe_pose"].update(r_gripper=0.0), "safe_pose lists r_gripper"),
 ])
 def test_invalid_gripper_config_refuses_to_start(edit, msg: str) -> None:  # noqa: ANN001
@@ -259,7 +262,7 @@ def test_hand_loss_never_snaps_the_joint(gcfg) -> None:  # noqa: ANN001
         q.append(ch.targets(i * DT)["r_gripper"])
     steps = np.abs(np.diff([-0.4, *q]))
     assert steps.max() <= gcfg.max_velocity_rad_s * DT + 1e-12
-    assert q[-1] == 0.0  # reached the held state's q_open, at the rate limit
+    assert q[-1] == gcfg.joints[0].q_open  # reached the held state's q_open, at the rate limit
 
 
 # ------------------------------------------------------------------ left / right
@@ -289,7 +292,8 @@ def test_rate_limit_and_gap_cap(gcfg) -> None:  # noqa: ANN001
     ch = GripperChannel(gcfg, DT)
     ch.observe(_frame(0.0, right=0.2), 0.0)
     q0 = ch.targets(0.0)["r_gripper"]
-    assert q0 == pytest.approx(-gcfg.max_velocity_rad_s * DT)  # from q_open (initial)
+    q_open = gcfg.joints[0].q_open
+    assert q0 == pytest.approx(q_open - gcfg.max_velocity_rad_s * DT)  # from q_open (initial)
     q1 = ch.targets(1.0)["r_gripper"]  # 1 s gap: still one cycle's step at most
     assert q1 - q0 == pytest.approx(-gcfg.max_velocity_rad_s * DT)
     qs = [ch.targets(1.0 + k * DT)["r_gripper"] for k in range(1, 40)]
@@ -302,7 +306,35 @@ def test_reseed_restarts_from_the_given_pose(gcfg) -> None:  # noqa: ANN001
     ch.reseed({"r_gripper": -0.5, "l_gripper": float("nan"), "r_elbow": 1.0})
     out = ch.targets(DT)
     assert out["r_gripper"] == pytest.approx(-0.5 - gcfg.max_velocity_rad_s * DT)
-    assert out["l_gripper"] == 0.0  # nan ignored: initial open, held
+    assert out["l_gripper"] == gcfg.joints[1].q_open  # nan ignored: initial open, held
+
+
+def test_hold_freezes_at_the_given_value_and_resumes_rate_limited(gcfg) -> None:  # noqa: ANN001
+    """F1: hold() returns the sent value (not moved toward q(g)); without one, the last
+    target; targets() afterwards moves on from it at the rate limit."""
+    ch = GripperChannel(gcfg, DT)
+    ch.observe(_frame(0.0, right=0.2), 0.0)  # closed wanted
+    assert ch.hold({"r_gripper": -0.4}, 0.0)["r_gripper"] == -0.4
+    ch.observe(_frame(DT, right=0.9), DT)  # operator opens while frozen
+    assert ch.hold({}, DT)["r_gripper"] == -0.4  # no sent value: last target, unchanged
+    assert ch.hold({}, DT)["l_gripper"] == gcfg.joints[1].q_open  # never output: initial
+    assert ch.targets(2 * DT)["r_gripper"] == pytest.approx(-0.4 + gcfg.max_velocity_rad_s * DT)
+
+
+def test_state_changes_and_lost_transitions_are_logged_at_a_low_rate(
+    gcfg, caplog: pytest.LogCaptureFixture  # noqa: ANN001
+) -> None:
+    caplog.set_level(logging.INFO, logger="core.gripper")
+    ch = GripperChannel(gcfg, DT)
+    rs = [0.2, 0.8] * 30  # 60 toggles in 2 s
+    for i, r in enumerate(rs):
+        ch.observe(_frame(i * DT, right=r, left=0.8), i * DT)
+    for i in range(60, 75):  # right hand gone for 0.5 s
+        ch.observe(_frame(i * DT, left=0.8), i * DT)
+    lines = [r.getMessage() for r in caplog.records if "r_gripper" in r.getMessage()]
+    assert 1 <= len(lines) <= 4  # at most one per joint per STATE_LOG_INTERVAL_S (1 s)
+    assert any("more change(s)" in m for m in lines)
+    assert any("hand lost" in m for m in lines)
 
 
 # ------------------------------------------------------------------ tracker tips
@@ -345,6 +377,24 @@ def test_tracker_forwards_tips_only_when_enabled_and_without_confidence(forward:
         assert f1.mean_confidence() == f0.mean_confidence()
     else:
         assert set(kp) == set(base_kp) and not tips & set(kp)
+
+
+def test_warns_once_when_the_hand_source_has_no_tips(caplog: pytest.LogCaptureFixture) -> None:
+    from tracker.hand_backend import HandBackend, MediaPipeHandBackend, warn_if_no_gripper_landmarks
+
+    class _NoTips(HandBackend):  # e.g. HaMeR: landmarks 0 / 5 / 9 / 17 only
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+        def detect(self, rgb_image, timestamp_ms, body_wrist_image_xy):  # noqa: ANN001, ANN201
+            return []
+
+    caplog.set_level(logging.WARNING, logger="tracker.hand_backend")
+    assert MediaPipeHandBackend.PROVIDES_GRIPPER_LANDMARKS is True
+    assert warn_if_no_gripper_landmarks(MediaPipeHandBackend.__new__(MediaPipeHandBackend), "t") is False
+    assert warn_if_no_gripper_landmarks(_NoTips(), "t") is True
+    assert warn_if_no_gripper_landmarks(None, "mock tracker") is True
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 2 and all("hold its initial state" in m for m in msgs)
 
 
 def test_tip_suffixes_match_the_core_names() -> None:

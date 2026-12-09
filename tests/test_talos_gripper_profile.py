@@ -45,6 +45,7 @@ GRIP_XML = ROOT / "models" / "talos" / "talos_upperbody_gripper.xml"
 BASE_XML = ROOT / "models" / "talos" / "talos_upperbody.xml"
 DT = 1.0 / 30.0
 Q_CLOSED = -0.85
+Q_OPEN = -0.03
 VMAX = 1.0
 
 
@@ -125,9 +126,9 @@ def test_mujoco_publisher_moves_the_gripper_within_its_limits() -> None:
     jr = {p: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{p}_gripper_joint") for p in "rl"}
     lo, hi = m.jnt_range[jr["r"]]
     gaps = {}
-    for label, q in (("open", 0.0), ("closed", Q_CLOSED), ("open_again", 0.0)):
+    for label, q in (("open", Q_OPEN), ("closed", Q_CLOSED), ("open_again", Q_OPEN)):
         for _ in range(100):  # 1 s at 100 Hz
-            pub._emit(JointCommand(0.0, {**safe, "r_gripper": q, "l_gripper": 0.0}))  # noqa: SLF001
+            pub._emit(JointCommand(0.0, {**safe, "r_gripper": q, "l_gripper": Q_OPEN}))  # noqa: SLF001
             base._emit(JointCommand(0.0, dict(safe)))  # noqa: SLF001
             for p in "rl":
                 v = float(d.qpos[m.jnt_qposadr[jr[p]]])
@@ -206,9 +207,11 @@ class _Rig:
     def deadman(self, pressed: bool) -> None:
         self.hot.apply("deadman", pressed)  # replay event key -> the configured deadman key
 
-    def frame(self, right_r: float, left_r: float = 0.8) -> str:
+    def frame(self, right_r: float, left_r: float = 0.8, body_conf: float | None = None) -> str:
         self.clock.t = self.k * DT
         f = _pinch(self.src[self.k % len(self.src)], self.clock.t, right_r, left_r)
+        if body_conf is not None:  # body keypoints only; the hands stay confident
+            f.confidence.update({k: body_conf for k in f.confidence if "_hand_" not in k})
         self.k += 1
         res = self.step.on_frame(f, self.clock.t, None)
         return res.stage
@@ -225,20 +228,21 @@ def test_pinch_closes_and_opens_the_gripper_at_the_rate_limit() -> None:
     try:
         stages = [rig.frame(0.8) for _ in range(10)]
         assert set(stages) == {"cmd"}
-        assert rig.last("r_gripper") == 0.0 and rig.last("l_gripper") == 0.0
+        assert rig.last("r_gripper") == Q_OPEN and rig.last("l_gripper") == Q_OPEN
         n0 = len(rig.pub.sent)
         for _ in range(60):  # 2 s pinch
             rig.frame(0.2)
         closing = rig.sent("r_gripper", n0)
         assert closing[-1] == pytest.approx(Q_CLOSED, abs=1e-3)
-        assert np.max(np.abs(np.diff([0.0, *closing]))) <= VMAX * DT + 1e-9
+        assert np.max(np.abs(np.diff([Q_OPEN, *closing]))) <= VMAX * DT + 1e-9
         assert min(closing) >= Q_CLOSED - 1e-9  # never past q_closed
-        assert set(rig.sent("l_gripper", n0)) == {0.0}  # left hand open throughout
+        # left hand open throughout (One-Euro blends the value with itself: ulps)
+        assert max(abs(v - Q_OPEN) for v in rig.sent("l_gripper", n0)) < 1e-12
         n1 = len(rig.pub.sent)
         for _ in range(60):
             rig.frame(0.8)
         opening = rig.sent("r_gripper", n1)
-        assert opening[-1] == pytest.approx(0.0, abs=1e-3) and max(opening) <= 0.0
+        assert opening[-1] == pytest.approx(Q_OPEN, abs=1e-3) and max(opening) <= Q_OPEN + 1e-12
         assert np.max(np.abs(np.diff([closing[-1], *opening]))) <= VMAX * DT + 1e-9
     finally:
         rig.safety.stop()
@@ -269,7 +273,7 @@ def test_hand_not_seen_holds_the_gripper() -> None:
         # Held while the hand is not seen (the One-Euro stage may still settle by ulps).
         assert max(abs(v - held) for v in in_gap) < 1e-9
         assert lost[0] is False and lost[-1] is True  # flagged after lost_hold_ms (100)
-        assert after[-1] == pytest.approx(0.0, abs=1e-3)  # opens once the hand is back
+        assert after[-1] == pytest.approx(Q_OPEN, abs=1e-3)  # opens once the hand is back
         assert np.max(np.abs(np.diff([held, *after]))) <= VMAX * DT + 1e-9
     finally:
         rig.safety.stop()
@@ -305,8 +309,42 @@ def test_safety_states_hold_the_gripper(state: str) -> None:
         for _ in range(40):
             rig.frame(0.8)
         resumed = rig.sent("r_gripper", n1)
-        assert resumed[-1] == pytest.approx(0.0, abs=1e-3)
+        assert resumed[-1] == pytest.approx(Q_OPEN, abs=1e-3)
         assert np.max(np.abs(np.diff([before, *resumed]))) <= VMAX * DT + 1e-9
+    finally:
+        rig.safety.stop()
+
+
+def test_low_confidence_ramp_moves_the_arms_but_freezes_the_gripper() -> None:
+    """hw-safety review F1: frames keep arriving with low BODY confidence (mean below
+    safety.confidence_threshold -> SafetyLayer grace, then ramp to safe_pose) while a
+    confident hand keeps pinching open / closed. The arms ramp to safe_pose; the gripper
+    stays at the value sent before the loss (within 1e-12) the whole time."""
+    rig = _Rig()
+    try:
+        for _ in range(30):
+            rig.frame(0.2)  # closing, normal tracking
+        threshold = rig.safety._cfg.confidence_threshold  # noqa: SLF001
+        before = {j: rig.last(j) for j in ("r_gripper", "l_gripper")}
+        assert -0.9 < before["r_gripper"] < -0.5
+        n0 = len(rig.pub.sent)
+        ratios, ramped = [], False
+        for k in range(90):  # 3 s: grace 0.5 s + ramp 1.5 s, pinch toggling every 0.33 s
+            rig.frame(0.9 if (k // 10) % 2 else 0.1, left_r=0.1 if (k // 10) % 2 else 0.9,
+                      body_conf=0.05)
+            assert rig.step._last_filtered is not None  # noqa: SLF001
+            ratios.append(rig.step.gripper_status(rig.clock.t)["r_gripper"]["r"])
+            ramped = ramped or rig.safety.debug_state()["ramping"]
+        assert ramped
+        assert all(r is not None for r in ratios)  # the hand stayed usable throughout
+        assert len({rig.step.gripper_status(0.0)[j]["g"] for j in before}) == 2  # g kept toggling
+        sent = rig.pub.sent[n0:]
+        assert len(sent) == 90  # frames kept commanding (stage cmd), the SafetyLayer ramped
+        assert rig.step._gripper_conf == threshold  # noqa: SLF001
+        for j, v in before.items():
+            assert max(abs(float(c.positions[j]) - v) for c in sent) < 1e-12, j
+        safe = rig.safety._cfg.safe_pose  # noqa: SLF001
+        assert float(sent[-1].positions["r_elbow"]) == pytest.approx(safe["r_elbow"], abs=1e-6)
     finally:
         rig.safety.stop()
 
@@ -330,7 +368,7 @@ def test_source_loss_ramp_moves_the_arms_but_holds_the_gripper() -> None:
         assert ramp
         # Not in safe_pose: the ramp blends the sent value with itself (ulp-level rounding).
         assert max(abs(float(c.positions["r_gripper"]) - before) for c in ramp) < 1e-12
-        assert max(abs(float(c.positions["l_gripper"])) for c in ramp) < 1e-12
+        assert max(abs(float(c.positions["l_gripper"]) - Q_OPEN) for c in ramp) < 1e-12
         assert rig.last("r_elbow") == pytest.approx(safe["r_elbow"], abs=1e-6)  # arms reached safe_pose
     finally:
         rig.safety.stop()

@@ -35,6 +35,7 @@ in the pipeline changes.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -42,6 +43,11 @@ from typing import Any
 import numpy as np
 
 from core.types import SkeletonFrame
+
+log = logging.getLogger(__name__)
+# State-change / lost-transition log lines: at most one per joint per this many seconds
+# (later ones in the window are counted and reported with the next line).
+STATE_LOG_INTERVAL_S = 1.0
 
 # Pipeline joint prefix -> SkeletonFrame side. Operator right hand -> robot r_gripper (the
 # sim profiles map the operator's right arm to the robot's right arm, no mirror).
@@ -221,6 +227,10 @@ class GripperChannel:
         # Rate limiter state: the last target per joint (None until seeded / first output).
         self._q: dict[str, float | None] = {j.joint: None for j in gcfg.joints}
         self._out_at: float | None = None
+        # Diagnostics only (logging): last reported lost flag, rate limiter per joint.
+        self._lost: dict[str, bool] = {j.joint: True for j in gcfg.joints}
+        self._log_at: dict[str, float] = {}
+        self._log_skipped: dict[str, int] = {j.joint: 0 for j in gcfg.joints}
 
     @property
     def joints(self) -> tuple[str, ...]:
@@ -232,15 +242,55 @@ class GripperChannel:
         for j in c.joints:
             r = hand_ratio(frame, j.side, c.min_confidence)
             self._r[j.joint] = r
-            if r is None:
-                continue
-            self._seen_at[j.joint] = now
-            if c.mode == "proportional":
-                self._g[j.joint] = min(1.0, max(0.0, (c.r_open - r) / (c.r_open - c.r_closed)))
-            elif r < c.r_closed:
-                self._g[j.joint] = 1.0
-            elif r > c.r_open:
-                self._g[j.joint] = 0.0
+            g_before = self._g[j.joint]
+            if r is not None:
+                self._seen_at[j.joint] = now
+                if c.mode == "proportional":
+                    self._g[j.joint] = min(1.0, max(0.0, (c.r_open - r) / (c.r_open - c.r_closed)))
+                elif r < c.r_closed:
+                    self._g[j.joint] = 1.0
+                elif r > c.r_open:
+                    self._g[j.joint] = 0.0
+            seen = self._seen_at[j.joint]
+            lost = seen is None or now - seen > c.lost_hold_s
+            r_txt = f"{r:.3f}" if r is not None else "nan"
+            if lost != self._lost[j.joint]:
+                self._lost[j.joint] = lost
+                self._log(j.joint, now,
+                          f"hand lost (no valid measurement > {c.lost_hold_s * 1000.0:.0f} ms): "
+                          f"holding g={self._g[j.joint]:.2f}" if lost
+                          else f"hand seen again (r={r_txt})")
+            if c.mode == "binary" and self._g[j.joint] != g_before:
+                state = "closed" if self._g[j.joint] == 1.0 else "open"
+                self._log(j.joint, now, f"{state} (r={r_txt})")
+
+    def _log(self, joint: str, now: float, msg: str) -> None:
+        """INFO line for a state change / lost transition, at most one per joint per
+        STATE_LOG_INTERVAL_S (the suppressed ones are counted in the next line)."""
+        last = self._log_at.get(joint)
+        if last is not None and now - last < STATE_LOG_INTERVAL_S:
+            self._log_skipped[joint] += 1
+            return
+        skipped, self._log_skipped[joint] = self._log_skipped[joint], 0
+        self._log_at[joint] = now
+        log.info("gripper %s: %s%s", joint, msg,
+                 f" ({skipped} more change(s) since the last line)" if skipped else "")
+
+    def hold(self, positions: dict[str, float], now: float) -> dict[str, float]:
+        """Freeze: each joint's target = ``positions[joint]`` (the value actually sent; the
+        last target if absent / non-finite, q(initial state) if none yet), not moved toward
+        q(g). TeleopStep calls this instead of :meth:`targets` on every frame that is not
+        normal tracking (tracking loss, ramp, HOLD, E-stop, deadman released, withheld)."""
+        self.reseed(positions)
+        out: dict[str, float] = {}
+        for j in self.cfg.joints:
+            q = self._q[j.joint]
+            if q is None:
+                q = j.q(self.cfg.initial_g)
+                self._q[j.joint] = q
+            out[j.joint] = q
+        self._out_at = now
+        return out
 
     def targets(self, now: float) -> dict[str, float]:
         """Joint targets for this commanding frame: each moves from its last target toward

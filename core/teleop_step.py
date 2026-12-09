@@ -508,6 +508,9 @@ class TeleopStep:
         # off (the default) — then no frame, target or reseed below involves it.
         gcfg = gripper_config(cfg)
         self._gripper = None if gcfg is None else GripperChannel(gcfg, self.cycle_dt)
+        # Gripper freeze below this frame confidence (the SafetyLayer's tracking-loss input).
+        self._gripper_conf = (
+            float(cfg["safety"]["confidence_threshold"]) if gcfg is not None else 0.0)
         # Continuity reference of the analytic decomposition: the union of the
         # raw retarget outputs so far (retarget units, latest value per joint).
         # Invalidated (-> canonical solution) after an interruption (see
@@ -1010,7 +1013,8 @@ class TeleopStep:
                 smoothed=frame, aligned=aligned, calibration_done=calibration_done,
             )
 
-        joint_targets = self._with_gripper(self._avoid_self_collision(joint_targets, now), now)
+        joint_targets = self._with_gripper(
+            self._avoid_self_collision(joint_targets, now), now, mean_conf, deadman, withhold)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s
@@ -1030,14 +1034,34 @@ class TeleopStep:
             smoothed=frame, aligned=aligned, calibration_done=calibration_done,
         )
 
-    def _with_gripper(self, targets: dict[str, float], now: float) -> dict[str, float]:
-        """``targets`` plus the gripper joints' rate-limited targets (core/gripper.py),
-        after the self-collision avoidance (the gripper moves no capsule) and before the
-        filter: from here the gripper is an ordinary joint. ``targets`` itself, unchanged,
-        when the gripper is off."""
+    def _with_gripper(self, targets: dict[str, float], now: float, mean_conf: float,
+                      deadman: bool, withhold: bool) -> dict[str, float]:
+        """``targets`` plus the gripper joints' targets (core/gripper.py), after the
+        self-collision avoidance (the gripper moves no capsule) and before the filter: from
+        here the gripper is an ordinary joint. ``targets`` itself, unchanged, when the
+        gripper is off.
+
+        Normal tracking only (hw-safety review F1): on a frame whose confidence is below
+        safety.confidence_threshold (the SafetyLayer's grace -> ramp input, also while the
+        ramp runs), or E-stopped, deadman released, operator HOLD pending, ramping or
+        withheld, the gripper is FROZEN at the value actually sent: the channel target is
+        that value and the filter is reseeded to it for the gripper joints only, so the
+        filter outputs exactly that value. The SafetyLayer then blends it with itself in the
+        D8 / confidence ramp (gripper not in safe_pose) and re-sends it under hold states."""
         if self._gripper is None:
             return targets
-        return {**targets, **self._gripper.targets(now)}
+        safety = self._safety
+        st = safety.debug_state()
+        tracking = (mean_conf >= self._gripper_conf and deadman and not withhold
+                    and not st["estopped"] and not st["ramping"]
+                    and not safety.hold_pending(deadman))
+        if tracking:
+            return {**targets, **self._gripper.targets(now)}
+        sent = safety.sent_pose()
+        held = self._gripper.hold(
+            {j: sent[j] for j in self._gripper.joints if j in sent}, now)
+        self._filt.reseed(held, now - self.cycle_dt)
+        return {**targets, **held}
 
     def gripper_status(self, now: float) -> dict[str, dict[str, Any]]:
         """Per gripper joint g / r / lost (core/gripper.py GripperChannel.status); {} when
@@ -1145,7 +1169,8 @@ class TeleopStep:
             safety.note_alive()
             return StepResult("no_arms", None, None, mean_conf, smoothed=frame, aligned=aligned)
 
-        joint_targets = self._with_gripper(self._avoid_self_collision(joint_targets, now), now)
+        joint_targets = self._with_gripper(
+            self._avoid_self_collision(joint_targets, now), now, mean_conf, deadman, withhold)
         cmd = self._filt(joint_targets, timestamp=now, source_frame_ts=frame.timestamp)
         if self._safety_update(cmd, mean_conf, deadman, withhold) is False:
             # Not tracked although the resync sample said held (e.g. update()'s

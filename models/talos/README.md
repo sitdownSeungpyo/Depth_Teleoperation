@@ -112,8 +112,10 @@ this variant was made). Same as the base model except:
 Every body of the base model is placed identically with the gripper joints at 0 (`tests/test_talos_gripper_profile.py`).
 Measured in MuJoCo 3.9.0 (1 s of simulation per value, arms at their position-actuator rest): `q = 0` is OPEN
 (fingertip gap 101.8 mm), -0.3 -> 59.1 mm, -0.6 -> 12.2 mm; a -0.95 command stops at -0.9424 with the fingers in
-contact. The profile uses `q_open` 0 and `q_closed` -0.85 (inside the filter's soft range [-0.8639, 0]); these and
-the profile's ratio thresholds are proposed values, not validated.
+contact; -0.03 -> 97.8 mm; a -0.85 command stops at -0.8446 (fingers in contact, 10.6 mm). The profile uses
+`q_open` -0.03 (0.03 rad inside the 0 bound, where the filter's soft range gets no margin) and `q_closed` -0.85
+(inside the soft range [-0.8639, 0]); these and the profile's ratio thresholds are proposed values, not validated.
+Behaviour, limits and the conditions for any hardware use: `docs/GRIPPER.md`.
 
 ## Measured kinematics (MuJoCo 3.9.0, this model)
 
