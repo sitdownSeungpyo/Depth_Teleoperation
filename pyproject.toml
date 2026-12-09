@@ -7,8 +7,9 @@ name = "drlabs-teleop"
 version = "0.1.0"
 description = "Real-time upper-body imitation controller (Yi et al. 2012, RealSense D435i)"
 requires-python = ">=3.11,<3.12"
+# pyrealsense2 is the optional `realsense` extra (WP6): webcam / video-file input
+# runs without the RealSense SDK. Every pyrealsense2 import is lazy.
 dependencies = [
-  "pyrealsense2>=2.55,<3",
   "mediapipe>=0.10,<0.11",
   "opencv-python>=4.9",
   "numpy>=1.26",
@@ -20,6 +21,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Intel RealSense D435i input (--tracker realsense, app/check_camera.py, ...).
+realsense = [
+  "pyrealsense2>=2.55,<3",
+]
 dev = [
   "pytest>=7.4",
   "pytest-asyncio>=0.23",

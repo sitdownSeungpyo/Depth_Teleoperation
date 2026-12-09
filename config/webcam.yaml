@@ -1,0 +1,96 @@
+# RGB-only camera input (WP6): an ordinary webcam (--tracker webcam) or a video
+# file played back in real time (--tracker video --video <file>).
+#
+#   python -m app.main --config .\config\webcam.yaml --publisher mujoco --deadman
+#   python -m app.main --config .\config\webcam.yaml --tracker video --video clip.mp4 --publisher mock --allow-no-deadman
+#
+# SIMULATOR PUBLISHERS ONLY (mock / mujoco / pybullet): app/main.py refuses every
+# hardware publisher with these trackers until RGB-only input is validated.
+#
+# What is lost without depth (README "Webcam / video input"):
+#   - 3D keypoints are MediaPipe's model estimate (pose_world_landmarks, hip-centred
+#     metres), not a depth measurement; forward/back (z) accuracy is not measured.
+#   - no camera-relative absolute position / distance (hip-centred coordinates).
+#   - no rtmpose, no depth_lift, no MediaPipe depth deprojection (refused at start).
+#   - no IMU: gravity_up below is a FIXED vector (a tilted camera biases the
+#     shoulder angles; the RealSense mount measured ~9 deg, config/tracker.yaml).
+#
+# Keys under tracker.webcam / tracker.video override tracker.realsense (the pose /
+# hand backend settings); the depth-only ones are refused if enabled.
+include:
+  - default.yaml
+
+# safety.* is NOT changed here: the webcam / video source timeout is
+# tracker.<kind>.source_timeout_s below, applied by app/main.py for those kinds
+# only, so this file run with --tracker realsense / mock keeps the default timing.
+
+tracker:
+  type: webcam             # used when --tracker is not given (the CLI wins); only
+                           # webcam / video are ever selected from tracker.type
+  webcam: &rgb_only
+    index: 0               # cv2.VideoCapture(index)
+    width: 640             # requested; the driver may deliver another size (logged)
+    height: 480
+    fps: 30                # requested camera rate (the driver-reported rate is used)
+    min_fps: 15            # source rates outside [min_fps, max_fps] are refused; the
+    max_fps: 60            #   code's hard limits [10, 60] cannot be widened here
+    # Control cycle separated from the camera rate. Measured 2026-12-10 (README
+    # "Webcam / video input", recordings/measure_webcam_20261210_014148.json): the
+    # camera runs at 30 fps but heavy pose + hand inference on CPU delivers ~10-12 Hz
+    # (interval p50 94.5 / p95 128.8 / p99 159.1 / max 160.5 ms). The camera keeps
+    # grabbing 30 fps; the grabber keeps only the newest frame (newest frame wins),
+    # so inference always gets the latest capture and nothing is processed late.
+    cycle_fps: 15
+    # D8 source-loss timeout for this kind (becomes safety.source_timeout_s only for
+    # webcam / video). Timing chain at cycle_fps 15 (constants from default.yaml:
+    # watchdog_factor 4, loss_grace_period_s 0.5, ramp_to_safe_s 1.5,
+    # hold_after_loss_s 0.5, source_estop_s 3.0; main.loop_rate_hz 60):
+    #   cycle      = max(1/60, 1/15) = 66.7 ms
+    #   watchdog   = 4 x 66.7 = 266.7 ms (refreshed only by commands / D8 updates)
+    #   timeout + cycle = 180 + 66.7 = 246.7 ms < 266.7 ms   (margin 20.0 ms;
+    #                app/main.py refuses timeout + cycle >= watchdog)
+    #   timeout 180 ms > measured interval p99 159.1 ms (and max 160.5 ms)
+    #   timeout 180 ms >= 2 cycles 133.3 ms (no "below 2 frame intervals" warning)
+    #   timeout 0.18 s < hold_after_loss_s 0.5 s (loss seen before the HOLD latches)
+    #   ramp (commanding): start ~ 0.18 + 0.5 + 0.0667 = 0.747 s,
+    #                      end   ~ 0.747 + 1.5 = 2.247 s < source_estop_s 3.0 s
+    #   ramp (HOLD branch): start ~ 0.5 + 0.5 + 0.0667 = 1.067 s,
+    #                       end   ~ 1.067 + 1.5 = 2.567 s < 3.0 s
+    #   slew time-step cap = 4 x 66.7 = 266.7 ms
+    # PROVISIONAL: measured once, under load (other jobs running), one camera, one PC,
+    # heavy model. Repeat on an idle machine and with the lite model; re-derive with
+    # tools/camera/measure_webcam.py. The run logs a warning when the rolling p95
+    # delivered interval exceeds this value.
+    source_timeout_s: 0.18
+    fail_limit: 10         # consecutive failed grabs -> device lost -> reopen with backoff
+    # Frozen driver buffer: a frame whose sampled pixels differ by <= frozen_tolerance
+    # grey levels from any of the last frozen_history distinct frames is a repeat
+    # (catches a stalled driver cycling 2..frozen_history old buffers); from the
+    # frozen_frames-th consecutive repeat on, frames are dropped as "no new frame"
+    # (D8 source loss). A live sensor's noise makes a static scene differ by >= 1
+    # level, so tolerance 0 trips only exact repeats. A noise-free identical image
+    # (lens cap on a flat-black sensor, a virtual camera placeholder) IS treated as
+    # frozen: fail-safe (ramp to safe pose / E-stop). Not validated on real drivers.
+    frozen_frames: 3
+    frozen_tolerance: 0
+    frozen_history: 8
+    read_timeout_s: 0.5    # max wait per read; a timeout publishes nothing (D8 source loss)
+    open_timeout_s: 5.0
+    body_backend: mediapipe          # rtmpose / hmr2 refused (need depth / not validated)
+    use_world_landmarks: true        # required: the only 3D source without depth
+    enable_imu: false                # no IMU on a webcam
+    depth_lift: null                 # depth-only stabiliser; refused if enabled
+    model_asset_path: ./models/pose_landmarker_heavy.task   # scripts/download_mediapipe_model.ps1
+    # tools/camera/measure_webcam.py --pose-model lite|heavy picks one of these.
+    pose_model_paths:
+      lite: ./models/pose_landmarker_lite.task
+      heavy: ./models/pose_landmarker_heavy.task
+    hand_backend: mediapipe
+    hand_model_asset_path: ./models/hand_landmarker.task
+    # MediaPipe world landmarks: +y is image-down -> up is -y for a LEVEL camera.
+    # Not measured for your mount: adjust if the camera is tilted.
+    gravity_up: [0.0, -1.0, 0.0]
+  video:
+    <<: *rgb_only
+    path: null             # or --video <file>
+    loop: false            # false: the run ends at the end of the file

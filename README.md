@@ -143,6 +143,7 @@ Measured on a development PC, not on the target machine.
 | Public-video evaluation harness | ✅ host-verified | [`tools/eval_video/CRITERIA.md`](tools/eval_video/CRITERIA.md) |
 | Real robot (ubp + Dynamixel) | ⚠️ **not verified** | shoulder-housing and elbow-stop geometry are placeholders |
 | Live RealSense input | ⚠️ not verified in this work session | RGB-D recording tool exists, see `tools/eval_video/capture_realsense.py` |
+| Webcam / video-file input (RGB only) | ⚠️ simulation only | hardware publishers are refused; see [Webcam / video input](#webcam--video-input-simulation-only) |
 | HMR2 / HaMeR GPU backends | ⚠️ not verified in this work session | install scripts exist; speed numbers below are from earlier notes |
 | Win32 deadman / hotkey tests that need a real console | ⚠️ not verified in this work session | |
 | C++ live device layer (RealSense / Dynamixel SDK driver) | ⚠️ see [`cpp/HANDOFF.md`](cpp/HANDOFF.md) | the C++ port is verified by replay and golden parity, not on hardware |
@@ -151,13 +152,14 @@ A software E-stop is **not** a safety function. A hardware E-stop / STO is requi
 
 ## Installation
 
-Platform: **Windows 11, Python 3.11 (64-bit)**. Core dependencies: `pyrealsense2`, `mediapipe`, `opencv-python`,
+Platform: **Windows 11, Python 3.11 (64-bit)**. Core dependencies: `mediapipe`, `opencv-python`,
 `numpy`, `scipy`, `pyyaml`, `pynput` (deadman hotkey), `pybullet`, `dynamixel-sdk`; `mujoco` for the MuJoCo publisher
-and numerical IK; dev tools `pytest`, `ruff`, `mypy` (see [`pyproject.toml`](pyproject.toml)).
+and numerical IK; dev tools `pytest`, `ruff`, `mypy` (see [`pyproject.toml`](pyproject.toml)). `pyrealsense2` is the
+optional extra `realsense`: a webcam / video-file install (`pip install -e .[dev]`) runs without the RealSense SDK.
 
 ```powershell
-# 1. Install RealSense SDK 2.0 + Python 3.11 (64-bit) first
-.\scripts\setup_env.ps1                          # create .venv + pip install -e .[dev]
+# 1. Install RealSense SDK 2.0 + Python 3.11 (64-bit) first (skip the SDK for webcam-only use)
+.\scripts\setup_env.ps1                          # create .venv + pip install -e .[dev,realsense]
 .\.venv\Scripts\Activate.ps1
 
 # 2. Download the MediaPipe models (~14 MB pose + 7.5 MB hand)
@@ -291,6 +293,118 @@ python -m app.debug_retarget --config .\config\ubp.yaml --duration 30
 
 Console columns: `r_elb` `l_elb` | `r_sp` `r_sr` | `r_shy` `r_wy` `r_wp` | confidence and whether the hand was
 detected.
+
+### Webcam / video input (simulation only)
+
+`--tracker webcam` (any `cv2.VideoCapture` camera) and `--tracker video --video <file>` (a recording played back in
+real time) run the same live path as RealSense: tracker thread -> `TeleopStep` -> filter -> `SafetyLayer` ->
+publisher. Use the `config/webcam.yaml` profile (MediaPipe world landmarks; keys under `tracker.webcam` /
+`tracker.video` override `tracker.realsense`). Without `--tracker` the tracker is `mock` (as before), unless the
+config's `tracker.type` is `webcam` or `video` (`webcam` in this profile): only those two are ever selected from a
+config. `tracker.type: realsense` (in `config/tracker.yaml`, `default.yaml`, `loose_visibility.yaml`) never opens the
+live RealSense without `--tracker realsense`. `--tracker` wins when given, the resolved kind and where it came from
+(cli / config / default) are logged at start, and every check below runs on the resolved kind before anything opens.
+
+```powershell
+python -m app.main --config .\config\webcam.yaml --publisher mujoco --deadman          # tracker.type: webcam
+python -m app.main --config .\config\webcam.yaml --tracker video --video .\clip.mp4 --publisher mock --allow-no-deadman
+```
+
+- **Simulation only.** With a webcam / video tracker, `app/main.py` refuses `dynamixel` and `udp` (and any other
+  non-simulator publisher) before it opens a camera or a port; `_build_tracker` refuses it again on its own (a
+  script that calls it directly cannot skip the check). Only `mock`, `mujoco` and `pybullet` run. `--video` must
+  name an existing file and needs `--tracker video`; `--replay` is refused (a parser error, never ignored) with
+  any tracker other than `mock`, including `--tracker realsense`.
+- **Refused at start, never switched silently:** `body_backend: rtmpose` (needs depth), `body_backend: hmr2` (scale on
+  RGB-only input not validated), `use_world_landmarks: false` (depth deprojection), `enable_imu: true` (no IMU),
+  an enabled `depth_lift`. `config/ubp.yaml` therefore does not start with `--tracker webcam`. Every
+  `tracker.webcam` / `tracker.video` number must be finite and > 0 (`index` >= 0, integers where a count is meant).
+- **Frame rate and control cycle:** the control cycle (and with it the watchdog, 4 x cycle, and the slew time-step
+  cap) is not `tracker.realsense.fps`. The source rate is the file's container fps, or for a webcam the rate the
+  driver reports after opening (the requested `tracker.webcam.fps` when it reports none; both are logged). A rate
+  outside `tracker.<kind>.min_fps` / `max_fps` (default 15 / 60) is refused; the config can only narrow the hard
+  limits [10, 60] fps in `app/main.py` (floor 10 fps: at a 100 ms cycle the largest admissible timeout, < 300 ms,
+  stays below `hold_after_loss_s` 0.5 s, and the HOLD-branch ramp ends at ~2.6 s < `source_estop_s` 3.0 s).
+  `tracker.<kind>.cycle_fps` (same bounds, never above the source rate) sets a slower control cycle when inference
+  cannot keep up with the camera: the shipped profile requests 30 fps from the camera and runs the control cycle
+  at 15. The camera keeps grabbing at its own rate; the grabber keeps only the newest frame (newest frame wins), so
+  inference always gets the latest capture and nothing is processed late. A driver that reports 30 fps but delivers
+  fewer frames (auto-exposure in low light) is not detected by this; the run logs a rate-limited warning when the
+  rolling p95 of the delivered frame interval exceeds the source timeout.
+- **Source timeout:** `tracker.webcam.source_timeout_s: 0.18` (inherited by `tracker.video`) replaces the default
+  2 x cycle for webcam / video only; `config/webcam.yaml` changes no `safety.*` key, so the same file with
+  `--tracker realsense` / `mock` keeps the RealSense / mock timing. Chain at `cycle_fps` 15 (arithmetic in the
+  yaml): cycle 66.7 ms, watchdog 4 x 66.7 = 266.7 ms, timeout + cycle = 180 + 66.7 = 246.7 ms < 266.7 ms
+  (20.0 ms margin; `app/main.py` refuses timeout + cycle >= watchdog), timeout 180 ms > measured interval p99
+  159.1 ms, ramp end ~2.25 s (HOLD branch ~2.57 s) < `source_estop_s` 3.0 s. **Provisional:** derived from the one
+  measurement below (under load, one camera, one PC, heavy model). Every gap longer than the timeout is a D8
+  source loss (conf-0 updates, grace, ramp).
+- **Measured (once, provisional):** 2026-12-10 01:41, `python -m tools.camera.measure_webcam --config <copy of
+  config/webcam.yaml with local model paths> --pose-model heavy --seconds 30` (JSON
+  `recordings/measure_webcam_20261210_014148.json`, gitignored). Laptop webcam index 0, 640x480 requested at 30 fps,
+  driver reports 30; heavy pose + hand models; MediaPipe runs on the CPU here; 30 s; a person in view;
+  **the machine was under load from other jobs.** Frames delivered 356; delivered interval p50 94.5 ms, p95 128.8,
+  p99 159.1, max 160.5; pose inference p50 50.2 / p95 58.7 ms; hand inference p50 43.7 / p95 71.5 ms over 242
+  frames; body detection rate 0.68; hand detection rate 0.92; mean keypoint confidence 0.909; frozen 0; reopens 0.
+  So the pipeline delivers about 10-12 Hz while the camera runs at 30 fps (hence `cycle_fps` 15 and the 0.18 s
+  timeout; the earlier 0.09 s was below the p50 interval). **Must be repeated on an idle machine and with the lite
+  pose model (`--pose-model lite`; not done on this PC yet)**; record the conditions with `--note` (the tool also
+  saves CPU percent / 1-minute load at start and end when psutil is installed).
+- **Source loss:** a camera read waits at most `read_timeout_s`; a frame is never handed out twice. A stalled or
+  unplugged camera publishes nothing, so the existing D8 rule acts (conf-0 ramp after `safety.source_timeout_s`,
+  E-stop "source lost" after `safety.source_estop_s`, 3.0 s; with a fake unplugged camera
+  `pytest tests/test_camera_source.py -k webcam_unplug` asserts 2.9-3.5 s from the last usable frame, host CI only).
+  `fail_limit` failed reads count as unplugged; the tracker then reopens with backoff (0.1 s doubling to 2 s). A
+  reopen that fails or times out (`open_timeout_s`) keeps the source in its error state and is retried with the
+  growing backoff; the backoff returns to 0.1 s only after a frame was published again. Each open is a new grabber
+  generation: a grabber that was given up (its open timed out, or `stop` could not join it) releases its capture
+  when the driver returns and never writes frames for the new one; while it is still alive, reopening is refused.
+  A reconnect does not clear an E-stop.
+- **Driver hang:** a driver that hangs inside `cap.read()` (no error, no frame) is **not** reconnected; no frame
+  arrives, and the run ends in the "source lost" E-stop.
+- **Frozen frames:** a driver that hands out the same buffer again (or cycles through a few old buffers) would
+  look like a live, perfectly still operator. Each frame is compared with the last `frozen_history` (8) distinct
+  frames; from the `frozen_frames`-th (3) consecutive frame whose sampled pixels differ by at most
+  `frozen_tolerance` (0) grey levels from one of them, frames are dropped as "no new frame", so the D8 rule acts.
+  This assumes a live sensor never delivers bit-identical frames (sensor noise changes at least one sampled pixel
+  even in a static scene). A noise-free identical image (lens cap on a sensor that outputs flat black, a virtual
+  camera's placeholder) is therefore treated as frozen and ends in the D8 ramp / "source lost" E-stop: fail-safe.
+  The fakes in the tests confirm only the logic, it is **not validated on real drivers**. No driver frame
+  position / timestamp is used (OpenCV's webcam backends do not provide a reliable per-frame one; not checked).
+- **Pose backend error:** `CameraTracker` ends the stream on an exception from the pose backend (the app latches an
+  E-stop); `RealSenseTracker` instead reopens its pipeline and continues.
+- **Video file end:** a non-looping file ends the run normally at its end. A read that fails earlier than the
+  container frame count (minus max(5 frames, 1 %): the count is an estimate for some formats) is an error (E-stop
+  "source lost (tracker error)"), not a normal end, also when looping.
+
+What is worse without depth (none of it is measured yet unless a number is given):
+
+| Item | Without depth |
+|---|---|
+| 3D keypoints | MediaPipe's model estimate (`pose_world_landmarks`, hip-centred metres), not a depth measurement. Forward/back (z) accuracy versus RealSense is not measured |
+| Absolute position | none: hip-centred coordinates give no camera distance |
+| Depth stabilisation | no `rtmpose`, no `depth_lift` (foreground selection, spike rejection, segment-length gate) |
+| Gravity | no IMU: the fixed `gravity_up` (a tilted camera biases the shoulder angles; the RealSense mount measured ~9 deg) |
+| Hands | same RGB-only hand backend; detection rate on webcam images not measured |
+| Speed, webcam | measured once, under load (see "Measured" above): delivered interval p50 94.5 / p95 128.8 / p99 159.1 ms (~10-12 Hz with heavy pose + hand on CPU, camera at 30 fps). Not yet repeated on an idle machine or with the lite model. An earlier probe without a person in view is withdrawn |
+| Speed, 1080p video | 2026-12-10, host PC CPU, `python -m app.main --config <webcam.yaml + local model paths> --tracker video --video wt_sofie/video.webm --publisher mock --allow-no-deadman` (clip from `tools/eval_video/clips.json`, 1920x1080, 25 fps; heavy pose + MediaPipe hand; run of ~20 s, exact `--duration` not recorded; before `source_timeout_s` was set, i.e. the 2-cycle 80 ms default): 107 commands, 7.4 Hz, latency p50 124 ms / p95 174 ms, above the 100 ms budget and longer than the D8 timeout, so conf-0 updates occurred between frames |
+
+**Before this source could ever drive hardware** (hardware-safety review conditions; **none is met: simulator
+only**):
+
+1. Source timeouts based on a measured delivered frame rate (interval p95 / p99 on the real camera, model and
+   lighting), not on a requested or container rate. One measurement exists (2026-12-10, under load, heavy model):
+   the shipped 0.18 s / `cycle_fps` 15 are provisional until it is repeated on an idle machine and with the lite
+   model.
+2. Frozen-frame detection validated on the real camera drivers (a still operator must not trip it; a stuck buffer
+   must).
+3. An input plausibility gate for the depthless world landmarks (no depth to reject an implausible 3D estimate).
+4. Latency measured from capture time to command on the real camera. (The app's latency figure already counts
+   from each frame's capture time; the webcam is opened early to read its rate, and frames grabbed before
+   `tracker.start()` are discarded, so the first processed frame is captured after start, not while the publisher
+   was being built.)
+5. Gravity calibration for the camera mount (no IMU).
+6. A recorded risk decision by the owner.
 
 ### Apollo, Booster T1 and TALOS (simulation only)
 
@@ -433,14 +547,15 @@ drlabs-teleop/
 │                          #   debug_retarget.py, tune_filter.py, record.py / replay.py, viz_*.py ...
 ├── core/                  # aligner, retarget (analytic IK), numik (numerical IK), robot_model,
 │                          #   filter, safety (SafetyLayer), self_collision, teleop_step (TeleopStep)
-├── tracker/               # RealSense tracker, RTMPose / MediaPipe / HMR2 body backends, hand backends,
+├── tracker/               # RealSense tracker, camera_source / camera_tracker (webcam, video file), frame_tracker
+│                          #   (shared pose half), RTMPose / MediaPipe / HMR2 body backends, hand backends,
 │                          #   depth_lift, gravity (IMU), operator_lock, lr_guard, mock tracker
 ├── publisher/             # mock, udp, pybullet, mujoco, dynamixel
 ├── itu_sidecar/           # Python sidecar: pose inference behind an IPC protocol (used by the C++ port and
 │                          #   the evaluation harness)
 ├── config/                # ubp.yaml / g1.yaml / apollo.yaml / booster_t1.yaml / talos.yaml (entry points) + tracker,
 │                          #   retarget, robot, filter, joint_limit, publisher, safety, runtime, self_collision,
-│                          #   bench_first_teleop, ...
+│                          #   bench_first_teleop, webcam (RGB-only profile), robots.yaml (robot registry), ...
 ├── models/
 │   ├── ubp.urdf / .xml / .xacro, upperbody_sim.xml   # robot models
 │   ├── g1/                # Unitree G1 upper body (sim), derived from mujoco_menagerie (BSD-3)
@@ -449,13 +564,16 @@ drlabs-teleop/
 │   ├── talos/             # PAL Robotics TALOS upper body (sim only), derived from mujoco_menagerie (Apache-2.0)
 │   └── collision/         # capsule collision models (ubp, upperbody_sim, g1_upperbody, apollo_upperbody, booster_t1_upperbody)
 ├── tools/
+│   ├── camera/            # measure_webcam.py (webcam frame interval, inference time, detection rates)
 │   ├── eval_video/        # public-video / RGB-D evaluation harness (run_eval.py, render_follow.py, CRITERIA.md)
-│   └── models/            # export_collision_model.py, make_g1_upperbody.py, make_apollo_upperbody.py,
-│                          #   make_booster_t1_upperbody.py, make_talos_upperbody.py
+│   ├── models/            # export_collision_model.py, make_g1_upperbody.py, make_apollo_upperbody.py,
+│   │                      #   make_booster_t1_upperbody.py, make_talos_upperbody.py
+│   └── robots/            # check_registry.py (config/robots.yaml consistency checks)
 ├── scripts/               # setup_env, run, download_mediapipe_model, install_hmr2 / hamer / rtmpose (.ps1)
 ├── cpp/                   # C++ port (CMake / Ninja / vcpkg), golden data, e2e tools
 ├── tests/                 # Python unit, e2e and hardware-safety regression tests
-└── docs/assets/           # README media
+└── docs/                  # ROBOTS.md (robot registry), BENCHMARK.md (cross-robot benchmark), EXTENSION_SPEC.md,
+                           #   assets/ (README media)
 ```
 
 ## C++ port
