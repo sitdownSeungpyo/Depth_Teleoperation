@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
+import math
 import queue
 import sys
 import threading
@@ -29,6 +30,7 @@ from core.teleop_step import (
     build_safety_config,
     check_publisher_model,
     cycle_dt_from_cfg,
+    source_loss_limits,
 )
 from core.types import JointCommand
 from publisher.mock_publisher import MockPublisher
@@ -70,6 +72,40 @@ def check_deadman_policy(publisher_kind: str, require_deadman: bool) -> None:
             f"refusing to run publisher {publisher_kind!r} in a Remote Desktop session: a "
             "stalled link leaves the deadman key reading held; run at the robot's console."
         )
+
+
+DEPTHLESS_TRACKERS = ("webcam", "video")
+
+
+class SourceNotValidatedError(ValueError):
+    """An RGB-only camera source was asked to drive a non-simulator publisher."""
+
+
+def check_source_policy(tracker_kind: str, publisher_kind: str) -> None:
+    """Webcam / video-file input is simulator-only until it is validated on the
+    robot (WP6): no depth, no IMU, and its keypoint accuracy, confidence
+    distribution and latency are not measured. Every hardware publisher is
+    refused before any device is opened; the RealSense and mock paths are
+    unchanged."""
+    if tracker_kind in DEPTHLESS_TRACKERS and publisher_kind not in SIM_PUBLISHERS:
+        raise SourceNotValidatedError(
+            f"refusing to run publisher {publisher_kind!r} with --tracker {tracker_kind}: "
+            "RGB-only input (no depth, no IMU, accuracy and latency not measured) is "
+            f"simulator-only ({', '.join(sorted(SIM_PUBLISHERS))}) until validated on hardware."
+        )
+
+
+def _tracker_pose_cfg(cfg: dict[str, Any], tracker_kind: str) -> dict[str, Any]:
+    """Pose / hand backend settings for ``tracker_kind``: ``tracker.realsense``,
+    and for webcam / video that section overlaid with ``tracker.<kind>`` (so a
+    webcam profile overrides e.g. body_backend, enable_imu, gravity_up there)."""
+    from core.config import _deep_merge
+
+    t_cfg = cfg.get("tracker", {}) or {}
+    base = dict(t_cfg.get("realsense", {}) or {})
+    if tracker_kind in DEPTHLESS_TRACKERS:
+        return _deep_merge(base, dict(t_cfg.get(tracker_kind, {}) or {}))
+    return base
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -151,11 +187,11 @@ def _build_publisher(cfg: dict[str, Any], publisher_kind: str, dxl_jog: str | No
     raise ValueError(f"unknown publisher: {publisher_kind}")
 
 
-def _opt_int(value: Any) -> int | None:
+def _opt_int(value: Any, what: str = "register value") -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or float(value) != int(value):
-        raise ValueError(f"expected an integer register value, got {value!r}")
+        raise ValueError(f"expected an integer {what}, got {value!r}")
     return int(value)
 
 
@@ -246,7 +282,241 @@ def _build_hand_backend(rs_cfg: dict[str, Any]) -> HandBackend | None:
     raise ValueError(f"unknown hand_backend: {backend_name!r}")
 
 
-def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None) -> Any:
+TRACKER_KINDS = ("mock", "realsense", "webcam", "video")
+
+
+def resolve_tracker_kind(cli_kind: str | None, cfg: dict[str, Any]) -> tuple[str, str]:
+    """R6-7: ``(kind, origin)`` with origin ``cli`` / ``config`` / ``default``.
+
+    ``--tracker`` when given. Without it the kind is ``mock`` (the CLI default
+    before WP6) UNLESS the config's ``tracker.type`` is ``webcam`` or ``video``:
+    those RGB-only, simulator-only kinds are the only ones a config may select
+    implicitly. ``tracker.type: realsense`` (config/tracker.yaml, default.yaml,
+    loose_visibility.yaml) never opens the live camera without ``--tracker
+    realsense``. An unknown ``tracker.type`` is refused. Every policy check runs
+    on the returned kind, before anything is opened."""
+    if cli_kind is not None:
+        if cli_kind not in TRACKER_KINDS:
+            raise ValueError(f"unknown tracker {cli_kind!r} (--tracker): "
+                             f"expected one of {', '.join(TRACKER_KINDS)}")
+        return cli_kind, "cli"
+    cfg_kind = (cfg.get("tracker") or {}).get("type")
+    if cfg_kind in DEPTHLESS_TRACKERS:
+        return str(cfg_kind), "config"
+    if cfg_kind is not None and cfg_kind not in TRACKER_KINDS:
+        raise ValueError(f"unknown tracker {cfg_kind!r} (tracker.type): expected one of "
+                         f"{', '.join(TRACKER_KINDS)}")
+    return "mock", "default"
+
+
+def _src_float(src_cfg: dict[str, Any], key: str, default: float, kind: str,
+               allow_zero: bool = False) -> float:
+    value = src_cfg.get(key, default)
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"tracker.{kind}.{key} must be a number, got {value!r}") from None
+    if isinstance(value, bool) or not math.isfinite(v) or v < 0.0 or (v == 0.0 and not allow_zero):
+        raise ValueError(f"tracker.{kind}.{key} must be finite and {'>=' if allow_zero else '>'} "
+                         f"0, got {value!r}")
+    return v
+
+
+def _src_int(src_cfg: dict[str, Any], key: str, default: int | None, kind: str,
+             minimum: int = 1) -> int | None:
+    v = _opt_int(src_cfg.get(key, default), f"tracker.{kind}.{key}")
+    if v is not None and v < minimum:
+        raise ValueError(f"tracker.{kind}.{key} must be >= {minimum}, got {v!r}")
+    return v
+
+
+# Hard limits for an RGB-only source's frame rate and control cycle; NOT
+# configurable (tracker.<kind>.min_fps / max_fps may only narrow them).
+# Floor 10 fps (cycle 100 ms), from the timing chain (core/teleop_step.py,
+# config/default.yaml safety: watchdog_factor 4, loss_grace_period_s 0.5,
+# ramp_to_safe_s 1.5, hold_after_loss_s 0.5, source_estop_s 3.0):
+#   - watchdog 4 x 100 = 400 ms; check_source_timing admits source_timeout_s
+#     < watchdog - cycle = 300 ms, still 200 ms below hold_after_loss_s 0.5 s
+#     (the loss is seen before the HOLD latches; that bound alone needs > 6 fps,
+#     3 x cycle < 0.5 s);
+#   - HOLD-branch ramp end ~ 0.5 + 0.5 + 0.1 + 1.5 = 2.6 s < source_estop_s 3.0 s
+#     (commanding branch at the largest timeout: 0.3 + 0.5 + 0.1 + 1.5 = 2.4 s);
+#   - slew time-step cap 4 x cycle = 0.4 s.
+# Ceiling 60 fps: main.loop_rate_hz 60; above it cycle_dt is the loop period anyway.
+FPS_HARD_MIN = 10.0
+FPS_HARD_MAX = 60.0
+
+
+def _fps_bounds(src_cfg: dict[str, Any], kind: str) -> tuple[float, float]:
+    """``tracker.<kind>.{min_fps, max_fps}`` (default 15 / 60), inside the hard
+    limits [FPS_HARD_MIN, FPS_HARD_MAX]. Every safety timing scales with the
+    control cycle 1 / fps (D8 default timeout 2x, watchdog 4x, slew time-step
+    cap 4x), so a low rate would loosen them."""
+    lo = _src_float(src_cfg, "min_fps", 15.0, kind)
+    hi = _src_float(src_cfg, "max_fps", 60.0, kind)
+    if lo < FPS_HARD_MIN or hi > FPS_HARD_MAX:
+        raise ValueError(
+            f"tracker.{kind}.min_fps / max_fps [{lo:g}, {hi:g}] widen the hard limits "
+            f"[{FPS_HARD_MIN:g}, {FPS_HARD_MAX:g}] (app/main.py, not configurable): the "
+            "control cycle, watchdog and source timeouts are derived from the rate")
+    if lo > hi:
+        raise ValueError(f"tracker.{kind}.min_fps {lo} > max_fps {hi}")
+    return lo, hi
+
+
+def check_source_fps(fps: float, src_cfg: dict[str, Any], kind: str, what: str) -> float:
+    lo, hi = _fps_bounds(src_cfg, kind)
+    if not (math.isfinite(fps) and lo <= fps <= hi):
+        raise ValueError(
+            f"{kind} source frame rate {fps!r} ({what}) is outside tracker.{kind}.min_fps / "
+            f"max_fps [{lo:g}, {hi:g}]: the control cycle, watchdog and source timeouts are "
+            "derived from it")
+    return float(fps)
+
+
+def _source_cycle_fps(cfg: dict[str, Any], kind: str, tracker: Any) -> float:
+    """Frame rate that sets the control cycle for an RGB-only source, bounded
+    by :func:`check_source_fps`. Webcam: opens the device
+    (``tracker.open_source``) and uses the rate the driver reports when it
+    differs from the request (both logged); a driver that reports none keeps
+    the requested rate. Video: the container rate."""
+    requested = float(tracker.nominal_fps())
+    fps, what = requested, "container fps"
+    if kind == "webcam":
+        tracker.open_source()
+        reported = tracker.reported_fps()
+        what = "requested; the driver reports none"
+        if reported is None or not (math.isfinite(reported) and reported > 0.0):
+            log.warning("webcam: requested %.1f fps, the driver reports no frame rate (%r); "
+                        "the control cycle uses the requested rate", requested, reported)
+        elif abs(reported - requested) > 1e-3 * requested:
+            log.warning("webcam: requested %.1f fps, the driver reports %.1f fps; the control "
+                        "cycle uses the driver's rate", requested, reported)
+            fps, what = float(reported), "driver-reported"
+        else:
+            log.info("webcam: requested %.1f fps, the driver reports %.1f fps",
+                     requested, reported)
+            what = "driver-reported"
+    return check_source_fps(fps, _source_cfg(cfg, kind), kind, what)
+
+
+def _control_cycle_fps(cfg: dict[str, Any], kind: str, source_fps: float) -> float:
+    """Control-cycle rate for an RGB-only source: ``tracker.<kind>.cycle_fps``
+    when set (pose inference slower than the camera: the camera keeps
+    delivering its own rate, newest frame wins), else the source rate. Bounded
+    like a source rate and never above it (a cycle faster than the frames
+    would only tighten the timeouts against frames that cannot arrive)."""
+    src_cfg = _source_cfg(cfg, kind)
+    if src_cfg.get("cycle_fps") is None:
+        return source_fps
+    what = f"tracker.{kind}.cycle_fps"
+    cycle_fps = check_source_fps(_src_float(src_cfg, "cycle_fps", source_fps, kind), src_cfg,
+                                 kind, what)
+    if cycle_fps > source_fps:
+        raise ValueError(f"{what} {cycle_fps:g} is above the source rate {source_fps:g} fps: "
+                         "the control cycle must not be faster than the frames")
+    log.info("%s: source %.1f fps, control cycle %.1f fps (%s)", kind, source_fps, cycle_fps,
+             what)
+    return cycle_fps
+
+
+def _apply_source_timeout(cfg: dict[str, Any], kind: str) -> None:
+    """``tracker.<kind>.source_timeout_s`` (webcam / video only) becomes
+    ``safety.source_timeout_s`` for this run. Kept under the tracker kind so a
+    profile such as config/webcam.yaml never changes the RealSense / mock
+    timing when run with ``--tracker realsense`` / ``mock``."""
+    src_cfg = _source_cfg(cfg, kind)
+    if src_cfg.get("source_timeout_s") is None:
+        return
+    cfg.setdefault("safety", {})["source_timeout_s"] = _src_float(
+        src_cfg, "source_timeout_s", 0.0, kind)
+
+
+def check_source_timing(cfg: dict[str, Any], kind: str, loop_dt: float) -> None:
+    """RGB-only sources: the D8 source timeout must fire before the safety
+    watchdog. Liveness is refreshed only by commands / D8 updates, so with
+    ``source_timeout_s + cycle_dt >= watchdog_factor * cycle_dt`` a frame gap
+    would E-stop("watchdog") before the D8 grace / ramp ever runs -> refused.
+    A timeout below 2 frame intervals is allowed but logged (one late frame
+    already counts as source loss)."""
+    cycle = cycle_dt_from_cfg(cfg, loop_dt)
+    timeout, _ = source_loss_limits(cfg, cycle)
+    factor = int((cfg.get("safety") or {}).get("watchdog_factor", 4))
+    watchdog = factor * cycle
+    if timeout + cycle >= watchdog:
+        raise ValueError(
+            f"{kind}: safety.source_timeout_s {timeout:.3f} s + one control cycle "
+            f"({cycle * 1000:.1f} ms) is not below the watchdog ({factor} x cycle = "
+            f"{watchdog * 1000:.1f} ms): the watchdog would E-stop before the D8 source-loss "
+            "rule runs. Lower source_timeout_s for this frame rate (re-derive it from "
+            "tools/camera/measure_webcam.py)")
+    if timeout < 2.0 * cycle:
+        log.warning("%s: safety.source_timeout_s %.0f ms is below 2 frame intervals (%.0f ms): "
+                    "one late frame already counts as source loss", kind, timeout * 1000.0,
+                    2000.0 * cycle)
+
+
+def _source_cfg(cfg: dict[str, Any], kind: str) -> dict[str, Any]:
+    return (cfg.get("tracker") or {}).get(kind, {}) or {}
+
+
+def _build_webcam_source(src_cfg: dict[str, Any]) -> Any:
+    """WebcamSource from ``tracker.webcam`` (validated; opens nothing)."""
+    from tracker.camera_source import WebcamSource
+
+    fps = None
+    if src_cfg.get("fps") is not None:
+        fps = check_source_fps(_src_float(src_cfg, "fps", 30.0, "webcam"), src_cfg, "webcam",
+                               "tracker.webcam.fps")
+    return WebcamSource(
+        index=int(_src_int(src_cfg, "index", 0, "webcam", minimum=0) or 0),
+        width=_src_int(src_cfg, "width", None, "webcam"),
+        height=_src_int(src_cfg, "height", None, "webcam"),
+        fps=fps,
+        fail_limit=int(_src_int(src_cfg, "fail_limit", 10, "webcam") or 10),
+        frozen_frames=int(_src_int(src_cfg, "frozen_frames", 3, "webcam") or 3),
+        frozen_tolerance=_src_float(src_cfg, "frozen_tolerance", 0.0, "webcam", allow_zero=True),
+        frozen_history=int(_src_int(src_cfg, "frozen_history", 8, "webcam") or 8),
+    )
+
+
+def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None,
+                   publisher_kind: str | None = None) -> Any:
+    if tracker_kind in DEPTHLESS_TRACKERS:
+        from tracker.camera_source import VideoFileSource
+        from tracker.camera_tracker import CameraTracker, check_depthless_pose_config
+
+        # Defence in depth: refused here too, so a caller that skips run()'s
+        # check_source_policy cannot build an RGB-only tracker for hardware.
+        if publisher_kind is None:
+            raise SourceNotValidatedError(
+                f"--tracker {tracker_kind}: the publisher kind is required to build an "
+                "RGB-only tracker (simulator publishers only)")
+        check_source_policy(tracker_kind, publisher_kind)
+        pose_cfg = _tracker_pose_cfg(cfg, tracker_kind)
+        # R6-4 / R6-10: refused before any backend or device is opened.
+        check_depthless_pose_config(pose_cfg, tracker_kind)
+        src_cfg = _source_cfg(cfg, tracker_kind)
+        read_timeout_s = _src_float(src_cfg, "read_timeout_s", 0.5, tracker_kind)
+        open_timeout_s = _src_float(src_cfg, "open_timeout_s", 5.0, tracker_kind)
+        source: Any
+        if tracker_kind == "webcam":
+            source = _build_webcam_source(src_cfg)
+        else:
+            path = Path(src_cfg["path"]) if src_cfg.get("path") else None
+            if path is None or not path.is_file():
+                raise FileNotFoundError(f"video tracker requires --video <file> or "
+                                        f"tracker.video.path; got {path!r}")
+            source = VideoFileSource(path, loop=bool(src_cfg.get("loop", False)))
+            # The container rate (read by opening the file; no device).
+            check_source_fps(source.nominal_fps(), src_cfg, "video", f"container fps of {path}")
+        return CameraTracker(
+            source,
+            body_backend=_build_body_backend(pose_cfg, cfg["tracker"]["pose"]),
+            hand_backend=_build_hand_backend(pose_cfg),
+            read_timeout_s=read_timeout_s,
+            open_timeout_s=open_timeout_s,
+        )
     if tracker_kind == "mock":
         path = replay or Path(cfg.get("tracker", {}).get("mock", {}).get("jsonl_path") or "")
         if not path or not path.exists():
@@ -462,21 +732,40 @@ def _percentile(values: list[float], p: float) -> float:
 
 def run(
     config_path: Path,
-    tracker_kind: str,
+    tracker_kind: str | None,
     publisher_kind: str,
     replay: Path | None = None,
     duration_s: float | None = None,
     require_deadman: bool = False,
     dxl_jog: str | None = None,
     dxl_jog_scripted: bool = False,
+    video: Path | None = None,
 ) -> dict[str, float]:
     # Before anything touches a device (camera, serial port).
     check_deadman_policy(publisher_kind, require_deadman)
+    if tracker_kind is not None:
+        check_source_policy(tracker_kind, publisher_kind)
     if dxl_jog is not None and publisher_kind != "dynamixel":
         raise ValueError("--dxl-jog requires --publisher dynamixel")
     if dxl_jog_scripted and dxl_jog is None:
         raise ValueError("--dxl-jog-scripted requires --dxl-jog JOINT")
     cfg = _load_config(config_path)
+    # tracker_kind None: mock, or tracker.type webcam / video from the config
+    # (R6-7); the policy is checked again on the resolved kind, still before
+    # any device opens. main() resolves (and logs) the kind itself.
+    implicit = tracker_kind is None
+    tracker_kind, origin = resolve_tracker_kind(tracker_kind, cfg)
+    if implicit:
+        log.info("tracker: %s (from %s)", tracker_kind, origin)
+    check_source_policy(tracker_kind, publisher_kind)
+    if replay is not None and tracker_kind != "mock":
+        raise ValueError(f"replay {replay} is the mock tracker's JSONL input; refused with "
+                         f"tracker {tracker_kind} ({origin})")
+    if tracker_kind in DEPTHLESS_TRACKERS:
+        # Webcam / video timeout only for these kinds (validated before any open).
+        _apply_source_timeout(cfg, tracker_kind)
+    if video is not None:
+        cfg.setdefault("tracker", {}).setdefault("video", {})["path"] = str(video)
     main_cfg = cfg.get("main", {})
     loop_rate = float(main_cfg.get("loop_rate_hz", 60))
     loop_dt = 1.0 / loop_rate
@@ -493,57 +782,99 @@ def run(
         )
         return _run_jog_scripted(safety, hotkey, reset_key, str(dxl_jog), loop_dt, duration_s)
 
-    tracker = _build_tracker(cfg, tracker_kind, replay)
-    publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
-    safety, hotkey, reset_key = _build_safety(
-        cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
-    )
-    reset_was_pressed = False
+    depthless = tracker_kind in DEPTHLESS_TRACKERS
+    if depthless:
+        tracker = _build_tracker(cfg, tracker_kind, replay, publisher_kind=publisher_kind)
+    else:
+        tracker = _build_tracker(cfg, tracker_kind, replay)
+    try:
+        if depthless:
+            # The control cycle / watchdog / D8 default timeout follow
+            # tracker.realsense.fps (cycle_dt_from_cfg); use this source's rate
+            # (bounded; webcam: what the opened device reports), or the slower
+            # tracker.<kind>.cycle_fps when inference cannot keep up with it.
+            cfg["tracker"].setdefault("realsense", {})["fps"] = _control_cycle_fps(
+                cfg, tracker_kind, _source_cycle_fps(cfg, tracker_kind, tracker))
+            check_source_timing(cfg, tracker_kind, loop_dt)
+        publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
+        safety, hotkey, reset_key = _build_safety(
+            cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
+        )
+        reset_was_pressed = False
 
-    # Gravity-aligned aligner — 운영자 토르소 tilt 의 영향을 제거.
-    # config.tracker.realsense.gravity_up (list[3]) 가 있으면 body-relative 대신 사용.
-    gravity_up_cfg = cfg.get("tracker", {}).get("realsense", {}).get("gravity_up")
-    gravity_up: "np.ndarray | None" = (
-        np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
-    )
+        # Gravity-aligned aligner — 운영자 토르소 tilt 의 영향을 제거.
+        # config.tracker.realsense.gravity_up (list[3]) 가 있으면 body-relative 대신 사용.
+        # webcam / video: tracker.<kind>.gravity_up overrides it (_tracker_pose_cfg).
+        gravity_up_cfg = _tracker_pose_cfg(cfg, tracker_kind).get("gravity_up")
+        gravity_up: "np.ndarray | None" = (
+            np.asarray(gravity_up_cfg, dtype=np.float64) if gravity_up_cfg else None
+        )
+        if tracker_kind in DEPTHLESS_TRACKERS:
+            # R6-5: no IMU on this source -> gravity-up is never measured.
+            log.warning(
+                "%s input: no IMU, gravity-up is the FIXED config value %s%s; a tilted camera "
+                "puts its tilt into the shoulder angles (set tracker.%s.gravity_up for the "
+                "mount)",
+                tracker_kind,
+                None if gravity_up is None else gravity_up.tolist(),
+                " (body-relative: operator torso tilt is not removed)" if gravity_up is None
+                else "",
+                tracker_kind,
+            )
 
-    step = TeleopStep(
-        cfg, safety, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt), publisher_kind=publisher_kind
-    )
-    log.info(
-        "[CALIBRATION] 양팔 자연스럽게 내리고 어깨 편안히 (~%.1fs hold). "
-        "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",
-        step.target_calib_frames / loop_rate,
-    )
+        step = TeleopStep(
+            cfg, safety, cycle_dt=cycle_dt_from_cfg(cfg, loop_dt), publisher_kind=publisher_kind
+        )
+        if depthless:
+            from tracker.camera_tracker import FrameIntervalWatch
 
-    latencies: list[float] = []
-    start = time.perf_counter()
-    post_calib_start: float | None = None
-    frame_count = 0
+            # Rate-limited warning when the delivered frame interval (rolling p95)
+            # exceeds the D8 source timeout (conf-0 updates between frames).
+            tracker.interval_watch = FrameIntervalWatch(step.source_timeout_s)
+            log.info("%s: control cycle %.1f ms, safety.source_timeout_s %.0f ms, "
+                     "source_estop_s %.2f s", tracker_kind, step.cycle_dt * 1000.0,
+                     step.source_timeout_s * 1000.0, step.source_estop_s)
+        log.info(
+            "[CALIBRATION] 양팔 자연스럽게 내리고 어깨 편안히 (~%.1fs hold). "
+            "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",
+            step.target_calib_frames / loop_rate,
+        )
 
-    # D8 (cpp/docs/APP_LOOP_AND_IPC.md §5.5): the control loop never blocks in
-    # tracker.stream(). A pump thread iterates it into a 1-slot drop-oldest
-    # queue; the loop waits at most one cycle for a frame and runs the
-    # source-loss rule on EVERY wake-up (conf-0 ramp after source_timeout_s,
-    # E-stop("source lost") after source_estop_s). The watchdog thread stays the
-    # backstop for a stalled control loop.
-    slot: "queue.Queue[Any]" = queue.Queue(maxsize=1)
-    stream_done = threading.Event()
-    stream_error: list[BaseException] = []
-    pump_stop = threading.Event()
+        latencies: list[float] = []
+        start = time.perf_counter()
+        post_calib_start: float | None = None
+        frame_count = 0
 
-    def _pump() -> None:
-        try:
-            for f in tracker.stream():
-                if pump_stop.is_set():
-                    break
-                _offer_drop_oldest(slot, f)
-        except BaseException as exc:  # noqa: BLE001 - reported to the control loop
-            stream_error.append(exc)
-        finally:
-            stream_done.set()
+        # D8 (cpp/docs/APP_LOOP_AND_IPC.md §5.5): the control loop never blocks in
+        # tracker.stream(). A pump thread iterates it into a 1-slot drop-oldest
+        # queue; the loop waits at most one cycle for a frame and runs the
+        # source-loss rule on EVERY wake-up (conf-0 ramp after source_timeout_s,
+        # E-stop("source lost") after source_estop_s). The watchdog thread stays the
+        # backstop for a stalled control loop.
+        slot: "queue.Queue[Any]" = queue.Queue(maxsize=1)
+        stream_done = threading.Event()
+        stream_error: list[BaseException] = []
+        pump_stop = threading.Event()
 
-    pump = threading.Thread(target=_pump, name="tracker-pump", daemon=True)
+        def _pump() -> None:
+            try:
+                for f in tracker.stream():
+                    if pump_stop.is_set():
+                        break
+                    _offer_drop_oldest(slot, f)
+            except BaseException as exc:  # noqa: BLE001 - reported to the control loop
+                stream_error.append(exc)
+            finally:
+                stream_done.set()
+
+        pump = threading.Thread(target=_pump, name="tracker-pump", daemon=True)
+    except BaseException:
+        # Every failure between the early open and the main loop (incl.
+        # TeleopStep's check_publisher_model refusal) releases the webcam and
+        # its grabber thread.
+        if depthless:
+            tracker.stop()  # the webcam may already be open
+        raise
 
     # Start-up is inside the try: a failed start (e.g. the publisher refusing,
     # after rolling back its own torque enables) still stops the safety layer /
@@ -654,7 +985,14 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Imitation upper-body controller (Phase 1)")
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--tracker", choices=("mock", "realsense"), default="mock")
+    parser.add_argument(
+        "--tracker", choices=TRACKER_KINDS, default=None,
+        help="default: mock, unless tracker.type in --config is webcam / video (a config "
+             "never selects realsense implicitly). webcam / video: RGB only (no depth, no "
+             "IMU), MediaPipe world landmarks; simulator publishers only",
+    )
+    parser.add_argument("--video", type=Path, default=None,
+                        help="video file for --tracker video (overrides tracker.video.path)")
     parser.add_argument(
         "--publisher",
         choices=("mock", "udp", "pybullet", "mujoco", "dynamixel"),
@@ -702,19 +1040,40 @@ def main() -> None:
                      "without one")
     if args.dxl_jog_scripted and args.dxl_jog is None:
         parser.error("--dxl-jog-scripted requires --dxl-jog JOINT")
+    tracker_kind, tracker_origin = args.tracker, "cli"
+    if tracker_kind is None:
+        # R6-7: mock, or tracker.type webcam / video from the config (reads a
+        # file, opens nothing); tracker.type realsense is never used implicitly.
+        try:
+            tracker_kind, tracker_origin = resolve_tracker_kind(None, _load_config(args.config))
+        except (OSError, ValueError) as exc:
+            parser.error(f"--tracker not given and tracker.type could not be read: {exc}")
+    try:
+        check_source_policy(tracker_kind, args.publisher)
+    except SourceNotValidatedError as exc:
+        parser.error(str(exc))
+    if args.video is not None and tracker_kind != "video":
+        parser.error(f"--video requires --tracker video (tracker is {tracker_kind})")
+    if args.video is not None and not args.video.is_file():
+        parser.error(f"--video {args.video}: no such file")
+    if args.replay is not None and tracker_kind != "mock":
+        parser.error(f"--replay is the mock tracker's JSONL input; refused with tracker "
+                     f"{tracker_kind} (from {tracker_origin}; use --video for a video file)")
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    log.info("tracker: %s (from %s)", tracker_kind, tracker_origin)
     if args.allow_no_deadman and not args.deadman:
         log.warning("!!! --allow-no-deadman: simulator %s runs WITHOUT a deadman or E-stop key !!!",
                     args.publisher)
     run(
         config_path=args.config,
-        tracker_kind=args.tracker,
+        tracker_kind=tracker_kind,
         publisher_kind=args.publisher,
         replay=args.replay,
         duration_s=args.duration,
         require_deadman=args.deadman,
         dxl_jog=args.dxl_jog,
         dxl_jog_scripted=args.dxl_jog_scripted,
+        video=args.video,
     )
 
 
