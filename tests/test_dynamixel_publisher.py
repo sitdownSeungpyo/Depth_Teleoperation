@@ -737,19 +737,23 @@ def test_hardware_publisher_refused_without_deadman(fake_key_state_platform: Non
 
 
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "expected"),
     [
-        ["--publisher", "dynamixel"],
-        ["--publisher", "dynamixel", "--dxl-jog", "r_elbow"],
-        ["--publisher", "dynamixel", "--allow-no-deadman"],
-        ["--publisher", "dynamixel", "--deadman", "--allow-no-deadman"],
-        ["--publisher", "udp"],
-        ["--publisher", "mock"],  # sim without deadman needs the explicit flag
-        ["--publisher", "dynamixel", "--deadman", "--dxl-jog-scripted"],
+        (["--publisher", "dynamixel"], "--deadman is required"),
+        (["--publisher", "dynamixel", "--dxl-jog", "r_elbow"], "--deadman is required"),
+        (["--publisher", "dynamixel", "--allow-no-deadman"], "--allow-no-deadman is simulator-only"),
+        (["--publisher", "dynamixel", "--deadman", "--allow-no-deadman"],
+         "--allow-no-deadman is simulator-only"),
+        (["--publisher", "udp"], "--deadman is required"),
+        # sim without deadman needs the explicit flag
+        (["--publisher", "mock"], "no deadman: pass --deadman"),
+        (["--publisher", "dynamixel", "--deadman", "--dxl-jog-scripted"],
+         "--dxl-jog-scripted requires --dxl-jog JOINT"),
     ],
 )
 def test_cli_refuses_unsafe_deadman_combinations(
-    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str],
+    expected: str,
 ) -> None:
     import app.main as app_main
 
@@ -757,10 +761,14 @@ def test_cli_refuses_unsafe_deadman_combinations(
         raise AssertionError("run() must not be reached")
 
     monkeypatch.setattr(app_main, "run", boom)
-    monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", *argv])
+    # A valid replay: the only refusal left is the one under test (not the
+    # mock tracker's missing-replay parser error).
+    monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", *argv,
+                                      "--replay", "tests/fixtures/tpose.jsonl"])
     with pytest.raises(SystemExit) as exc:
         app_main.main()
     assert exc.value.code == 2
+    assert expected in capsys.readouterr().err
 
 
 def test_cli_allows_sim_with_explicit_allow_no_deadman(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -769,7 +777,7 @@ def test_cli_allows_sim_with_explicit_allow_no_deadman(monkeypatch: pytest.Monke
     got: dict = {}
     monkeypatch.setattr(app_main, "run", lambda **kw: got.update(kw))
     monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher", "mock",
-                                      "--allow-no-deadman"])
+                                      "--allow-no-deadman", "--replay", "tests/fixtures/tpose.jsonl"])
     app_main.main()
     assert got["publisher_kind"] == "mock" and got["require_deadman"] is False
     monkeypatch.setattr(sys, "argv", ["main", "--config", "config/ubp.yaml", "--publisher",
@@ -816,7 +824,8 @@ def test_failed_publisher_start_still_stops_tracker_and_publisher(
     monkeypatch.setattr(app_main, "_build_publisher", lambda *a: FailingPublisher())
     with pytest.raises(RuntimeError, match="torque enable failed"):
         app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
-                     publisher_kind="mock", duration_s=1.0)
+                     publisher_kind="mock", duration_s=1.0,
+                     replay=app_main.Path("tests/fixtures/tpose.jsonl"))
     assert calls == ["tracker.start", "pub.start", "pub.stop", "tracker.stop"]
 
 
@@ -1135,5 +1144,6 @@ def test_main_run_latches_hold_for_a_reacquired_frame_dropped_in_the_slot(
 
     monkeypatch.setattr(app_main.queue.Queue, "get", slow_get)
     app_main.run(config_path=app_main.Path("config/default.yaml"), tracker_kind="mock",
-                 publisher_kind="mock", duration_s=1.0)
+                 publisher_kind="mock", duration_s=1.0,
+                 replay=app_main.Path("tests/fixtures/tpose.jsonl"))
     assert latched == ["hold"]

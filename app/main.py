@@ -11,6 +11,7 @@ import argparse
 import dataclasses
 import logging
 import math
+import os
 import queue
 import sys
 import threading
@@ -480,6 +481,43 @@ def _build_webcam_source(src_cfg: dict[str, Any]) -> Any:
     )
 
 
+def mock_replay_path(cfg: dict[str, Any], replay: Path | None) -> Path:
+    """The mock tracker's JSONL: ``replay``, else ``tracker.mock.jsonl_path``.
+
+    Refused when unset, empty, a directory, nonexistent, or a file with no
+    non-blank line in its first 1 MiB (``Path("")`` is ``Path(".")``, which
+    exists); a malformed ``tracker`` / ``tracker.mock`` / ``jsonl_path`` is a
+    ValueError. Reads only the argument, the config and the start of the file,
+    so run() / main() call it before anything is built or opened."""
+    raw: Any = replay
+    if raw is None:
+        t_cfg = cfg.get("tracker") or {}
+        mock_cfg = t_cfg.get("mock") if isinstance(t_cfg, dict) else None
+        if not isinstance(t_cfg, dict) or not isinstance(mock_cfg, dict | None):
+            raise ValueError("tracker / tracker.mock must be a mapping")
+        raw = (mock_cfg or {}).get("jsonl_path")
+    if raw is not None and not isinstance(raw, str | os.PathLike):
+        raise ValueError(f"mock tracker replay path must be a path string, got {raw!r}")
+    path = Path(raw) if raw is not None and str(raw) != "" else None
+    if path is None or not path.is_file() or not _has_nonblank_line(path):
+        raise FileNotFoundError(f"mock tracker requires --replay <jsonl> (a file with at least "
+                                f"one non-blank line); got {path!r}")
+    return path
+
+
+def _has_nonblank_line(path: Path, limit: int = 1 << 20) -> bool:
+    """True if the first ``limit`` bytes of ``path`` hold a non-whitespace byte."""
+    with path.open("rb") as f:
+        while limit > 0:
+            chunk = f.read(min(limit, 65536))
+            if not chunk:
+                return False
+            if chunk.strip():
+                return True
+            limit -= len(chunk)
+    return False
+
+
 def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None,
                    publisher_kind: str | None = None) -> Any:
     if tracker_kind in DEPTHLESS_TRACKERS:
@@ -518,9 +556,7 @@ def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None,
             open_timeout_s=open_timeout_s,
         )
     if tracker_kind == "mock":
-        path = replay or Path(cfg.get("tracker", {}).get("mock", {}).get("jsonl_path") or "")
-        if not path or not path.exists():
-            raise FileNotFoundError(f"mock tracker requires --replay <jsonl>; got {path!r}")
+        path = mock_replay_path(cfg, replay)
         return MockTracker(jsonl_path=path, loop=bool(cfg["tracker"]["mock"].get("loop", True)))
     if tracker_kind == "realsense":
         from tracker.realsense_tracker import RealSenseTracker
@@ -761,6 +797,9 @@ def run(
     if replay is not None and tracker_kind != "mock":
         raise ValueError(f"replay {replay} is the mock tracker's JSONL input; refused with "
                          f"tracker {tracker_kind} ({origin})")
+    if tracker_kind == "mock" and not dxl_jog_scripted:
+        # Before any tracker / publisher / serial port / safety layer is built.
+        mock_replay_path(cfg, replay)
     if tracker_kind in DEPTHLESS_TRACKERS:
         # Webcam / video timeout only for these kinds (validated before any open).
         _apply_source_timeout(cfg, tracker_kind)
@@ -1059,6 +1098,12 @@ def main() -> None:
     if args.replay is not None and tracker_kind != "mock":
         parser.error(f"--replay is the mock tracker's JSONL input; refused with tracker "
                      f"{tracker_kind} (from {tracker_origin}; use --video for a video file)")
+    if tracker_kind == "mock" and not args.dxl_jog_scripted:
+        # --dxl-jog-scripted builds no tracker; every other mock run needs the JSONL.
+        try:
+            mock_replay_path(_load_config(args.config), args.replay)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log.info("tracker: %s (from %s)", tracker_kind, tracker_origin)
     if args.allow_no_deadman and not args.deadman:

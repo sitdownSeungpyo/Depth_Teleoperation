@@ -443,14 +443,16 @@ def test_existing_configs_without_tracker_resolve_to_mock_as_at_head(
     assert load_config(cfg_path)["tracker"].get("type") == "realsense"  # the risky case
     sim = ["--publisher", "mock", "--allow-no-deadman"]
     with caplog.at_level(logging.INFO, logger="app.main"):
-        got = _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), *sim])
-    assert got["tracker_kind"] == "mock" and got["replay"] is None
-    assert "tracker: mock (from default)" in [r.getMessage() for r in caplog.records]
-    got = _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), "--replay", str(FIXTURE),
-                                         *sim])
+        got = _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), "--replay",
+                                             str(FIXTURE), *sim])
     assert got["tracker_kind"] == "mock" and got["replay"] == FIXTURE
+    assert "tracker: mock (from default)" in [r.getMessage() for r in caplog.records]
+    # Without --replay (jsonl_path null): a parser error, run() never reached.
+    err = _main_exit(monkeypatch, capsys, ["--config", str(cfg_path), *sim])
+    assert "mock tracker requires --replay" in err
     hw = ["--publisher", "dynamixel", "--deadman"]
-    assert _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), *hw])["tracker_kind"] == "mock"
+    assert _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), "--replay", str(FIXTURE),
+                                          *hw])["tracker_kind"] == "mock"
     got = _main_run_kwargs(monkeypatch, ["--config", str(cfg_path), "--tracker", "realsense", *hw])
     assert got["tracker_kind"] == "realsense"  # only explicitly
     # --replay with a non-mock kind: a parser error, never ignored.
@@ -482,12 +484,11 @@ def test_webcam_profile_without_tracker_selects_webcam_and_refuses_replay(
 def test_run_without_tracker_is_mock_and_refuses_without_replay_as_at_head(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """run() with tracker_kind None (programmatic): the mock tracker is built
-    (as at HEAD, where --tracker defaulted to mock), never the RealSense, also
-    with a hardware publisher; replay with a non-mock kind is refused before
-    anything is built. _build_tracker's mock branch is unchanged from HEAD: a
-    missing jsonl_path gives Path("") == Path("."), which exists, so HEAD's
-    FileNotFoundError does not fire for it (pinned here; reported, not fixed)."""
+    """run() with tracker_kind None (programmatic): the kind is mock (as at HEAD,
+    where --tracker defaulted to mock), never the RealSense, also with a
+    hardware publisher. Without a replay (jsonl_path null in these configs) it
+    is refused before any tracker or publisher is built; replay with a non-mock
+    kind is refused before anything is built."""
     def boom(*a: Any, **k: Any) -> Any:
         raise AssertionError("must not be built")
 
@@ -511,19 +512,23 @@ def test_run_without_tracker_is_mock_and_refuses_without_replay_as_at_head(
         cfg_path = REPO_ROOT / "config" / name
         built.clear()
         with caplog.at_level(logging.INFO, logger="app.main"):
-            with pytest.raises(Built):
+            with pytest.raises(FileNotFoundError, match="mock tracker requires --replay"):
                 app_main.run(cfg_path, None, "dynamixel", require_deadman=True)
         assert "tracker: mock (from default)" in [r.getMessage() for r in caplog.records]
+        assert built == []  # refused before the tracker (and the publisher) is built
+        with caplog.at_level(logging.INFO, logger="app.main"):
+            with pytest.raises(Built):
+                app_main.run(cfg_path, None, "dynamixel", replay=FIXTURE, require_deadman=True)
         assert built[0][0] == "mock" and isinstance(built[0][1], MockTracker)
-        assert built[0][1]._path == Path()  # Path("") == Path("."): HEAD behaviour of the unchanged mock branch
+        assert built[0][1]._path == FIXTURE
         with pytest.raises(ValueError, match="refused with tracker realsense"):
             app_main.run(cfg_path, "realsense", "dynamixel", replay=FIXTURE,
                          require_deadman=True)
         with pytest.raises(Built):
             app_main.run(cfg_path, None, "mock", replay=FIXTURE)
         assert built[-1][0] == "mock" and built[-1][1]._path == FIXTURE
-    # A nonexistent --replay is still the HEAD FileNotFoundError.
-    monkeypatch.setattr(app_main, "_build_tracker", real_build)
+    # A nonexistent --replay: the same FileNotFoundError, before anything is built.
+    monkeypatch.setattr(app_main, "_build_tracker", boom)
     with pytest.raises(FileNotFoundError, match="mock tracker requires --replay"):
         app_main.run(REPO_ROOT / "config" / "default.yaml", None, "dynamixel",
                      replay=REPO_ROOT / "nope.jsonl", require_deadman=True)
