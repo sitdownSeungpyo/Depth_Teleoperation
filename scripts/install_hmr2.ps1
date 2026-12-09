@@ -1,6 +1,6 @@
 # Install HMR2.0 (4D-Humans, CVPR 2023) body-pose backend — Windows + Python 3.11.
 #
-# Run from imitation_upper root with the project venv activated.
+# Run from drlabs-teleop root with the project venv activated.
 # Idempotent — re-running skips already-installed pieces.
 #
 # Why this script avoids `pip install -e .[all]` on 4D-Humans:

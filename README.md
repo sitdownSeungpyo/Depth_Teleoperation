@@ -1,6 +1,6 @@
 <div align="center">
 
-# Depth Teleoperation
+# DrLabs Teleop
 
 **Camera-based upper-body teleoperation for humanoid arms, with arm self-collision handling built into the control path.**
 
@@ -428,7 +428,7 @@ python -m app.sim_teleop --config .\config\talos.yaml
 ## Repository structure
 
 ```
-Depth_Teleoperation/
+drlabs-teleop/
 ├── app/                   # entry points: main.py (Mode A), sim_teleop.py (Mode N + camera window),
 │                          #   debug_retarget.py, tune_filter.py, record.py / replay.py, viz_*.py ...
 ├── core/                  # aligner, retarget (analytic IK), numik (numerical IK), robot_model,
@@ -563,9 +563,9 @@ No paper accompanies this code. If you use the software, you can cite it as:
 
 ```bibtex
 % TODO(owner): fill in author(s) before publishing
-@misc{depth_teleoperation,
-  title        = {Depth Teleoperation: camera-based upper-body humanoid teleoperation with arm self-collision handling},
-  howpublished = {\url{https://github.com/sitdownSeungpyo/Depth_Teleoperation}},
+@misc{drlabs_teleop,
+  title        = {DrLabs Teleop: camera-based upper-body humanoid teleoperation with arm self-collision handling},
+  howpublished = {\url{https://github.com/sitdownSeungpyo/drlabs-teleop}},
   year         = {2026}
 }
 ```

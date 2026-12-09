@@ -1,4 +1,4 @@
-# imitation_upper (C++) — RealSense D435i upper-body teleoperation
+# drlabs-teleop (C++) — RealSense D435i upper-body teleoperation
 
 A C++ port of the Python implementation (`../`). **Boundary principle**:
 everything portable goes to C++; only the neural-net forward pass

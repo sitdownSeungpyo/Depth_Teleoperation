@@ -358,7 +358,7 @@ def main() -> int:
                 y += 18
 
             view = np.hstack([color, panel])
-            cv2.imshow("imitation_upper viz (press q/ESC to quit, s to snap)", view)
+            cv2.imshow("drlabs-teleop viz (press q/ESC to quit, s to snap)", view)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break

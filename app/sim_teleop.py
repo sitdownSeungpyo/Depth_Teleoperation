@@ -141,7 +141,7 @@ def main() -> int:
 
     # ---- optional camera skeleton window (reuses viz_teleop's drawing) ----
     show_camera = not args.no_camera
-    cam_win = "imitation_upper camera (skeleton)  [q/ESC quit, s snapshot]"
+    cam_win = "drlabs-teleop camera (skeleton)  [q/ESC quit, s snapshot]"
     snap_dir = Path("./recordings")
     if show_camera:
         try:

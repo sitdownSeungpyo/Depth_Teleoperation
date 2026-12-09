@@ -253,7 +253,7 @@ def main() -> int:
 
     snap_dir = Path("./recordings")
     snap_dir.mkdir(parents=True, exist_ok=True)
-    win = "imitation_upper teleop monitor (q/ESC quit, s snapshot)"
+    win = "drlabs-teleop teleop monitor (q/ESC quit, s snapshot)"
 
     last_positions: dict[str, float] = {}
     lat_window: deque[float] = deque(maxlen=120)

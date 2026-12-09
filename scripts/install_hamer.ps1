@@ -1,6 +1,6 @@
 # Install HaMeR (Berkeley CVPR 2024) hand-tracking backend — Windows + Python 3.11.
 #
-# Run from imitation_upper root with the project venv activated.
+# Run from drlabs-teleop root with the project venv activated.
 # All steps are idempotent — re-running skips already-installed pieces.
 #
 # Why this script avoids `pip install -e .[all]` on hamer:

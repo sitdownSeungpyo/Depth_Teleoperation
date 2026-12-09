@@ -1,6 +1,6 @@
 # Install the RTMPose body-pose backend deps — Windows + Python 3.11 + NVIDIA GPU.
 #
-# Run from imitation_upper root with the project venv activated.
+# Run from drlabs-teleop root with the project venv activated.
 # Idempotent — re-running skips already-installed pieces.
 #
 # Installs:
