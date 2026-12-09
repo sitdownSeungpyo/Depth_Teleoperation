@@ -345,6 +345,19 @@ flowchart LR
 
 ### WP1. 시연 데이터 녹화기와 LeRobot 내보내기
 
+**상태 (2026-12-10, 1단계 구현, 호스트 검증만, 실기 미검증)**: `recorder/`(원시 저장소, 에피소드 상태 기계, 앱 연동), `app/main.py --record`(시뮬 퍼블리셔 전용), `tools/dataset/export_lerobot.py`(순수 로직은 이 환경에서 시험, LeRobot 쓰기 부분은 **lerobot 미설치로 미검증**, 확인 항목은 `tools/dataset/README.md` "Unverified"). 구현이 아래 명세와 다른 곳(코드가 기준):
+
+- R1-1: 관찰자는 `InterpolatingPublisherBase.set_target`에서 상태 갱신 뒤, 퍼블리셔 잠금 밖에서 호출한다(설치는 `set_observer`). 큐는 `queue.Queue.put_nowait` 대신 `collections.deque.append`(길이 검사 후)다. `queue.Queue`는 넣을 때 내부 뮤텍스를 잡기 때문이다. 상한은 생산자 스레드 수만큼 근사이고, 에피소드 시작·종료·라벨 항목은 버리지 않는다.
+- R1-6: `app/sim_teleop.py`에는 넣지 않았다. 그 앱은 SafetyLayer와 퍼블리셔 없이 qpos를 직접 쓰므로 "SafetyLayer 이후 송신 명령"이 없다.
+- §7 Q1(G1 우선): `app/main.py`는 Mode A만 돈다. `config/g1.yaml`을 Mode A로 돌리면 시작이 거부된다(G1 safe_pose가 upperbody_sim 충돌 모델을 관통). 그래서 앱 경로의 녹화 프로필은 `config/record_upperbody_sim.yaml`(robot `upperbody_sim`)이고, G1(`config/record_g1.yaml`)은 Mode N 파이프라인(TeleopStep numik)으로 비간섭 시험에서만 돌린다. 라이브 Mode N 진입점은 WP1 범위 밖이다.
+- §3 실기 상태: SafetyLayer `_fb_snapshot` 접근자는 추가하지 않았다(`core/` 무변경). `--record`는 비시뮬 퍼블리셔를 거부하고, 실기용 상태 소스(`FeedbackSnapshotState`, `state_source="measured"`)는 가짜 getter로만 시험했다.
+- §6 프레임 번들: 별도 `RealSenseSource` 분리(WP6 열린 후속 작업 1)는 하지 않았다. 번들은 `PoseFrameTracker._publish`가 SkeletonFrame과 같은 잠금 구간에서 sink로 넘긴다(`bundle.ts == frame.timestamp`). RealSense는 `bundle_sink`가 있을 때만 컬러·깊이를 복사해 번들을 만든다(librealsense 버퍼 재사용 때문). 가짜 프레임으로만 시험, **실카메라 미검증**.
+- 설정 `recorder.enabled`는 두지 않았다. 녹화는 실행마다 `--record`로만 켠다(운영자 영상). 추가 키: `recorder.arm`(`key`/`auto`), `collision_hold_abort_s`, `writer_join_timeout_s`, `task`. 시작 키는 토글(대기→준비→녹화 중이면 종료)이다.
+- 원시 형식: `color/<frame_id 8자리>.jpg`(같은 id가 다시 오면 `_<n>` 접미), 세션 폴더에 `session.json`. 변환기 진단은 `<out>.teleop_meta/episodes.jsonl`(데이터셋 루트 옆, 이름 충돌 방지). 깊이는 변환하지 않는다(Q3).
+- 변환기 N/A: 모든 스트림의 첫 샘플 전 tick은 잘라내고 센다. 관절 값이 없으면 채우지 않고 에피소드를 거부한다(`--drop-joints`로 명시적으로 뺄 수 있음; 예: Mode A가 보내는 `torso_yaw`는 `upperbody_sim.xml`에 관절이 없어 MuJoCo 측정 상태에 없다).
+- A1-2 1회 측정(2026-12-10, 호스트, 부하 있는 개발 PC, 11관절, 20 000회, 큐 비어 있음): `set_target` p99 관찰자 없음 0.50 µs, 녹화 관찰자 1.30 µs(임계 50 µs 이내). 최대값 149.8 µs(GC·스케줄링 추정, 원인 미확인).
+- 미측정: A1-3(루프 지연 증가), A1-5(10분 처리량), A1-6. 측정값이 아닌 숫자는 모두 제안값이다.
+
 #### 1. 설계 결정
 
 1. **2층 구조.** 녹화 중에는 원시 에피소드(타임스탬프 무손실, Windows 친화 형식)만 쓴다. LeRobot 변환은 오프라인에서 **별도 가상환경**으로 한다.
