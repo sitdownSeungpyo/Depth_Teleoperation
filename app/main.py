@@ -11,6 +11,7 @@ import argparse
 import dataclasses
 import logging
 import math
+import os
 import queue
 import sys
 import threading
@@ -483,17 +484,38 @@ def _build_webcam_source(src_cfg: dict[str, Any]) -> Any:
 def mock_replay_path(cfg: dict[str, Any], replay: Path | None) -> Path:
     """The mock tracker's JSONL: ``replay``, else ``tracker.mock.jsonl_path``.
 
-    Refused when unset, empty, a directory, nonexistent or a 0-byte file
-    (``Path("")`` is ``Path(".")``, which exists). Reads only the argument and
-    the config, so run() / main() call it before anything is built or opened."""
+    Refused when unset, empty, a directory, nonexistent, or a file with no
+    non-blank line in its first 1 MiB (``Path("")`` is ``Path(".")``, which
+    exists); a malformed ``tracker`` / ``tracker.mock`` / ``jsonl_path`` is a
+    ValueError. Reads only the argument, the config and the start of the file,
+    so run() / main() call it before anything is built or opened."""
     raw: Any = replay
     if raw is None:
-        raw = (((cfg.get("tracker") or {}).get("mock") or {}).get("jsonl_path"))
+        t_cfg = cfg.get("tracker") or {}
+        mock_cfg = t_cfg.get("mock") if isinstance(t_cfg, dict) else None
+        if not isinstance(t_cfg, dict) or not isinstance(mock_cfg, dict | None):
+            raise ValueError("tracker / tracker.mock must be a mapping")
+        raw = (mock_cfg or {}).get("jsonl_path")
+    if raw is not None and not isinstance(raw, str | os.PathLike):
+        raise ValueError(f"mock tracker replay path must be a path string, got {raw!r}")
     path = Path(raw) if raw is not None and str(raw) != "" else None
-    if path is None or not path.is_file() or path.stat().st_size == 0:
-        raise FileNotFoundError(f"mock tracker requires --replay <jsonl> (a non-empty file); "
-                                f"got {path!r}")
+    if path is None or not path.is_file() or not _has_nonblank_line(path):
+        raise FileNotFoundError(f"mock tracker requires --replay <jsonl> (a file with at least "
+                                f"one non-blank line); got {path!r}")
     return path
+
+
+def _has_nonblank_line(path: Path, limit: int = 1 << 20) -> bool:
+    """True if the first ``limit`` bytes of ``path`` hold a non-whitespace byte."""
+    with path.open("rb") as f:
+        while limit > 0:
+            chunk = f.read(min(limit, 65536))
+            if not chunk:
+                return False
+            if chunk.strip():
+                return True
+            limit -= len(chunk)
+    return False
 
 
 def _build_tracker(cfg: dict[str, Any], tracker_kind: str, replay: Path | None,

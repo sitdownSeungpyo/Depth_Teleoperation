@@ -75,7 +75,14 @@ def _bad_replays(tmp_path: Path) -> dict[str, list[str]]:
         "cwd": ["--replay", "."],
         "nonexistent": ["--replay", str(tmp_path / "nope.jsonl")],
         "zero-byte": ["--replay", str(empty)],
+        "blank-lines": ["--replay", str(_blank_file(tmp_path))],
     }
+
+
+def _blank_file(tmp_path: Path) -> Path:
+    blank = tmp_path / "blank.jsonl"
+    blank.write_bytes(b"\n  \r\n\t\n\n")
+    return blank
 
 
 HW = ["--publisher", "dynamixel", "--deadman"]
@@ -121,7 +128,8 @@ def test_run_refuses_missing_replay_before_anything_is_built(
     empty = tmp_path / "empty.jsonl"
     empty.write_bytes(b"")
     # Path() is what Path("") and Path(".") both construct (the original defect).
-    for replay in (None, Path(), tmp_path, tmp_path / "nope.jsonl", empty):
+    for replay in (None, Path(), tmp_path, tmp_path / "nope.jsonl", empty,
+                   _blank_file(tmp_path)):
         with pytest.raises(FileNotFoundError, match="mock tracker requires --replay"):
             app_main.run(UBP_CFG, tracker_kind, publisher, replay=replay,
                          require_deadman=True)
@@ -167,4 +175,55 @@ def test_mock_replay_path_falls_back_to_config(tmp_path: Path) -> None:
             app_main.mock_replay_path({"tracker": {"mock": {"jsonl_path": bad}}}, None)
     for cfg_bad in ({}, {"tracker": None}, {"tracker": {"mock": None}}):
         with pytest.raises(FileNotFoundError, match="mock tracker requires --replay"):
+            app_main.mock_replay_path(cfg_bad, None)
+
+
+def test_has_nonblank_line_reads_a_bounded_prefix(tmp_path: Path) -> None:
+    f = tmp_path / "late.jsonl"
+    f.write_bytes(b"\n" * 100 + b"{}\n")
+    assert app_main._has_nonblank_line(f)
+    assert not app_main._has_nonblank_line(f, limit=100)  # content past the bound
+    f.write_bytes(b" \n" * 10)
+    assert not app_main._has_nonblank_line(f)
+
+
+# Malformed tracker.mock config: a ValueError in run(), a parser error in main().
+MALFORMED_MOCK_CFGS = {
+    "jsonl_path-int": {"mock": {"jsonl_path": 5, "loop": True}},
+    "jsonl_path-list": {"mock": {"jsonl_path": ["a.jsonl"], "loop": True}},
+    "mock-scalar": {"mock": 3},
+    "mock-list": {"mock": ["x"]},
+}
+
+
+def _malformed_cfg(monkeypatch: pytest.MonkeyPatch, mock_part: dict[str, Any]) -> None:
+    real_cfg = app_main._load_config(UBP_CFG)
+    tracker_cfg = {**real_cfg["tracker"], **mock_part}
+    monkeypatch.setattr(app_main, "_load_config", lambda _p: {**real_cfg, "tracker": tracker_cfg})
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED_MOCK_CFGS))
+def test_malformed_mock_config_refused_before_anything_is_built(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], built: list[str],
+    case: str,
+) -> None:
+    _malformed_cfg(monkeypatch, MALFORMED_MOCK_CFGS[case])
+    with pytest.raises(ValueError, match="tracker.mock must be a mapping|must be a path string"):
+        app_main.run(UBP_CFG, "mock", "dynamixel", require_deadman=True)
+    assert built == []
+    run_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(app_main, "run", lambda **k: run_calls.append(k))
+    monkeypatch.setattr(sys, "argv", ["main", "--config", str(UBP_CFG), "--tracker", "mock",
+                                      *HW])
+    with pytest.raises(SystemExit) as ei:
+        app_main.main()
+    assert ei.value.code == 2
+    err = capsys.readouterr().err
+    assert "tracker.mock must be a mapping" in err or "must be a path string" in err
+    assert run_calls == [] and built == []
+
+
+def test_malformed_tracker_section_is_a_value_error() -> None:
+    for cfg_bad in ({"tracker": 7}, {"tracker": ["mock"]}):
+        with pytest.raises(ValueError, match="tracker.mock must be a mapping"):
             app_main.mock_replay_path(cfg_bad, None)
