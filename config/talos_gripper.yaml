@@ -1,0 +1,44 @@
+# PAL Robotics TALOS + gripper SIMULATION profile (EXTENSION_SPEC WP4(a) 그리퍼, 시뮬 전용).
+# 실행: `--config .\config\talos_gripper.yaml` (Mode N, mock / mujoco 퍼블리셔만).
+# config/talos.yaml 을 그대로 include 하고 모델만 그리퍼 변형으로 바꾼 뒤 gripper 절을 켠다.
+# 모델: models/talos/talos_upperbody_gripper.xml (make_talos_upperbody.py --keep-gripper; 팔 관절·
+# 축·범위·액추에이터는 talos_upperbody.xml 과 같고, 손마다 구동 관절 <p>_gripper_joint 하나와
+# 원본 <equality> 로 묶인 종동 관절 3개가 추가됨. models/talos/README.md "Gripper variant").
+#
+# 그리퍼 켬 = 시뮬 전용: 비시뮬 퍼블리셔(dynamixel / udp ...)는 시작 거부
+# (core/teleop_step.py check_gripper_publisher, app/main.py 에서 장치 열기 전). 하드웨어 경로는
+# 어차피 HARDWARE_ROBOT_MODEL("ubp") 고정이라 이 모델도 거부한다(check_publisher_model).
+# 자기충돌 모델 없음(talos.yaml 과 같음): 회피·백스톱 꺼짐.
+include:
+  - talos.yaml
+
+robot:
+  model_path: ./models/talos/talos_upperbody_gripper.xml
+
+publisher:
+  mujoco:
+    model_path: ./models/talos/talos_upperbody_gripper.xml
+
+# 그리퍼 관절 기계 한계 = 모델 jnt_range(menagerie talos.xml gripper_<side>_joint [-0.959931, 0]).
+# MuJoCo 3.9.0 측정(이 작업): q = 0 에서 손끝 간격 101.8 mm(열림), -0.3 → 59.1 mm, -0.6 → 12.2 mm,
+# -0.95 명령 시 손가락끼리 접촉해 -0.9424 에서 멈춤. 따라서 0 = 열림, 음수 = 닫힘.
+# soft 범위(x joint_limits_factor 0.9) = [-0.863938, 0].
+filter:
+  mechanical_limits:
+    r_gripper: [-0.959931, 0.0]
+    l_gripper: [-0.959931, 0.0]
+
+# core/gripper.py. 수치는 모두 제안값(EXTENSION_SPEC WP4 §2, §8), 측정으로 검증하지 않았다.
+gripper:
+  enabled: true
+  mode: binary            # binary(히스테리시스) | proportional
+  r_closed: 0.35          # r = |엄지끝-검지끝| / |손목-중지MCP| < 0.35 → 닫힘 (제안값)
+  r_open: 0.55            # r > 0.55 → 열림, 사이는 직전 상태 유지 (제안값)
+  min_confidence: 0.5     # 손 검출 신뢰도(<side>_hand_wrist) 미만이면 갱신 안 함 (제안값)
+  max_velocity_rad_s: 1.0 # 그리퍼 목표 속도 제한, SafetyLayer slew 3.0 보다 낮음 (명세 제안값 1.0)
+  lost_hold_ms: 100       # 유효 측정이 이보다 오래 없으면 status 에 lost 표시(g 는 계속 유지)
+  initial: open           # 손을 한 번도 못 봤을 때의 상태
+  joints:
+    r: {q_open: 0.0, q_closed: -0.85}   # -0.85: soft 하한 -0.8639 안, 손가락 접촉 구간 (제안값)
+    l: {q_open: 0.0, q_closed: -0.85}
+# safety.safe_pose 에는 그리퍼를 넣지 않는다(넣으면 시작 거부): 추적 상실 램프 중 그리퍼는 유지(§7 Q7).
