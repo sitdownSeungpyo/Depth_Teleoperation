@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 class MuJoCoPublisher(InterpolatingPublisherBase):
     """MJCF/URDF 모델을 MuJoCo에 로드 + JointCommand → data.ctrl + mj_step."""
 
+    ALLOWS_OBSERVER = True  # simulator: the WP1 recorder may observe set_target
+
     def __init__(
         self,
         model_path: Path,
@@ -46,6 +48,7 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
         self._state_cache_on = False
         self._state_cache: tuple[float, dict[str, float]] | None = None
         self._qpos_addrs: tuple[Any, tuple[tuple[str, int], ...]] | None = None
+        self.state_cache_errors = 0
 
     def _load(self) -> None:
         import mujoco
@@ -120,7 +123,19 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
                 except Exception as exc:  # noqa: BLE001
                     log.debug("viewer.sync failed: %s", exc)
             if self._state_cache_on:
-                self._state_cache = (command.timestamp, self._read_qpos_locked())
+                # Recording only: never lets an error reach _emit (a raise here
+                # would fault the publisher -> E-stop). On error: counted, cache off.
+                try:
+                    # Stamped AFTER stepping: the host time the stepped qpos was
+                    # copied (it is the state one emit period of sim time after
+                    # this tick's command was applied).
+                    self._state_cache = (self._clock(), self._read_qpos_locked())
+                except Exception:  # noqa: BLE001
+                    self.state_cache_errors += 1
+                    self._state_cache_on = False
+                    self._state_cache = None
+                    log.exception("MuJoCo state cache failed; disabled for this run "
+                                  "(recording continues without measured state)")
 
     def enable_state_cache(self) -> None:
         """Copy the joint positions at the end of every _emit (WP1 recorder,
@@ -128,8 +143,9 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
         self._state_cache_on = True
 
     def cached_joint_state(self) -> tuple[float, dict[str, float]] | None:
-        """(emit timestamp on the publisher clock, joint positions) of the last
-        _emit with the cache enabled, or None. Takes no lock (one reference read)."""
+        """(publisher-clock time the qpos was copied, after stepping; joint
+        positions) of the last _emit with the cache enabled, or None. Takes no
+        lock (one reference read). None after a cache error (cache disabled)."""
         return self._state_cache
 
     def _read_qpos_locked(self) -> dict[str, float]:

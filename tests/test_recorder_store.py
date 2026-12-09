@@ -227,9 +227,29 @@ def test_mujoco_state_cache_only_when_enabled() -> None:
     pub._emit(cmd)
     assert pub.cached_joint_state() is None  # off by default
     pub.enable_state_cache()
+    pub._clock = lambda: 7.5  # stamped when the stepped qpos is copied (F8)
     pub._emit(JointCommand(timestamp=6.0, positions={"r_elbow": 0.4}))
     t, pos = pub.cached_joint_state()
-    assert t == 6.0 and pos == pub.current_joint_state()
+    assert t == 7.5 and pos == pub.current_joint_state()
+    assert "torso_yaw" not in pos  # upperbody_sim has no torso joint (F2)
+
+
+def test_mujoco_state_cache_error_never_reaches_emit() -> None:
+    from publisher.mujoco_publisher import MuJoCoPublisher
+
+    pub = MuJoCoPublisher(REPO / "models" / "upperbody_sim.xml", gui=False)
+    pub._load()
+    pub.enable_state_cache()
+
+    def boom() -> dict[str, float]:
+        raise RuntimeError("injected qpos read failure")
+
+    pub._read_qpos_locked = boom  # type: ignore[method-assign]
+    pub._emit(JointCommand(timestamp=1.0, positions={"r_elbow": 0.4}))  # does not raise
+    pub._emit(JointCommand(timestamp=2.0, positions={"r_elbow": 0.4}))
+    assert pub.state_cache_errors == 1 and pub.cached_joint_state() is None
+    assert not pub._state_cache_on and not pub.faulted
+    assert pub._data.ctrl[pub._actuator_idx["r_elbow"]] == 0.4  # the command was applied
 
 
 # ------------------------------------------------------------------ bundle sinks

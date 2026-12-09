@@ -79,5 +79,5 @@ def test_video_run_records_an_episode_and_the_exporter_plans_it(
     assert rc == 0, plan["rejected"]
     assert plan["robot_type"] == "upperbody_sim" and plan["frames_total"] > 30
     assert plan["features"]["observation.images.color"]["shape"] == [48, 64, 3]
-    assert plan["features"]["action"]["names"] == meta["joint_order"]
+    assert plan["features"]["action"]["names"] == meta["export_joints"]
     assert "observation.images.depth" not in plan["features"]

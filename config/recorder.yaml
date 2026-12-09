@@ -8,9 +8,11 @@
 # All values are PROPOSED (EXTENSION_SPEC WP1 §9), not measured: throughput, disk use and
 # queue high water on this PC are not measured yet (A1-5).
 recorder:
-  root: ./recordings          # <root>/<YYYYmmdd_HHMMSS>_<pid>/episode_<NNNNNN>/
+  root: ./recordings          # relative = to the REPOSITORY root (gitignored recordings/), not the
+                              # current directory; <root>/<YYYYmmdd_HHMMSS>_<pid>/episode_<NNNNNN>/
   fps: 30                     # dataset fps the exporter resamples to (Q2)
   queue_frames: 256           # bounded hand-off; full -> drop newest and count (R1-3)
+  queue_bytes: 268435456      # image bundles waiting in the queue, bytes (256 MiB); over -> drop, count
   jpeg_quality: 95            # color frames (cv2 JPEG)
   max_stale_frac: 0.05        # exporter: episodes with more stale ticks are left out
   min_episode_s: 2.0          # shorter episodes are marked too_short (left out by default)

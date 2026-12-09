@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from core.safety import _keys_overlap
+from core.safety import _keys_overlap, hotkey_vk_from_name
 from core.teleop_step import SIM_PUBLISHERS, command_model_name
 from recorder.episode import Boundary, EpisodeStateMachine, Tick
 from recorder.raw_store import Recorder
@@ -57,6 +57,8 @@ class RecorderConfig:
     collision_hold_abort_s: float
     writer_join_timeout_s: float
     task: str
+    queue_bytes: int = 256 * 1024 * 1024
+    export_joints: tuple[str, ...] = ()  # subset of joint_order the exporter uses (F2)
 
 
 def _pos(rc: dict[str, Any], key: str, default: float) -> float:
@@ -87,14 +89,21 @@ def parse_recorder_config(cfg: dict[str, Any]) -> RecorderConfig:
     frac = rc.get("max_stale_frac", 0.05)
     if isinstance(frac, bool) or not isinstance(frac, int | float) or not 0.0 <= frac <= 1.0:
         raise ValueError(f"recorder.max_stale_frac must be in [0, 1], got {frac!r}")
+    export = rc.get("export_joints", order)
+    if (not isinstance(export, list) or not export or len(set(export)) != len(export)
+            or not set(export) <= set(order)):
+        raise ValueError(f"recorder.export_joints must be a non-empty list of distinct joints "
+                         f"from recorder.joint_order {order}, got {export!r}")
     q = rc.get("queue_frames", 256)
+    qb = rc.get("queue_bytes", 256 * 1024 * 1024)
     jq = rc.get("jpeg_quality", 95)
-    for name, v, lo, hi in (("queue_frames", q, 1, None), ("jpeg_quality", jq, 0, 100)):
+    for name, v, lo, hi in (("queue_frames", q, 1, None), ("queue_bytes", qb, 1, None),
+                            ("jpeg_quality", jq, 0, 100)):
         if isinstance(v, bool) or not isinstance(v, int) or v < lo or (hi is not None and v > hi):
             raise ValueError(f"recorder.{name} must be an integer in [{lo}, {hi or 'inf'}], "
                              f"got {v!r}")
     return RecorderConfig(
-        root=Path(str(rc.get("root") or "./recordings")),
+        root=resolve_root(rc.get("root")),
         fps=_pos(rc, "fps", 30.0),
         queue_frames=int(q),
         jpeg_quality=int(jq),
@@ -106,7 +115,19 @@ def parse_recorder_config(cfg: dict[str, Any]) -> RecorderConfig:
         collision_hold_abort_s=_pos(rc, "collision_hold_abort_s", 1.0),
         writer_join_timeout_s=_pos(rc, "writer_join_timeout_s", 5.0),
         task=str(rc.get("task") or ""),
+        queue_bytes=int(qb),
+        export_joints=tuple(export),
     )
+
+
+def resolve_root(root: Any) -> Path:
+    """``recorder.root``: a relative path is taken relative to the REPOSITORY
+    root, not the current directory, so the default ``./recordings`` is always
+    the gitignored ``recordings/`` of this repository. An absolute path is used
+    as given (logged by setup_recording when it is outside the repository:
+    nothing ignores it there)."""
+    p = Path(str(root or "./recordings"))
+    return p if p.is_absolute() else (REPO_ROOT / p).resolve()
 
 
 def check_record_policy(publisher_kind: str) -> None:
@@ -134,6 +155,14 @@ def check_record_keys(rcfg: RecorderConfig, safety_cfg: dict[str, Any], hotkeys:
         "reset": str(s.get("reset_key", "r")),
     }
     roles = list(rcfg.keys.items())
+    for role, key in roles:
+        # F3: a name outside the virtual-key table would make PynputHotkey (sim,
+        # require_key_state=False) drop the GetAsyncKeyState confirmation of
+        # EVERY key, deadman and E-stop included. Refused before anything is built.
+        try:
+            hotkey_vk_from_name(key)
+        except ValueError as exc:
+            raise RecordingNotAllowedError(f"recorder.keys.{role}: {exc}") from None
     for i, (ra, a) in enumerate(roles):
         for rb, b in [*roles[i + 1:], *taken.items()]:
             if _keys_overlap(a, b):
@@ -277,8 +306,12 @@ class RecordingController:
         *,
         mode: str = "analytic",
         hotkey: Any = None,
+        confidence_threshold: float | None = None,
     ) -> None:
         self.recorder = recorder
+        self._conf_threshold = confidence_threshold
+        self._resent_seen = 0  # recorder.resent_actions already attributed to a step
+        self._absent_warned = False
         self.rcfg = rcfg
         self.machine = EpisodeStateMachine(rcfg.collision_hold_abort_s,
                                            auto_arm=rcfg.arm == "auto")
@@ -379,22 +412,29 @@ class RecordingController:
                         self.recorder.failed)
             self._disable(now, "recorder_error")
             return
+        # Read-only SafetyLayer accessors only (R1-4): status(), debug_state(),
+        # deadman_held(). Nothing here changes the safety state.
         status = self._safety.status()
+        ramping = bool(self._safety.debug_state().get("ramping"))
         deadman = bool(self._safety.deadman_held())
+        resent_total = self.recorder.resent_actions
+        resent = resent_total - self._resent_seen
+        self._resent_seen = resent_total
         stage = None if res is None else res.stage
         reacquired = bool(getattr(frame, "operator_reacquired", False))
         tick = Tick(
             t=now, stage=stage, deadman=deadman, estopped=bool(status["estopped"]),
             hold_latched=status["hold_latched"], collision_held=tuple(status["collision_held"]),
             calibrated=self._mode == "numik" or self._step.calibration is not None,
-            reacquired=reacquired,
+            reacquired=reacquired, ramping=ramping,
         )
         boundary = self.machine.update(tick)
         if boundary is not None and boundary.kind == "start":
             if not self._start(boundary, res):
                 return
         if self._active_index is not None and res is not None:
-            self.recorder.put_step(self._step_record(now, res, frame, deadman, status))
+            flags = self._flags(res, deadman, status, ramping, resent)
+            self.recorder.put_step(self._step_record(now, res, frame, deadman, status, flags))
         if boundary is not None and boundary.kind == "end":
             self._emit_end(boundary)
 
@@ -439,16 +479,55 @@ class RecordingController:
         self.boundaries.append(b)
         log.warning("recorder: episode %d %s (%s)", index, b.outcome, b.reason)
 
+    def _flags(self, res: Any, deadman: bool, status: dict[str, Any], ramping: bool,
+               resent: int) -> dict[str, Any]:
+        """F1: why this step's command may not be the operator's demonstration.
+        ``held``: the SafetyLayer did not (fully) track the operator on this
+        step -- E-stop, deadman released, HOLD latched, a self-collision
+        backstop hold (any group), or a command re-sent as is (SafetyLayer
+        _hold re-sends the very same JointCommand object: non-finite input,
+        withheld, ...). ``ramping``: the D8 ramp toward safe_pose is running
+        (debug_state). ``low_confidence``: mean confidence below the safety
+        threshold (still tracked during the grace period)."""
+        reasons = []
+        if status["estopped"]:
+            reasons.append("estop")
+        if not deadman:
+            reasons.append("deadman_released")
+        if status["hold_latched"] is not None:
+            reasons.append(f"hold: {status['hold_latched']}")
+        if status["collision_held"]:
+            reasons.append("collision_backstop: " + ",".join(status["collision_held"]))
+        if resent and not reasons:
+            reasons.append("resent")
+        thr = self._conf_threshold
+        return {
+            "ramping": ramping,
+            "held": bool(reasons),
+            "held_reason": "; ".join(reasons) or None,
+            "resent_actions": resent,
+            "low_confidence": None if thr is None else float(res.mean_confidence) < thr,
+        }
+
     def _step_record(self, now: float, res: Any, frame: Any, deadman: bool,
-                     status: dict[str, Any]) -> dict[str, Any]:
+                     status: dict[str, Any], flags: dict[str, Any]) -> dict[str, Any]:
         sample = self._state.sample()
         state = None
         if sample is not None:
             t_s, positions = sample
+            # F2: joints the state source has no value for are listed, never filled.
+            absent = [j for j in self.rcfg.joint_order if j not in positions]
             state = {"t": float(t_s), "t_sampled": now, "age_s": now - float(t_s),
                      "source": self._state.source,
                      "positions": {j: float(positions[j]) for j in self.rcfg.joint_order
-                                   if j in positions}}
+                                   if j in positions},
+                     "absent": absent}
+            missing = sorted(set(absent) & set(self.rcfg.export_joints))
+            if missing and not self._absent_warned:
+                self._absent_warned = True
+                log.error("recorder: the %s state has no value for export joint(s) %s; the "
+                          "exporter will reject these episodes (set recorder.export_joints)",
+                          self._state.source, missing)
         frame_ts = None if frame is None else float(frame.timestamp)
         return {
             "t": now,
@@ -459,6 +538,7 @@ class RecordingController:
             "raw_targets": None if res.raw_targets is None else dict(res.raw_targets),
             "filtered": None if res.filtered is None else dict(res.filtered.positions),
             "operator_reacquired": bool(getattr(frame, "operator_reacquired", False)),
+            "flags": flags,
             "safety": {
                 "deadman": deadman,
                 "estopped": bool(status["estopped"]),
@@ -479,21 +559,32 @@ def setup_recording(
     cfg: dict[str, Any], rcfg: RecorderConfig, config_path: Path, *, tracker_kind: str,
     tracker: Any, publisher_kind: str, publisher: Any, safety: Any, step: Any,
     hotkey: Any = None, mode: str = "analytic", session_dir: Path | None = None,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> RecordingController:
     """Build the recorder and wire its hooks: the publisher's set_target
     observer, the MuJoCo state cache (mujoco only) and the tracker's bundle
     sink (camera trackers only). Opens nothing; ``controller.recorder.start()``
     creates the session directory and starts the writer thread."""
     check_record_policy(publisher_kind)
+    check_publisher_instance(publisher_kind, publisher)
     state_name = "measured_sim" if publisher_kind == "mujoco" else "commanded"
     meta = build_session_meta(cfg, rcfg, config_path, mode=mode, tracker_kind=tracker_kind,
                               tracker=tracker, publisher_kind=publisher_kind,
                               state_source=state_name)
-    recorder = Recorder(session_dir or new_session_dir(rcfg.root), meta,
-                        queue_frames=rcfg.queue_frames, jpeg_quality=rcfg.jpeg_quality,
-                        min_episode_s=rcfg.min_episode_s)
+    # Read of the SafetyLayer's own threshold (a config value; no accessor exists).
+    threshold = getattr(getattr(safety, "_cfg", None), "confidence_threshold", None)
+    meta["confidence_threshold"] = threshold
+    meta["export_joints"] = list(rcfg.export_joints or rcfg.joint_order)
+    root = Path(rcfg.root)
+    if not root.resolve().is_relative_to(REPO_ROOT):
+        log.warning("recorder: recorder.root %s is outside the repository: it is NOT covered by "
+                    ".gitignore (operator images)", root)
+    recorder = Recorder(session_dir or new_session_dir(root), meta,
+                        queue_frames=rcfg.queue_frames, queue_bytes=rcfg.queue_bytes,
+                        jpeg_quality=rcfg.jpeg_quality, min_episode_s=rcfg.min_episode_s,
+                        clock=clock)
     state = state_source_for(publisher_kind, publisher, recorder)
-    publisher.set_observer(recorder.on_command)
+    publisher.set_observer(recorder.on_command)  # TypeError on a non-simulator class (F5)
     if hasattr(tracker, "bundle_sink"):
         tracker.bundle_sink = recorder.on_bundle
     if state_name == "commanded":
@@ -502,4 +593,30 @@ def setup_recording(
                     "without --allow-commanded-state", publisher_kind)
     log.warning("recorder: recording to %s (operator camera images stay on this machine; "
                 "the directory is gitignored)", recorder.session_dir)
-    return RecordingController(recorder, rcfg, safety, step, state, mode=mode, hotkey=hotkey)
+    return RecordingController(recorder, rcfg, safety, step, state, mode=mode, hotkey=hotkey,
+                               confidence_threshold=threshold)
+
+
+def check_publisher_instance(publisher_kind: str, publisher: Any) -> None:
+    """F5: the publisher OBJECT must be the simulator class its kind names and
+    accept an observer; the kind string alone is not trusted."""
+    from publisher.mock_publisher import MockPublisher
+
+    expected: tuple[type, ...]
+    if publisher_kind == "mock":
+        expected = (MockPublisher,)
+    elif publisher_kind == "mujoco":
+        from publisher.mujoco_publisher import MuJoCoPublisher
+
+        expected = (MuJoCoPublisher,)
+    elif publisher_kind == "pybullet":
+        from publisher.pybullet_publisher import PyBulletPublisher
+
+        expected = (PyBulletPublisher,)
+    else:
+        raise RecordingNotAllowedError(f"--record: unknown simulator kind {publisher_kind!r}")
+    if not isinstance(publisher, expected) or not getattr(type(publisher), "ALLOWS_OBSERVER",
+                                                          False):
+        raise RecordingNotAllowedError(
+            f"--record: publisher {type(publisher).__name__} is not the {publisher_kind} "
+            "simulator publisher (or refuses an observer); recording is simulator-only")

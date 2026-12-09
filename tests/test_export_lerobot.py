@@ -66,7 +66,8 @@ def _episode(tmp: Path, name: str = "episode_000000", *, actions: list[tuple[flo
 
     jl("action.jsonl", [{"t_arrival": t, "positions": p} for t, p in actions])
     jl("state.jsonl", [{"t": t, "positions": p, "source": m["state_source"]} for t, p in states])
-    steps = [{"t": t, "mean_confidence": 0.8} for t, _ in actions]
+    steps = [{"t": t, "mean_confidence": 0.8, "flags": {"ramping": False, "held": False}}
+             for t, _ in actions]
     jl("steps.jsonl", steps)
     if frames is not None:
         jl("frames.jsonl", [{"frame_id": k, "t": t, "color": f"color/{k:08d}.jpg",
@@ -122,7 +123,7 @@ def test_missing_joint_is_never_filled(tmp_path: Path) -> None:
         ex.episode_arrays(ex.load_episode(path), ex.Options())
     arr = ex.episode_arrays(ex.load_episode(path), ex.Options(drop_joints=("b",)))
     assert arr.joints == ["a"] and arr.notes == ["dropped joints ['b']"]
-    with pytest.raises(ex.EpisodeRejected, match="not in joint_order"):
+    with pytest.raises(ex.EpisodeRejected, match="not in the export joints"):
         ex.episode_arrays(ex.load_episode(path), ex.Options(drop_joints=("zz",)))
 
 

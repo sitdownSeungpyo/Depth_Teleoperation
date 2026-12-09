@@ -35,7 +35,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: per-step safety flags, action "resent", state "absent"
 DATA_KINDS = ("action", "bundle", "step")
 
 
@@ -95,6 +95,7 @@ class Recorder:
         session_meta: dict[str, Any],
         *,
         queue_frames: int = 256,
+        queue_bytes: int = 256 * 1024 * 1024,
         jpeg_quality: int = 95,
         min_episode_s: float = 2.0,
         bundle_ring: int = 16,
@@ -104,6 +105,19 @@ class Recorder:
     ) -> None:
         if int(queue_frames) < 1:
             raise ValueError(f"recorder.queue_frames must be >= 1, got {queue_frames!r}")
+        if int(queue_bytes) < 1:
+            raise ValueError(f"recorder.queue_bytes must be >= 1, got {queue_bytes!r}")
+        # Image bundles waiting in the queue are also bounded by bytes (F7):
+        # _bytes_in is written only by the bundle producer (capture thread),
+        # _bytes_out only by the writer, so neither counter races.
+        self._max_bytes = int(queue_bytes)
+        self._bytes_in = 0
+        self._bytes_out = 0
+        self.dropped_by_bytes = 0
+        # Re-sent commands (SafetyLayer hold: set_target(self._last_sent), the
+        # very same object again) are flagged; count read by the main thread.
+        self._last_cmd: Any = None
+        self.resent_actions = 0
         if not 0 <= int(jpeg_quality) <= 100:
             raise ValueError(f"recorder.jpeg_quality must be in [0, 100], got {jpeg_quality!r}")
         self.session_dir = Path(session_dir)
@@ -129,7 +143,7 @@ class Recorder:
         self._thread: threading.Thread | None = None
         # Writer-thread state.
         self._ep: _Episode | None = None
-        self._recent_actions: deque[tuple[float, Any]] = deque(maxlen=8)
+        self._recent_actions: deque[tuple[float, Any, bool]] = deque(maxlen=8)
         self._bundles: OrderedDict[float, Any] = OrderedDict()
         self._labels: dict[int, str] = {}
 
@@ -138,23 +152,37 @@ class Recorder:
         """Publisher set_target observer (R1-1). Under the SafetyLayer lock."""
         try:
             t = self._clock()
+            resent = command is self._last_cmd
+            if resent:
+                self.resent_actions += 1
+            self._last_cmd = command
             self.last_action = (t, command)
             if len(self._q) >= self._cap:
                 self.dropped["action"] += 1
                 return
-            self._q.append(("action", t, command))
+            self._q.append(("action", t, command, resent))
         except Exception:  # noqa: BLE001 - never into the control path
             self.observer_errors += 1
 
     def on_bundle(self, bundle: Any) -> None:
         """Tracker bundle sink (capture thread, inside the tracker lock)."""
         try:
+            depth = bundle.depth_u16
+            nbytes = int(bundle.color_bgr.nbytes) + (0 if depth is None else int(depth.nbytes))
             if len(self._q) >= self._cap:
                 self.dropped["bundle"] += 1
                 return
-            self._q.append(("bundle", bundle))
+            if self._bytes_in - self._bytes_out + nbytes > self._max_bytes:
+                self.dropped["bundle"] += 1
+                self.dropped_by_bytes += 1
+                return
+            self._bytes_in += nbytes
+            self._q.append(("bundle", bundle, nbytes))
         except Exception:  # noqa: BLE001
             self.observer_errors += 1
+
+    def queued_bytes(self) -> int:
+        return self._bytes_in - self._bytes_out
 
     def put_step(self, record: dict[str, Any]) -> None:
         if len(self._q) >= self._cap:
@@ -208,6 +236,8 @@ class Recorder:
                     break
                 time.sleep(self._poll_s)
                 continue
+            if item[0] == "bundle":
+                self._bytes_out += item[2]  # leaves the byte budget whatever happens next
             depth = len(self._q) + 1
             if depth > self.high_water:
                 self.high_water = depth
@@ -241,11 +271,11 @@ class Recorder:
     def _handle(self, item: tuple[Any, ...]) -> None:
         kind = item[0]
         if kind == "action":
-            _, t, cmd = item
+            _, t, cmd, resent = item
             if self._ep is None:
-                self._recent_actions.append((t, cmd))
+                self._recent_actions.append((t, cmd, resent))
             else:
-                self._write_action(t, cmd)
+                self._write_action(t, cmd, resent)
         elif kind == "bundle":
             b = item[1]
             self._bundles[float(b.ts)] = b
@@ -274,12 +304,12 @@ class Recorder:
         self._ep = _Episode(index, path, meta)
         write_json_atomic(path / "meta.json", meta)
         t0 = float(info["t_start"])
-        for t, cmd in self._recent_actions:
+        for t, cmd, resent in self._recent_actions:
             if t >= t0:  # the start frame's own command (sent before the start tick)
-                self._write_action(t, cmd)
+                self._write_action(t, cmd, resent)
         self._recent_actions.clear()
 
-    def _write_action(self, t: float, cmd: Any) -> None:
+    def _write_action(self, t: float, cmd: Any, resent: bool = False) -> None:
         ep = self._ep
         assert ep is not None
         positions = dict(cmd.positions)
@@ -287,7 +317,7 @@ class Recorder:
             ep.joint_order_violations += 1
         ep.write("action.jsonl", {"t_arrival": t, "timestamp": cmd.timestamp,
                                   "source_frame_ts": cmd.source_frame_ts,
-                                  "positions": positions})
+                                  "positions": positions, "resent": bool(resent)})
         ep.counts["actions"] += 1
 
     def _write_step(self, rec: dict[str, Any]) -> None:

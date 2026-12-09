@@ -116,7 +116,8 @@ def drive(profile: str, record: str | None, tmp: Path) -> dict[str, Any]:
             rcfg = dataclasses.replace(rcfg, queue_frames=1)
         rec = setup_recording(cfg, rcfg, cfg_path, tracker_kind="mock", tracker=NoCamera(),
                               publisher_kind="mock", publisher=pub, safety=safety, step=step,
-                              hotkey=None, mode=mode, session_dir=tmp / f"{profile}_{record}")
+                              hotkey=None, mode=mode, session_dir=tmp / f"{profile}_{record}",
+                              clock=lambda: clock[0])
 
         def hook(item: tuple[Any, ...]) -> None:
             if record == "slow_writer":

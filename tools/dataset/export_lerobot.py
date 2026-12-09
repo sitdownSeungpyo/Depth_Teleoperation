@@ -117,6 +117,8 @@ class Options:
     allow_dropped: bool = False
     drop_joints: tuple[str, ...] = ()
     max_stale_frac: float | None = None  # None: each episode's recorder.max_stale_frac
+    allow_ramping: bool = False  # keep episodes with SafetyLayer ramp steps (analysis only)
+    allow_held: bool = False  # keep held steps inside an episode (analysis only)
 
 
 def selection_reasons(meta: dict[str, Any], opts: Options) -> list[str]:
@@ -198,16 +200,68 @@ class EpisodeArrays:
         return float(self.stale.mean()) if self.stale.size else 0.0
 
 
+def safety_window(steps: list[dict[str, Any]], t_start: float, t_end: float,
+                  opts: Options) -> tuple[float, float, list[str]]:
+    """Time window of the episode that is a demonstration (F1), from the
+    per-step flags the recorder writes (``flags.ramping`` / ``flags.held``).
+
+    * A step flagged ``ramping`` (the SafetyLayer moving toward safe_pose)
+      rejects the episode (``--allow-ramping`` keeps it, for analysis only).
+    * Steps flagged ``held`` (E-stop, deadman released, HOLD, self-collision
+      backstop hold, a re-sent command) at the START or END are trimmed: the
+      window runs from the first to the last non-held step (so the hold
+      re-sent at a deadman release is never part of the data). A held step
+      BETWEEN non-held steps rejects the episode (``--allow-held`` keeps it).
+    * Steps without flags (raw schema 1) reject the episode."""
+    if any("flags" not in s for s in steps):
+        raise EpisodeRejected("steps without safety flags (raw schema 1): cannot tell held / "
+                              "ramping steps from the demonstration")
+    ramping = [s["t"] for s in steps if s["flags"].get("ramping")]
+    if ramping and not opts.allow_ramping:
+        raise EpisodeRejected(f"{len(ramping)} step(s) with the SafetyLayer ramping to safe_pose "
+                              f"(first at t={ramping[0]}; --allow-ramping)")
+    held = [bool(s["flags"].get("held")) for s in steps]
+    ok = [i for i, h in enumerate(held) if not h]
+    if not ok:
+        raise EpisodeRejected("every step is held by the SafetyLayer")
+    first, last = ok[0], ok[-1]
+    inner = [steps[i] for i in range(first, last + 1) if held[i]]
+    if inner and not opts.allow_held:
+        raise EpisodeRejected(
+            f"{len(inner)} held step(s) inside the episode ({inner[0]['flags'].get('held_reason')} "
+            f"at t={inner[0]['t']}; --allow-held)")
+    notes = []
+    t_lo = t_start if first == 0 else float(steps[first]["t"])
+    t_hi = t_end if last == len(steps) - 1 else float(steps[last]["t"])
+    if first:
+        notes.append(f"trimmed {first} leading held step(s)")
+    if last < len(steps) - 1:
+        notes.append(f"trimmed {len(steps) - 1 - last} trailing held step(s) "
+                     f"({steps[last + 1]['flags'].get('held_reason')})")
+    if inner:
+        notes.append(f"kept {len(inner)} held step(s) (--allow-held)")
+    if ramping:
+        notes.append(f"kept {len(ramping)} ramping step(s) (--allow-ramping)")
+    low = sum(1 for s in steps[first:last + 1] if s["flags"].get("low_confidence"))
+    if low:
+        notes.append(f"{low} low-confidence step(s) (tracked by the SafetyLayer's grace period)")
+    return t_lo, t_hi, notes
+
+
 def episode_arrays(ep: RawEpisode, opts: Options) -> EpisodeArrays:
     meta = ep.meta
-    order = list(meta["joint_order"])
+    # F2: the profile's export list (recorder.export_joints, default joint_order):
+    # e.g. torso_yaw is commanded by Mode A but upperbody_sim has no such joint.
+    order = list(meta.get("export_joints") or meta["joint_order"])
     unknown = sorted(set(opts.drop_joints) - set(order))
     if unknown:
-        raise EpisodeRejected(f"--drop-joints {unknown} not in joint_order {order}")
+        raise EpisodeRejected(f"--drop-joints {unknown} not in the export joints {order}")
     joints = [j for j in order if j not in opts.drop_joints]
     if not joints:
         raise EpisodeRejected("no joint left after --drop-joints")
-    ticks = build_ticks(float(meta["t_start"]), float(meta["t_end"]), opts.fps)
+    t_lo, t_hi, window_notes = safety_window(ep.steps, float(meta["t_start"]),
+                                             float(meta["t_end"]), opts)
+    ticks = build_ticks(t_lo, t_hi, opts.fps)
     if not ep.actions:
         raise EpisodeRejected("no action samples")
     if not ep.states:
@@ -255,7 +309,7 @@ def episode_arrays(ep: RawEpisode, opts: Options) -> EpisodeArrays:
     color_files = None
     if color_idx is not None:
         color_files = [ep.frames[int(i)]["color"] for i in color_idx[sl]]
-    notes = []
+    notes = list(window_notes)
     if opts.drop_joints:
         notes.append(f"dropped joints {list(opts.drop_joints)}")
     return EpisodeArrays(
@@ -448,6 +502,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-dropped", action="store_true")
     p.add_argument("--drop-joints", default="", help="comma-separated joints to leave out")
     p.add_argument("--max-stale-frac", type=float, default=None)
+    p.add_argument("--allow-ramping", action="store_true",
+                   help="ANALYSIS ONLY: keep episodes with SafetyLayer ramp-to-safe-pose steps")
+    p.add_argument("--allow-held", action="store_true",
+                   help="ANALYSIS ONLY: keep held steps inside an episode")
     p.add_argument("--image-mode", choices=("auto", "video", "image"), default="auto")
     p.add_argument("--dry-run", action="store_true", help="print the plan; no lerobot needed")
     a = p.parse_args(argv)
@@ -458,7 +516,8 @@ def main(argv: list[str] | None = None) -> int:
         include_aborted=a.include_aborted, include_too_short=a.include_too_short,
         allow_commanded_state=a.allow_commanded_state, allow_dropped=a.allow_dropped,
         drop_joints=tuple(x for x in a.drop_joints.split(",") if x),
-        max_stale_frac=a.max_stale_frac)
+        max_stale_frac=a.max_stale_frac, allow_ramping=a.allow_ramping,
+        allow_held=a.allow_held)
     plan = plan_export(a.roots, opts)
     print(json.dumps(plan.summary(use_videos=a.image_mode != "image"), indent=1))
     if a.dry_run:

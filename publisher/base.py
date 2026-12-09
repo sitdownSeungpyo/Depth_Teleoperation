@@ -59,11 +59,17 @@ class InterpolatingPublisherBase:
     Mirrors InterpolatingPublisherBase in cpp/src/interpolating_publisher.cpp.
     """
 
+    # WP1 recorder: only simulator publishers (mock / mujoco / pybullet) set
+    # this True. Every other subclass (DynamixelPublisher, the UDP publisher,
+    # anything new) refuses an observer: recording on hardware is not validated.
+    ALLOWS_OBSERVER = False
+
     def __init__(
         self,
         rate_hz: int = 100,
         observer: Callable[[JointCommand], None] | None = None,
     ) -> None:
+        self._check_observer_allowed(observer)
         # WP1 recorder hook (EXTENSION_SPEC R1-1): called by set_target with the
         # command it was given, after the setpoint state is updated and outside
         # self._lock. None (default): set_target does exactly what it did before
@@ -133,8 +139,16 @@ class InterpolatingPublisherBase:
 
     def set_observer(self, observer: Callable[[JointCommand], None] | None) -> None:
         """Install (or clear with None) the set_target observer (R1-1). Call it
-        before start(), from the thread that will call set_target."""
+        before start(), from the thread that will call set_target. Refused
+        (TypeError) on a class whose ALLOWS_OBSERVER is False (hardware)."""
+        self._check_observer_allowed(observer)
         self._observer = observer
+
+    @classmethod
+    def _check_observer_allowed(cls, observer: object) -> None:
+        if observer is not None and not cls.ALLOWS_OBSERVER:
+            raise TypeError(f"{cls.__name__} does not accept a set_target observer: recording "
+                            "is simulator-only (ALLOWS_OBSERVER is False)")
 
     def current(self) -> JointCommand | None:
         with self._lock:

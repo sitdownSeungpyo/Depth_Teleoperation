@@ -2,8 +2,8 @@
 no I/O, no clock; the caller passes one :class:`Tick` per control-loop wake-up.
 
 Start: after the operator armed recording (start key, or ``arm: auto``), the
-first ``cmd`` tick with the deadman held, no E-stop, no HOLD latch and the
-calibration done.
+first ``cmd`` tick with the deadman held, no E-stop, no HOLD latch, no D8 ramp
+running and the calibration done.
 
 End (outcome ``ended``): the operator stop key (the start key again), or the
 deadman released.
@@ -11,7 +11,8 @@ deadman released.
 Abort (outcome ``aborted``), checked before the normal end on the same tick,
 in this order: E-stop latched (``estop``), operator re-acquired
 (``operator_reacquired``), a ``source_lost`` step (``source_lost``), HOLD
-latched (``hold: <reason>``), the self-collision backstop holding an arm for
+latched (``hold: <reason>``), the D8 ramp to safe_pose running (``ramping``,
+e.g. confidence below the threshold past the grace period), the self-collision backstop holding an arm for
 longer than ``collision_hold_abort_s`` (``collision_hold``).
 
 After an end the machine is idle; ``arm: key`` needs the key again, ``auto``
@@ -33,6 +34,7 @@ class Tick:
     collision_held: tuple[str, ...]
     calibrated: bool  # Mode A calibration done (always True for Mode N)
     reacquired: bool = False  # the frame of this tick had operator_reacquired
+    ramping: bool = False  # SafetyLayer D8 ramp toward safe_pose running (debug_state)
 
 
 @dataclass(frozen=True)
@@ -70,7 +72,8 @@ class EpisodeStateMachine:
     def update(self, tick: Tick) -> Boundary | None:
         if not self.active:
             if (self.armed and tick.stage == "cmd" and tick.deadman and not tick.estopped
-                    and tick.hold_latched is None and tick.calibrated and not tick.reacquired):
+                    and tick.hold_latched is None and tick.calibrated and not tick.reacquired
+                    and not tick.ramping):
                 self.active = True
                 self.armed = False
                 self.t_start = tick.t
@@ -103,6 +106,9 @@ class EpisodeStateMachine:
             return "source_lost"
         if tick.hold_latched is not None:
             return f"hold: {tick.hold_latched}"
+        if tick.ramping:
+            # The SafetyLayer is moving the robot toward safe_pose: not a demonstration.
+            return "ramping"
         if tick.collision_held:
             if self._collision_since is None:
                 self._collision_since = tick.t

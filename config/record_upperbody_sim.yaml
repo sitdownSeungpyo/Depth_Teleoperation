@@ -28,3 +28,10 @@ recorder:
   joint_order: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow,
                 l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow,
                 torso_yaw, neck_yaw, head_pitch]
+  # Dataset joints: joint_order minus torso_yaw. Mode A computes torso_yaw, but
+  # models/upperbody_sim.xml has no such joint (the mujoco publisher ignores it), so it
+  # has no measured_sim state; it is still recorded in action.jsonl, and listed in each
+  # state line's "absent", but not exported.
+  export_joints: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow,
+                  l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow,
+                  neck_yaw, head_pitch]

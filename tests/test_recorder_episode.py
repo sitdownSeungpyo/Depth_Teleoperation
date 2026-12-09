@@ -33,7 +33,7 @@ def test_not_armed_never_starts() -> None:
 @pytest.mark.parametrize("change", [
     {"stage": "calib"}, {"stage": "no_body"}, {"stage": None}, {"deadman": False},
     {"estopped": True}, {"hold_latched": "source lost"}, {"calibrated": False},
-    {"reacquired": True},
+    {"reacquired": True}, {"ramping": True},
 ])
 def test_every_start_condition_is_required(change: dict[str, object]) -> None:
     m = EpisodeStateMachine(auto_arm=True)
@@ -76,6 +76,8 @@ def test_auto_rearms_after_an_end() -> None:
     ({"reacquired": True, "hold_latched": "operator re-acquired"}, "aborted",
      "operator_reacquired"),
     ({"estopped": True, "deadman": False}, "aborted", "estop"),  # abort wins over end
+    ({"ramping": True}, "aborted", "ramping"),
+    ({"ramping": True, "deadman": False}, "aborted", "ramping"),
 ])
 def test_end_and_abort_reasons(change: dict[str, object], outcome: str, reason: str) -> None:
     m = started()
