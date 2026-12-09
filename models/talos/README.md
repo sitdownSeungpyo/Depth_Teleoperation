@@ -88,6 +88,35 @@ model (checked: 0 difference in body positions / rotations over 200 random poses
   `publisher/mujoco_publisher.py`). Torso / head / gripper / leg actuators and the source
   keyframes are not taken; one directional light is added.
 
+## Gripper variant (`talos_upperbody_gripper.xml`)
+
+The simulation model of the WP4(a) gripper profile `config/talos_gripper.yaml`
+(docs/EXTENSION_SPEC.md WP4). Sim only, like the base model.
+
+```
+python tools/models/make_talos_upperbody.py --src <mujoco_menagerie>/pal_talos --out <dir> --keep-gripper
+```
+
+writes `<dir>/talos_upperbody_gripper.xml` (model `talos_upperbody_gripper`). Generated from the same source
+commit; without `--keep-gripper` the generator still reproduces `talos_upperbody.xml` byte for byte (checked when
+this variant was made). Same as the base model except:
+
+- `gripper_<side>_joint` (axis x, range [-0.959931, 0]) is kept and renamed `<p>_gripper_joint` (pipeline joint
+  `r_gripper` / `l_gripper`), with talos_position.xml's position actuator (kp 1000, forcerange +-10) renamed
+  `<p>_gripper_act`.
+- The three joints the source couples to it (`gripper_<side>_motor_single`, `_inner_double`, `_inner_single`) and
+  the six `<equality>` joint constraints are kept under their source names.
+- The fingertip joints (`gripper_<side>_fingertip_{1,2,3}_joint`: no actuator and no constraint in the source) are
+  removed, i.e. rigid at 0 as in the base model.
+
+Every body of the base model is placed identically with the gripper joints at 0 (`tests/test_talos_gripper_profile.py`).
+Measured in MuJoCo 3.9.0 (1 s of simulation per value, arms at their position-actuator rest): `q = 0` is OPEN
+(fingertip gap 101.8 mm), -0.3 -> 59.1 mm, -0.6 -> 12.2 mm; a -0.95 command stops at -0.9424 with the fingers in
+contact; -0.03 -> 97.8 mm; a -0.85 command stops at -0.8446 (fingers in contact, 10.6 mm). The profile uses
+`q_open` -0.03 (0.03 rad inside the 0 bound, where the filter's soft range gets no margin) and `q_closed` -0.85
+(inside the soft range [-0.8639, 0]); these and the profile's ratio thresholds are proposed values, not validated.
+Behaviour, limits and the conditions for any hardware use: `docs/GRIPPER.md`.
+
 ## Measured kinematics (MuJoCo 3.9.0, this model)
 
 - Shoulder axes at the zero pose: `arm_2` and `arm_3` meet in the origin of

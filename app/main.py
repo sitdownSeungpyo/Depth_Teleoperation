@@ -23,12 +23,14 @@ import numpy as np
 import yaml
 
 from core.aligner import resolve_gravity_up
+from core.gripper import gripper_config
 from core.safety import PynputHotkey, SafetyLayer, key_state_supported, platform_remote_session
 from core.teleop_step import (
     SIM_PUBLISHERS,
     TeleopStep,
     build_filter,
     build_safety_config,
+    check_gripper_publisher,
     check_publisher_model,
     cycle_dt_from_cfg,
     source_loss_limits,
@@ -786,6 +788,8 @@ def run(
     if dxl_jog_scripted and dxl_jog is None:
         raise ValueError("--dxl-jog-scripted requires --dxl-jog JOINT")
     cfg = _load_config(config_path)
+    # WP4(a): gripper.enabled is sim-only; refused before any device opens (no-op when off).
+    check_gripper_publisher(cfg, publisher_kind)
     # tracker_kind None: mock, or tracker.type webcam / video from the config
     # (R6-7); the policy is checked again on the resolved kind, still before
     # any device opens. main() resolves (and logs) the kind itself.
@@ -826,6 +830,15 @@ def run(
         tracker = _build_tracker(cfg, tracker_kind, replay, publisher_kind=publisher_kind)
     else:
         tracker = _build_tracker(cfg, tracker_kind, replay)
+    if gripper_config(cfg) is not None:
+        from tracker.hand_backend import warn_if_no_gripper_landmarks
+
+        if hasattr(tracker, "forward_gripper_landmarks"):
+            tracker.forward_gripper_landmarks = True  # WP4(a) thumb / index tips
+            warn_if_no_gripper_landmarks(getattr(tracker, "_hand_backend", None),
+                                         f"{tracker_kind} tracker")
+        else:
+            warn_if_no_gripper_landmarks(None, f"{tracker_kind} tracker: tips only if the replay has them")
     try:
         if depthless:
             # The control cycle / watchdog / D8 default timeout follow

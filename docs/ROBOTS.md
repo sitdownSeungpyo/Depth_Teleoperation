@@ -26,6 +26,7 @@ Both come from work package WP0 in `docs/EXTENSION_SPEC.md`.
 | `apollo_upperbody` | `config/apollo.yaml` | `models/collision/apollo_upperbody.json` | `eval_apollo.yaml` | yes | yes (stable cases only) | Apache-2.0 (`models/apollo/LICENSE`) |
 | `booster_t1_upperbody` | `config/booster_t1.yaml` | `models/collision/booster_t1_upperbody.json` | `eval_booster_t1.yaml` | yes | yes (stable cases only) | Apache-2.0 (`models/booster_t1/LICENSE`) |
 | `talos_upperbody` | `config/talos.yaml` | **none**: no measured fit met the targets (p5 no result, p6 export only), so avoidance and backstop are off | `eval_talos.yaml` | yes | no | Apache-2.0 (`models/talos/LICENSE`) |
+| `talos_upperbody_gripper` | `config/talos_gripper.yaml` (WP4(a) gripper on; refused with non-sim publishers) | **none** (same arms as `talos_upperbody`) | `eval_talos_gripper.yaml` | yes | no | Apache-2.0 (`models/talos/LICENSE`) |
 
 Eval configs are in `tools/eval_video/`. The registry file holds the authoritative values and the source of each one.
 

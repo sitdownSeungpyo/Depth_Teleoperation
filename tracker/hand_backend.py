@@ -38,6 +38,31 @@ HAND_LANDMARK_TO_SUFFIX: dict[int, str] = {
     HAND_MIDDLE_MCP_IDX: "hand_middle_mcp",
     HAND_PINKY_MCP_IDX: "hand_pinky_mcp",
 }
+# WP4(a) gripper (core/gripper.py): thumb / index fingertips. Forwarded only by a tracker
+# with ``forward_gripper_landmarks`` set (gripper.enabled), as keypoints WITHOUT a confidence
+# entry, so SkeletonFrame.mean_confidence and every gripper-off path stay unchanged. Kept
+# out of HAND_LANDMARK_TO_SUFFIX for that reason (and the C++ skeleton assembler mirrors it).
+HAND_THUMB_TIP_IDX = 4
+HAND_INDEX_TIP_IDX = 8
+HAND_GRIPPER_LANDMARK_TO_SUFFIX: dict[int, str] = {
+    HAND_THUMB_TIP_IDX: "hand_thumb_tip",
+    HAND_INDEX_TIP_IDX: "hand_index_tip",
+}
+
+
+def warn_if_no_gripper_landmarks(hand_backend: object, where: str) -> bool:
+    """WP4(a): log one WARNING when the gripper is enabled but ``hand_backend`` (a
+    HandBackend, None, or the replay / mock source named in ``where``) cannot provide the
+    thumb / index tips — the gripper then never sees a hand and holds its initial state.
+    Returns True when it warned."""
+    if bool(getattr(hand_backend, "PROVIDES_GRIPPER_LANDMARKS", False)):
+        return False
+    what = "no hand backend" if hand_backend is None else type(hand_backend).__name__
+    log.warning(
+        "gripper.enabled but the hand source (%s, %s) does not provide thumb / index tip "
+        "landmarks (4 / 8): the gripper will hold its initial state. Use the MediaPipe hand "
+        "backend (or a replay that contains <side>_hand_thumb_tip / _index_tip).", what, where)
+    return True
 
 
 @dataclass
@@ -57,6 +82,10 @@ class HandDetection:
 
 class HandBackend(ABC):
     """Abstract base for hand-tracking backends."""
+
+    # Returns landmarks 4 / 8 (thumb / index tips) for the WP4(a) gripper. False unless a
+    # backend states otherwise (HaMeR returns only 0 / 5 / 9 / 17).
+    PROVIDES_GRIPPER_LANDMARKS = False
 
     @abstractmethod
     def start(self) -> None:
@@ -350,6 +379,7 @@ class MediaPipeHandBackend(HandBackend):
     """
 
     accepts_hand_scale = True  # detect() takes ``hand_scale_px`` (itu_sidecar.pipeline)
+    PROVIDES_GRIPPER_LANDMARKS = True  # all 21 landmarks, incl. 4 / 8
 
     def __init__(self, model_asset_path: str, min_confidence: float = 0.5, crop: bool = True) -> None:
         self._model_asset_path = model_asset_path

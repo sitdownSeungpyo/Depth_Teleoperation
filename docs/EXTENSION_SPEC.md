@@ -693,13 +693,18 @@ class DistanceBackend(Protocol):
 
 #### 5. 안전 동작
 
+구현(2026-12-10, 시뮬 전용, 기본 꺼짐) 기준. 상세와 실기 전제 조건(모두 미충족): `docs/GRIPPER.md`.
+
 | 상황 | 그리퍼 동작 | 근거 |
 |---|---|---|
-| deadman 해제, E-stop, HOLD | SafetyLayer가 마지막 송신 자세를 유지하므로 그리퍼도 유지 | `core/safety.py:1374-1391` |
-| 추적 상실 유예 → 안전 자세 램프 | `safe_pose`에 그리퍼를 **넣지 않으면** 램프 중 명령값을 유지한다 | `core/safety.py:995` |
-| 손 미검출(손목은 검출) | 이산 모드: 직전 상태 유지. 100 ms(`HOLD_MAX_MS`와 같은 값, `hand_backend.py:131`)가 넘으면 `g`를 고정하고 갱신을 멈춘다 | — |
-| 손 신뢰도 낮음 | `g` 갱신 금지(유지) | — |
-| 실기(벤치 모터, 그리퍼 사용 시) | 열림과 유지 중 기본값은 소유자 결정(§7 Q7). 시뮬 기본은 유지 | 물체 낙하와 손가락 끼임은 서로 반대 방향의 위험이다 |
+| deadman 해제, E-stop, operator HOLD, 명령 보류(withhold) | 그리퍼 명령을 마지막 송신값에 고정. SafetyLayer도 송신 자세를 다시 보낸다 | `core/teleop_step.py` `_with_gripper`, `core/safety.py` `_hold` |
+| 프레임은 오지만 신뢰도 < `safety.confidence_threshold`(유예 → `safe_pose` 램프 중 포함) | 마지막 송신값에 고정(팔만 램프). 손이 보여도 따라가지 않는다 | `_with_gripper`(채널 목표 = 송신값, 그리퍼 필터 재시드) |
+| 추적 상실(프레임 없음, D8 유예 → 램프 → E-stop) | 유지: `safe_pose`에 그리퍼가 없어 램프가 송신값을 자기 자신과 섞는다(1e-12 이내, 시험) | `core/safety.py` `_maybe_ramp` |
+| 손 미검출(손목은 검출), 손 신뢰도 < `min_confidence` | `g` 갱신 안 함(직전 상태 유지). `lost_hold_ms`(100) 초과 시 `lost` 표시와 로그만 한다 | `core/gripper.py` `observe` |
+| 재개(deadman 재입력, HOLD 해제, 신뢰도 회복) | 송신값에서 출발해 그 시점 손 상태 쪽으로 속도 제한을 지켜 이동(손 상태 일치 요구 없음) | `docs/GRIPPER.md` F3 |
+| 실기(벤치 모터, 그리퍼 사용 시) | 지원하지 않음: 비시뮬 퍼블리셔는 시작 거부. 열림과 유지 중 기본값은 소유자 결정(§7 Q7) | 물체 낙하와 손가락 끼임은 서로 반대 방향의 위험이다 |
+
+비례 모드(`proportional`)에는 데드밴드가 없다. 채터링 기준 A4-1은 이산(`binary`) 모드에만 적용한다.
 
 #### 6. 요구사항
 

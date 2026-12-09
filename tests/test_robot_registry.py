@@ -22,7 +22,7 @@ from tools.robots.check_registry import check
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "tools" / "robots" / "check_registry.py"
 ROBOTS = ("ubp", "upperbody_sim", "g1_upperbody", "apollo_upperbody", "booster_t1_upperbody",
-          "talos_upperbody")
+          "talos_upperbody", "talos_upperbody_gripper")
 SINGLE_FILES = (
     "core/teleop_step.py",
     "cpp/include/itu/control_pipeline.hpp",
@@ -80,7 +80,7 @@ def _assert_fails(root: Path, *fragments: str) -> list[str]:
 # The real repository
 # ---------------------------------------------------------------------------
 
-def test_registry_lists_the_six_current_robots():
+def test_registry_lists_the_current_robots():
     reg = yaml.safe_load((ROOT / "config" / "robots.yaml").read_text(encoding="utf-8"))
     assert tuple(reg["robots"]) == ROBOTS
 
@@ -93,7 +93,7 @@ def test_cli_exit_zero_on_real_repo_from_other_cwd(tmp_path: Path):
     r = subprocess.run([sys.executable, str(CHECKER)], cwd=tmp_path, capture_output=True,
                        text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.startswith("OK: 6 robots consistent")
+    assert r.stdout.startswith(f"OK: {len(ROBOTS)} robots consistent")
 
 
 def test_only_the_code_pinned_model_is_not_sim_only():

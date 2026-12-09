@@ -1,0 +1,118 @@
+{
+ "about": "sha256 of cpp/tools/e2e/run_reference.py render() (per-item stage, raw, filtered, sent commands, E-stop / ramp state) per case, computed on develop 6ba3e7a (before the WP4(a) gripper code existed) with mujoco 3.9.0 on the Windows dev PC. tests/test_gripper_off_equivalence.py requires the same bytes with the gripper module present but disabled.",
+ "base_commit": "6ba3e7a97b4bec765be31dd608a2130e3f18b8ff",
+ "cases": [
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/align_fail.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "58c3936faf310f1fbd62e4d87a43382ebc817685da24e9ce17456352b819a16b"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/conf_dropout.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "c79b2ebbb44075366bf3023da8ceaf4109f40d1d525a6e2990a8dabc77b6a5bd"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/gap.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "43ed7687a2c77020694ee264188e2688444f34cc2d0127d4a6c767435af83b95"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/hands_wave.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "6f4731e9154831fa594111783f59f55930fbb08801e306258a8548b1b7d02bb3"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/nan_frame.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "34954c0f9513e1e6bbeb840df507b7c29d46a5de1b1151a54b5555cefa65dfde"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/operator.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "a78a2c617c3a0edf0c74764c8178398262192309f083bf1eae24e81ccf0a84da"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "tests/fixtures/arm_circle.jsonl",
+   "publisher": "mock",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "02b660f778e435d92ea65cd13e184bac1ce05852f09499c35d90b08beb28c6ce"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/hands_wave.jsonl",
+   "publisher": "dynamixel",
+   "mode": "analytic",
+   "feedback": "zeros",
+   "sha256": "afa04c18175b86a5a366c20dfbca10aa58d005bfd1c12561754cd0ad3e12a146"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "cpp/tools/e2e/fixtures/operator.jsonl",
+   "publisher": "dynamixel",
+   "mode": "analytic",
+   "feedback": "zeros",
+   "sha256": "cb044d64dfd8c25d6bc61abf70e22c2b96f6cbc573ffe33eabde235f973f9259"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "tests/fixtures/arm_circle.jsonl",
+   "publisher": "mujoco",
+   "mode": "analytic",
+   "feedback": null,
+   "sha256": "02b660f778e435d92ea65cd13e184bac1ce05852f09499c35d90b08beb28c6ce"
+  },
+  {
+   "config": "config/ubp.yaml",
+   "replay": "tests/fixtures/arm_circle.jsonl",
+   "publisher": "mock",
+   "mode": "numik",
+   "feedback": null,
+   "sha256": "8bdcf4a844a949c62dd42cbc5d380cc341dcc66a9ac93cc8ddf634c384964fcd"
+  },
+  {
+   "config": "config/g1.yaml",
+   "replay": "cpp/tools/e2e/fixtures/hands_wave.jsonl",
+   "publisher": "mock",
+   "mode": "numik",
+   "feedback": null,
+   "sha256": "fe28ba0767f8ee52b55d4e4de5abd3db74d5a4eee58a619854f590bf8cd38f5d"
+  },
+  {
+   "config": "config/talos.yaml",
+   "replay": "cpp/tools/e2e/fixtures/hands_wave.jsonl",
+   "publisher": "mock",
+   "mode": "numik",
+   "feedback": null,
+   "sha256": "933c83e415b3d2aa8f6cd377e8eaff94f396b12517322f82683da04a633e8213"
+  },
+  {
+   "config": "config/talos.yaml",
+   "replay": "tests/fixtures/arm_circle.jsonl",
+   "publisher": "mujoco",
+   "mode": "numik",
+   "feedback": null,
+   "sha256": "3b58caf7cfe8b719244332a0e0425d6a7807a9b25b1dc2f056166ab7950d6f7e"
+  }
+ ]
+}

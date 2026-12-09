@@ -1,0 +1,19 @@
+# Evaluation config for the TALOS + gripper sim profile (EXTENSION_SPEC WP4(a)):
+# config/talos_gripper.yaml + the same tracker / publisher overrides as eval_talos.yaml.
+# Mode N only (--mode numik), as eval_talos.yaml. With gripper.enabled the replay tracker also
+# forwards the thumb / index tips (run_eval.py); the MediaPipe hand backend provides them.
+#
+#   python tools/eval_video/run_eval.py --config tools/eval_video/eval_talos_gripper.yaml \
+#       --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT/wt_sofie_talos_gripper
+include:
+  - ../../config/talos_gripper.yaml
+
+tracker:
+  realsense:
+    body_backend: mediapipe       # --backend overrides
+    use_world_landmarks: true     # MediaPipe -> world3d_hip (sidecar kind)
+    rtmpose_device: cpu           # no CUDA assumed
+    hmr2_device: cpu
+
+publisher:
+  type: mock

@@ -24,7 +24,11 @@ from numpy.typing import NDArray
 
 from core.types import SkeletonFrame
 from tracker.body_backend import BodyBackend
-from tracker.hand_backend import HAND_LANDMARK_TO_SUFFIX, HandBackend
+from tracker.hand_backend import (
+    HAND_GRIPPER_LANDMARK_TO_SUFFIX,
+    HAND_LANDMARK_TO_SUFFIX,
+    HandBackend,
+)
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +48,9 @@ class PoseFrameTracker:
         # Optional hand backend for wrist orientation + upper-arm twist (sh_yaw).
         # When None, hands are skipped; retargeter falls back to 0 for w_yaw/w_pitch.
         self._hand_backend = hand_backend
+        # WP4(a): also forward the thumb / index tips (keypoints only, no confidence
+        # entry; core/gripper.py). Set by the caller when gripper.enabled; off by default.
+        self.forward_gripper_landmarks = False
         self._operator_acquisitions = 0
         self._reacquired_pending = False  # a flagged frame not yet read (see _publish)
         self._lock = threading.Lock()
@@ -193,6 +200,11 @@ class PoseFrameTracker:
             for idx, rel in det.landmarks.items():
                 suffix = HAND_LANDMARK_TO_SUFFIX.get(idx)
                 if suffix is None:
+                    tip = HAND_GRIPPER_LANDMARK_TO_SUFFIX.get(idx)
+                    if tip is not None and self.forward_gripper_landmarks:
+                        # No confidence entry: mean_confidence unchanged (the gripper
+                        # gates on <side>_hand_wrist's, the same detection's).
+                        keypoints[f"{det.side}_{tip}"] = body_wrist_pos + rel
                     continue
                 keypoints[f"{det.side}_{suffix}"] = body_wrist_pos + rel
                 confidence[f"{det.side}_{suffix}"] = det.confidence

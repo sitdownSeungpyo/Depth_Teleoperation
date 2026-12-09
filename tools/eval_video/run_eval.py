@@ -54,6 +54,7 @@ import numpy as np  # noqa: E402
 
 import replay_io  # noqa: E402
 from core.config import load_config  # noqa: E402
+from core.gripper import gripper_config  # noqa: E402
 from core.safety import SafetyLayer  # noqa: E402
 from core.teleop_step import (  # noqa: E402
     StepResult,
@@ -213,6 +214,11 @@ def run_detection(
     tap = _Tap(engine)
     replay_hands = _ReplayHands()
     trk = RealSenseTracker(body_backend=None, hand_backend=replay_hands)  # no device opened
+    trk.forward_gripper_landmarks = gripper_config(cfg) is not None  # WP4(a) tips
+    if trk.forward_gripper_landmarks:
+        from tracker.hand_backend import warn_if_no_gripper_landmarks
+
+        warn_if_no_gripper_landmarks(getattr(engine, "hand", None), "run_eval sidecar engine")
     info: dict[str, Any] = {
         "body_kind": engine.body_kind, "body_backend": engine.body_backend,
         "hand_backend": engine.hand_backend, "device": engine.device, "load": load,

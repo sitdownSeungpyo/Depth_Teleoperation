@@ -153,3 +153,28 @@ robots:
     tests: [tests/test_talos_profile.py]
     license_dir: models/talos
     license_note: "Apache-2.0 (LICENSE copied unchanged); derived from mujoco_menagerie pal_talos (models/talos/README.md). Upstream talos_description licence not checked (same README)."
+
+  # Sources: config/talos_gripper.yaml (includes config/talos.yaml, gripper.enabled true; sim only),
+  # models/talos/README.md "Gripper variant", tools/models/make_talos_upperbody.py --keep-gripper,
+  # tools/eval_video/eval_talos_gripper.yaml, config/self_collision.yaml (no entry), models/talos/LICENSE.
+  talos_upperbody_gripper:
+    profile: config/talos_gripper.yaml
+    profile_model_keys: [robot.model_path, publisher.mujoco.model_path]
+    model_path: models/talos/talos_upperbody_gripper.xml
+    collision: none
+    collision_reason: >-
+      Same arms and meshes as talos_upperbody, which has no collision model (capsule fits p1-p8
+      did not meet the targets; models/talos/README.md "Self-collision model"). Self-collision
+      avoidance and the SafetyLayer backstop are off: arm-arm and arm-body contact is not
+      prevented (simulation only).
+    eval_config: tools/eval_video/eval_talos_gripper.yaml
+    sim_only: true
+    golden: false
+    generator: tools/models/make_talos_upperbody.py
+    tests: [tests/test_talos_gripper_profile.py]
+    license_dir: models/talos
+    license_note: "Apache-2.0 (LICENSE copied unchanged); derived from mujoco_menagerie pal_talos (models/talos/README.md). Upstream talos_description licence not checked (same README)."
+    notes: >-
+      WP4(a) gripper sim model (EXTENSION_SPEC WP4 §4). talos_upperbody plus one driven gripper
+      joint per hand (r_gripper / l_gripper, 0 = open) and its three equality-coupled joints.
+      The gripper thresholds of the profile are proposed values, not validated.
