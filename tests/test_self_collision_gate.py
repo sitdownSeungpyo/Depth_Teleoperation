@@ -792,7 +792,7 @@ def _reference_gate_check(model: CollisionModel, prev: dict[str, float], cand: d
     return SC.GateResult(tuple(held), cur, worst, n)
 
 
-@pytest.mark.parametrize("robot", ["ubp", "g1_upperbody"])
+@pytest.mark.parametrize("robot", ["ubp", "g1_upperbody", "apollo_upperbody", "booster_t1_upperbody"])
 def test_gate_check_equals_the_reference_on_random_steps(robot: str) -> None:
     """Randomised steps from clear, touching and penetrating poses, small and
     large, one or both arms (and the head on ubp): gate_check's result
@@ -801,7 +801,9 @@ def test_gate_check_equals_the_reference_on_random_steps(robot: str) -> None:
     m = CollisionModel.load(ROOT / "models" / "collision" / f"{robot}.json")
     rng = np.random.default_rng(29)
     n_held = 0
-    for t in range(60 if robot == "ubp" else 25):
+    # booster_t1_upperbody: its arms rarely reach the body from these random steps (1 hold in
+    # the first 25), so it gets more steps for the same hold count.
+    for t in range({"ubp": 60, "booster_t1_upperbody": 150}.get(robot, 25)):
         prev = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
         scale = (0.02, 0.15, 0.6)[t % 3]
         moving = [j for j in m.joints if t % 4 == 0 or SC.joint_group(j) == ("right", "left")[t % 2]]
@@ -813,7 +815,8 @@ def test_gate_check_equals_the_reference_on_random_steps(robot: str) -> None:
     assert n_held >= 5  # the comparison covers holds, not only free motion
 
 
-@pytest.mark.parametrize("robot", ["ubp", "upperbody_sim", "g1_upperbody"])
+# Not booster_t1_upperbody: it has no same-arm pairs (only adjacent same-arm bodies are modelled).
+@pytest.mark.parametrize("robot", ["ubp", "upperbody_sim", "g1_upperbody", "apollo_upperbody"])
 def test_same_arm_pairs_leave_the_existing_pairs_bitwise_unchanged(robot: str) -> None:
     """The same-arm pairs (each arm's self_pairs) come after every other pair:
     without them the model is the previous one, pair for pair, and the gate
@@ -832,7 +835,7 @@ def test_same_arm_pairs_leave_the_existing_pairs_bitwise_unchanged(robot: str) -
     assert new.pair_label[:n0] == old.pair_label
     rng = np.random.default_rng(41)
     same = 0
-    for t in range(12 if robot == "g1_upperbody" else 40):
+    for t in range(12 if robot in ("g1_upperbody", "apollo_upperbody") else 40):
         prev = {j: float(rng.uniform(-1.4, 1.4)) for j in new.joints}
         if t % 2:
             prev[("r", "l")[t % 4 // 2] + "_elbow"] = 2.5  # folded: same-arm pairs in play

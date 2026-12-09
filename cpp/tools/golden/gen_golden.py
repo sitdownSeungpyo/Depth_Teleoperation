@@ -1338,8 +1338,62 @@ def gen_assembler() -> dict:
 # Self-collision (core/self_collision.py + the SafetyLayer backstop)
 # ---------------------------------------------------------------------------
 
-SC_ROBOTS = ("ubp", "upperbody_sim", "g1_upperbody")
+# apollo_upperbody / booster_t1_upperbody: sim-only profiles (config/apollo.yaml,
+# config/booster_t1.yaml). The mesh-derived models (G1, Apollo, Booster T1) get the reduced
+# case counts (_SC_BIG) and ~38 sampled capsules / ~290 sampled pairs each.
+SC_ROBOTS = ("ubp", "upperbody_sim", "g1_upperbody", "booster_t1_upperbody", "apollo_upperbody")
+_SC_BIG = ("g1_upperbody", "booster_t1_upperbody", "apollo_upperbody")
+# capsule stride (G1 266, Booster T1 425, Apollo 1052 capsules)
+_SC_CAP_STRIDE = {"g1_upperbody": 7, "booster_t1_upperbody": 11, "apollo_upperbody": 28}
+# pair stride (G1 17696, Booster T1 43483, Apollo 356369 pairs)
+_SC_PAIR_STRIDE = {"ubp": 1, "upperbody_sim": 2, "g1_upperbody": 61, "booster_t1_upperbody": 150,
+                   "apollo_upperbody": 1229}
 SC_IK = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
+# Robots whose push / track / avoid_arms golden cases must be numerically stable in Python
+# (new robots only; the existing robots' cases and bytes are unchanged). Apollo's push solve
+# is ill-conditioned: Python alone, solve(A, b) -> inv(A) @ b, moves its golden avoid_arms
+# outputs by up to 8.9e-6 rad (Booster T1: 1.4e-8), and, before this filter existed, one
+# drawn track case sat on a branch edge (a 1e-12 input perturbation switched it by
+# 0.048 rad, between the Python and the C++ result); with the filter that case is no longer
+# drawn. A candidate case is accepted only if (a) re-running it with every input perturbed
+# by N(0, _SC_STAB_EPS) (_SC_STAB_REPEATS fixed-seed repeats) and (b) re-running it with the
+# linear solves done as inv(A) @ b both keep every joint output and clearance within
+# _SC_STAB_TOL and changed / stalled identical; else it is redrawn (main rng), at most
+# _SC_STAB_MAX_DRAWS draws per case. A function with < 3 stable cases is left out for that
+# robot. Rejections per function are recorded in the golden file ("stability"), so the
+# selection bias is visible: Apollo's parity covers stable cases only.
+_SC_STABLE_ONLY = ("booster_t1_upperbody", "apollo_upperbody")
+_SC_STAB_EPS, _SC_STAB_TOL, _SC_STAB_REPEATS, _SC_STAB_MAX_DRAWS = 1e-12, 1e-7, 10, 25
+
+
+def _sc_stable(call, inputs: list, seed: int) -> bool:
+    """call(*inputs) -> (floats, discrete); inputs are joint dicts, None or tuples of dicts.
+    True if every perturbed re-run stays within _SC_STAB_TOL (floats) and equal (discrete)."""
+    ref_f, ref_d = call(*inputs)
+    prng = np.random.default_rng(seed)
+
+    def pert(x):  # noqa: ANN001, ANN202
+        if x is None:
+            return None
+        if isinstance(x, tuple):
+            return tuple(pert(y) for y in x)
+        return {k: (v + float(prng.normal(0.0, _SC_STAB_EPS)) if math.isfinite(v) else v)
+                for k, v in x.items()}
+
+    def same(got) -> bool:  # noqa: ANN001
+        got_f, got_d = got
+        return got_d == ref_d and len(got_f) == len(ref_f) and all(
+            abs(a - b) <= _SC_STAB_TOL or (a != a and b != b) for a, b in zip(got_f, ref_f, strict=True))
+
+    if not all(same(call(*[pert(x) for x in inputs])) for _ in range(_SC_STAB_REPEATS)):
+        return False
+    # Same inputs, linear solves as inv(A) @ b instead of LAPACK gesv (operation order only).
+    solve = np.linalg.solve
+    np.linalg.solve = lambda a, b: np.linalg.inv(a) @ b
+    try:
+        return same(call(*inputs))
+    finally:
+        np.linalg.solve = solve
 
 
 def _jd(d) -> dict:
@@ -1381,7 +1435,8 @@ def _sc_model_summary(m) -> dict:
 
 
 def gen_self_collision() -> dict:
-    """Per robot (ubp, upperbody_sim, g1_upperbody): model summary, FK,
+    """Per robot (ubp, upperbody_sim, g1_upperbody, booster_t1_upperbody,
+    apollo_upperbody): model summary, FK,
     pair clearances (both broad phases), pair_state at the gate's near_m,
     group / labelled clearance, gate_check on random steps (both tolerances,
     missing joints, a non-finite pose), push_arm_clear / track_arm_clear cases
@@ -1404,11 +1459,11 @@ def gen_self_collision() -> dict:
         path = f"models/collision/{robot}.json"
         m = CollisionModel.load(ROOT / path)
         check_model_source(m)  # golden data only from a model matching its source
-        big = robot == "g1_upperbody"
+        big = robot in _SC_BIG
         rng = np.random.default_rng(100 + ri)
         lim = _sc_limits(m)
         nc, npairs = len(m.cap_r), len(m.pair_i)
-        cap_stride = 7 if big else 1
+        cap_stride = _SC_CAP_STRIDE.get(robot, 1)
 
         # FK + capsule endpoints.
         poses = [{}, {j: float(rng.uniform(-1.2, 1.2)) for j in m.joints},
@@ -1436,7 +1491,7 @@ def gen_self_collision() -> dict:
         for pose in (poses[1], deep_pose):
             f = m.fk(pose)
             c, ci, cj = m.pair_clearance(f)
-            stride = {"ubp": 1, "upperbody_sim": 2, "g1_upperbody": 61}[robot]
+            stride = _SC_PAIR_STRIDE[robot]
             deepest = [int(k) for k in np.argsort(c / m.pair_r, kind="stable")[:24]]
             sel = sorted({k for k in range(npairs) if k % stride == 0} | set(deepest))
             near = [k for k in sel if c[k] < BROAD_PHASE_M][:30]
@@ -1459,7 +1514,9 @@ def gen_self_collision() -> dict:
         # gate_check on random steps (test_gate_check_equals_the_reference_on_random_steps).
         gate = []
         n_held = 0
-        for t in range(8 if big else 24):
+        # booster_t1_upperbody: its arms rarely reach the body from these random steps (1 hold
+        # in the first 8), so more steps for the n_held >= 3 below.
+        for t in range({"booster_t1_upperbody": 40}.get(robot, 8 if big else 24)):
             prev = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
             scale = (0.02, 0.15, 0.6)[t % 3]
             moving = [j for j in m.joints if t % 4 == 0 or joint_group(j) == ("right", "left")[t % 2]]
@@ -1488,9 +1545,32 @@ def gen_self_collision() -> dict:
         def info(i) -> list:
             return [_enc(i.clearance_in), _enc(i.clearance_out), i.evaluations, bool(i.changed)]
 
+        # Stability filter (_SC_STABLE_ONLY robots; see _sc_stable). Without it every candidate
+        # is accepted at its first draw, exactly as before.
+        stable = robot in _SC_STABLE_ONLY
+        draws = _SC_STAB_MAX_DRAWS if stable else 1
+        stab = {"push": [0, 0], "track": [0, 0], "avoid_arms": [0, 0]}  # [accepted, rejected]
+        stab_seed = [9000 + ri * 100000]
+
+        def accept(kind: str, call, inputs: list, stable=stable, stab=stab,  # noqa: ANN001
+                   stab_seed=stab_seed) -> bool:
+            if not stable:
+                return True
+            stab_seed[0] += 1
+            ok = _sc_stable(call, inputs, stab_seed[0])
+            stab[kind][0 if ok else 1] += 1
+            return ok
+
+        def arm_call(fn, *a, **kw):  # noqa: ANN001, ANN202
+            def call(*inp):  # noqa: ANN002, ANN202
+                q, i = fn(*inp, *a, **kw)
+                return [q[x] for x in sorted(q)] + [i.clearance_in, i.clearance_out], (sorted(q), i.changed)
+            return call
+
         push, track = [], []
         k = 0
-        while len(push) < (4 if big else 8):
+        n_draw = 0
+        while len(push) < (4 if big else 8) and n_draw < draws:
             pose = {j: float(rng.uniform(-1.6, 1.6)) for j in m.joints}
             side = ("right", "left")[k % 2]
             k += 1
@@ -1498,28 +1578,41 @@ def gen_self_collision() -> dict:
                 continue
             ci_ = len(push) % 2
             q, i = push_arm_clear(m, pose, side, cfgs[ci_], lim)
+            if not accept("push", arm_call(lambda p_, s_=side, c_=ci_, m_=m, cf_=cfgs, l_=lim:
+                                           push_arm_clear(m_, p_, s_, cf_[c_], l_)), [pose]):
+                n_draw += 1
+                continue
+            n_draw = 0
             push.append({"pose": _jd(pose), "side": side, "cfg": ci_, "q": _jd(q), "info": info(i)})
         for t in range(6 if big else 14):
-            side = ("right", "left")[t % 2]
-            p = side[0]
-            pose = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
-            prev_d = {j: v + float(rng.normal(0.0, 0.35)) if j.startswith(p + "_") else v
-                      for j, v in pose.items()}
-            if t % 7 == 6:
-                prev_d = None  # no previous command
-            other = []
-            if t % 3 == 1:  # extra instances of the other arm (avoid_arms' path)
-                o = "l" if p == "r" else "r"
-                other = [{j: v + float(rng.normal(0.0, 0.2)) for j, v in pose.items() if j.startswith(o + "_")}
-                         for _ in range(2)]
-            report = t % 4 != 3
-            ci_ = t % 2 if t % 5 == 4 else 0
-            q, i = track_arm_clear(m, pose, side, prev_d, cfgs[ci_], lim, tuple(other), report=report)
-            track.append({"pose": _jd(pose), "side": side, "prev": None if prev_d is None else _jd(prev_d),
-                          "other": [_jd(o) for o in other], "report": report, "cfg": ci_,
-                          "q": _jd(q), "info": info(i)})
+            for _draw in range(draws):
+                side = ("right", "left")[t % 2]
+                p = side[0]
+                pose = {j: float(rng.uniform(-1.4, 1.4)) for j in m.joints}
+                prev_d = {j: v + float(rng.normal(0.0, 0.35)) if j.startswith(p + "_") else v
+                          for j, v in pose.items()}
+                if t % 7 == 6:
+                    prev_d = None  # no previous command
+                other = []
+                if t % 3 == 1:  # extra instances of the other arm (avoid_arms' path)
+                    o = "l" if p == "r" else "r"
+                    other = [{j: v + float(rng.normal(0.0, 0.2)) for j, v in pose.items() if j.startswith(o + "_")}
+                             for _ in range(2)]
+                report = t % 4 != 3
+                ci_ = t % 2 if t % 5 == 4 else 0
+                q, i = track_arm_clear(m, pose, side, prev_d, cfgs[ci_], lim, tuple(other), report=report)
+                if accept("track", arm_call(lambda p_, pr_, o_, s_=side, c_=ci_, r_=report, m_=m, cf_=cfgs,
+                                            l_=lim: track_arm_clear(m_, p_, s_, pr_, cf_[c_], l_, o_, report=r_)),
+                          [pose, prev_d, tuple(other)]):
+                    track.append({"pose": _jd(pose), "side": side,
+                                  "prev": None if prev_d is None else _jd(prev_d),
+                                  "other": [_jd(o) for o in other], "report": report, "cfg": ci_,
+                                  "q": _jd(q), "info": info(i)})
+                    break
 
-        # avoid_arms sequences: mean-reverting walks of both arms' targets.
+        # avoid_arms sequences: mean-reverting walks of both arms' targets. With the stability
+        # filter a rejected frame is redrawn from the same walk state; a frame with no stable
+        # draw ends its sequence (later frames depend on it).
         seqs = []
         for si_ in range(2):
             base = {j: 0.0 for j in m.joints}
@@ -1530,18 +1623,34 @@ def gen_self_collision() -> dict:
             prev_d: dict = {}
             frames = []
             for t in range(12 if big else 30):
-                for j in m.joints:
-                    if j.endswith(SC_IK):
-                        tgt[j] = float(np.clip(base[j] + 0.85 * (tgt[j] - base[j]) + rng.normal(0.0, 0.3), *lim[j]))
-                targets = dict(tgt)
-                if t % 9 == 8:  # left arm absent this frame: only the right arm is avoided
-                    for j in SC_IK:
-                        targets.pop(f"l_{j}")
-                if t == 5:
-                    targets["torso_yaw"] = 0.0  # a joint outside the model passes through
-                out, stalled = avoid_arms(m, targets, prev_d, cfgs[si_ % 2 if t % 6 else 0], lim)
+                tgt0 = dict(tgt)
+                ok = False
+                for _draw in range(draws):
+                    tgt = dict(tgt0)
+                    for j in m.joints:
+                        if j.endswith(SC_IK):
+                            tgt[j] = float(np.clip(base[j] + 0.85 * (tgt[j] - base[j]) + rng.normal(0.0, 0.3),
+                                                   *lim[j]))
+                    targets = dict(tgt)
+                    if t % 9 == 8:  # left arm absent this frame: only the right arm is avoided
+                        for j in SC_IK:
+                            targets.pop(f"l_{j}")
+                    if t == 5:
+                        targets["torso_yaw"] = 0.0  # a joint outside the model passes through
+                    c_ = si_ % 2 if t % 6 else 0
+                    out, stalled = avoid_arms(m, targets, prev_d, cfgs[c_], lim)
+
+                    def call(tg, pv, c_=c_, m_=m, cf_=cfgs, l_=lim):  # noqa: ANN001, ANN202
+                        o_, s_ = avoid_arms(m_, tg, pv, cf_[c_], l_)
+                        return [o_[x] for x in sorted(o_)], (sorted(o_), sorted(s_.items()))
+
+                    if accept("avoid_arms", call, [targets, prev_d]):
+                        ok = True
+                        break
+                if not ok:
+                    break
                 frames.append({"targets": _jd(targets), "prev": _jd(prev_d),
-                               "cfg": si_ % 2 if t % 6 else 0, "out": _jd(out), "stalled": dict(stalled)})
+                               "cfg": c_, "out": _jd(out), "stalled": dict(stalled)})
                 prev_d = {**prev_d, **out}
             seqs.append(frames)
         bad = {**base, "r_elbow": float("nan")}
@@ -1555,6 +1664,17 @@ def gen_self_collision() -> dict:
                            "max_step_rad": c.max_step_rad} for c in cfgs],
             "push": push, "track": track, "avoid_arms": seqs,
         }
+        if stable:
+            # < 3 stable cases: the function is left out for this robot (fallback; the
+            # avoid_arms NaN-target case is kept, it needs no conditioning).
+            n_walk = sum(len(s) for s in seqs[:-1])
+            dropped = [f for f, n in (("push", len(push)), ("track", len(track)), ("avoid_arms", n_walk)) if n < 3]
+            for f in dropped:
+                robots[robot][f] = seqs[-1:] if f == "avoid_arms" else []
+            robots[robot]["stability"] = {
+                "eps": _SC_STAB_EPS, "tol": _SC_STAB_TOL, "repeats": _SC_STAB_REPEATS,
+                "max_draws": _SC_STAB_MAX_DRAWS, "dropped": dropped,
+                **{f: {"accepted": a, "rejected": r_} for f, (a, r_) in stab.items()}}
     return {"robots": robots, "safety": _gen_sc_safety()}
 
 

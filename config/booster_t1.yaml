@@ -1,0 +1,120 @@
+# Booster Robotics T1 SIMULATION profile for the numerical IK (Mode N, --ik numeric / run_eval --mode numik).
+# 실행: `--config .\config\booster_t1.yaml`. 모델: models/booster_t1/booster_t1_upperbody.xml
+# (mujoco_menagerie booster_t1 파생, 고정 베이스 상체 — models/booster_t1/README.md,
+# tools/models/make_booster_t1_upperbody.py).
+#
+# g1.yaml / apollo.yaml / talos.yaml 과 같은 구조: ubp.yaml 과 같은 파일들을 include 하고 로봇 모델/
+# 관절 한계/퍼블리셔/safe_pose 만 덮어쓴다. 하드웨어 경로는 그대로: dynamixel/udp 퍼블리셔는
+# HARDWARE_ROBOT_MODEL("ubp") 로 고정이라 이 프로필(robot.model_path = booster_t1_upperbody)과 짝지으면
+# 시작 거부(core/teleop_step.py check_publisher_model). pybullet 퍼블리셔(ubp.urdf)도 같은 이유로
+# 거부. 사용 가능한 퍼블리셔: mock, mujoco(아래 booster_t1_upperbody.xml).
+# Mode A(해석 IK)는 T1 용 운동학 표가 없다. G1/Apollo/TALOS 와 같이 retarget.robot.kinematics 를
+# upperbody_sim 으로 두어, 이 프로필의 Mode A 가 하드웨어(ubp)·mujoco(booster_t1_upperbody)
+# 퍼블리셔와 짝지어지면 가드가 거부하게 한다. mock 에서는 upperbody_sim 해석 IK 가 돌지만 아무것도 구동 안 함.
+#
+# 팔 구조: T1 은 팔당 관절 4개, 영점 자세에서 팔이 옆(±y)으로 뻗은 T 자세다. T1 이름
+# Shoulder_Pitch(축 y) → Shoulder_Roll(축 x) → Elbow_Pitch(축 y = 영점에서 상완 방향, 즉 상완 비틀림)
+# → Elbow_Yaw(축 z, 팔꿈치 굽힘). 정규 이름: Shoulder_Pitch → shoulder_pitch, Shoulder_Roll →
+# shoulder_roll, Elbow_Pitch → shoulder_yaw(상완 비틀림), Elbow_Yaw → elbow. 축·순서는 T1 그대로
+# (make_booster_t1_upperbody.py). 손목 관절은 없다(손은 전완 링크에 고정).
+include:
+  - tracker.yaml
+  - retarget.yaml
+  - robot.yaml
+  - filter.yaml
+  - joint_limit.yaml
+  - publisher.yaml
+  - safety.yaml
+  - runtime.yaml
+  - self_collision.yaml
+
+retarget:
+  robot:
+    kinematics: upperbody_sim
+
+robot:
+  model_path: ./models/booster_t1/booster_t1_upperbody.xml
+  # 운영자 torso 프레임 T(+x right, +y up, +z fwd; core/aligner.py: 왼손 좌표계 라벨) →
+  # T1 world(+x 전방, +y 왼쪽, +z 위, 오른손 좌표계): (x,y,z)_T1 = (z_T, -x_T, y_T), G1/Apollo/TALOS 와 같음.
+  # 근거(이 세션에서 MuJoCo 로 측정): 왼팔(Left_*, AL*) 어깨점 y = +0.1533 m, 오른팔 y = -0.1533 m;
+  # 정규 elbow + (굽힘)가 손끝을 +x 로 보냄(elbow 1.5 rad: 전완 방향 x = +0.9975, 양팔);
+  # 머리(H2) 원점 z = 1.00485 m 로 어깨(0.919 m) 위. 따라서 전방 = +x, 왼쪽 = +y, 위 = +z.
+  # det = -1 은 T 가 왼손 좌표계라서이며 물리적으로는 항등(미러 아님): 운영자 오른팔 → T1 오른팔.
+  operator_to_robot_R: [[0, 0, 1], [-1, 0, 0], [0, 1, 0]]
+  # IK 전용 어깨 roll 좁힘(팔을 내리는 쪽만; 필터 한계·안전 자세는 그대로): 오른팔 roll <= 1.2,
+  # 왼팔 roll >= -1.2. 부호(이 세션에서 MuJoCo 로 측정): 오른팔 +roll, 왼팔 -roll 이 T 자세에서 팔을
+  # 내린다(roll ±1.2 에서 상완이 수평 아래 68.75°). 이유: T1 의 정면 뻗기 해는 roll ±1.566(상완이
+  # 몸통 옆에 붙음)인데 몸통 캡슐에서 -0.5 mm 라, 회피가 켜지면 팔을 내렸다가 앞으로 뻗는 동작이
+  # roll 1.2 / pitch 0 근처에서 멈춘다(끝에서 상완 방향 오차 85.94°, 간격 +15.3 mm). 이 좁힘으로 같은
+  # 동작이 멈추지 않는다(측정값: models/booster_t1/README.md "Avoidance and the Mode N start",
+  # tests/test_booster_t1_profile.py). 반대쪽 경계는 joint_limit.yaml 값(-3.14 / 3.14) 그대로.
+  # load_config 가 soft limit(mechanical_limits x joint_limits_factor)과 교집합.
+  joint_limits:
+    r_shoulder_roll: [-3.14, 1.2]
+    l_shoulder_roll: [-1.2, 3.14]
+  arms:
+    right:
+      # base→tip(T1 운동학 순서 Shoulder_Pitch, Shoulder_Roll, Elbow_Pitch, Elbow_Yaw).
+      # numik 은 마지막 관절을 elbow 로 쓴다.
+      joints: [r_shoulder_pitch_joint, r_shoulder_roll_joint, r_shoulder_yaw_joint, r_elbow_joint]
+      # AR2 원점 = shoulder_pitch 축과 shoulder_roll 축의 교점(거리 0). 상완 비틀림(shoulder_yaw) 축은
+      # 이 점에서 0.00025 m 떨어져 지나고(어깨 3축이 정확히 한 점에서 만나지는 않음), 영점에서
+      # shoulder_pitch 축과 평행(각도 0°)이다 — T 자세 영점이 pitch/yaw 특이 자세.
+      # 팔꿈치점은 비틀림 축 위라 |elbow - shoulder| 0.2076 m 는 무작위 500 자세에서 변동 3.1e-16 m,
+      # 어깨점은 움직이지 않음(변동 0). (AR1 원점을 쓰면 같은 길이가 0.2057~0.2546 m 로 변함.)
+      shoulder_body: AR2
+      elbow_body: right_hand_link            # 원점 = elbow 축과 비틀림 축의 교점
+      # T1 에는 손목이 없다: 생성기가 전완/손 링크(right_hand_link)의 축 위, 손 메쉬 끝(|y| 0.24646 m)에
+      # 관절·형상·질량 없는 표지 body right_hand_tip 을 추가했다. |tip - elbow| 0.24646 m, 변동 3.3e-16 m.
+      wrist_body: right_hand_tip
+    left:
+      joints: [l_shoulder_pitch_joint, l_shoulder_roll_joint, l_shoulder_yaw_joint, l_elbow_joint]
+      shoulder_body: AL2
+      elbow_body: left_hand_link
+      wrist_body: left_hand_tip
+
+# T1 기계 한계 = models/booster_t1/booster_t1_upperbody.xml jnt_range (menagerie t1.xml 값; 소수 2자리라
+# 반올림 없이 그대로). 왼쪽 elbow 는 정규 규약(0 = 편 팔, + = 굽힘)으로 재매개화: elbow = -q_T1,
+# Left_Elbow_Yaw [-2.44, 0] → [0, 2.44]. 오른쪽 Right_Elbow_Yaw [0, 2.44] 는 그대로(+q 가 굽힘).
+# 0 에서 상완-전완 0.069°(상완 축 기준 0.00025 m 오프셋).
+# IK 전용 좁힘(joint_limit.yaml robot.joint_limits: shoulder_yaw ±1.57, elbow 0~, pitch ±3.14)은
+# 그대로 상속되고 load_config 가 soft limit(x joint_limits_factor)와 교집합.
+# wrist_yaw / wrist_pitch / neck_yaw / head_pitch: T1 생성 모델에 해당 관절이 없다(손목은 원래 없음,
+# 머리 관절은 제거 = 0 고정). Mode N 은 이 넷을 명령하지 않으며(_numik_frame 은 팔 4관절만 냄),
+# build_filter(REQUIRED_LIMIT_JOINTS)가 항목을 요구하므로 joint_limit.yaml 값을 그대로 상속한다
+# (mujoco 퍼블리셔는 액추에이터 없는 관절을 무시). G1/Apollo/TALOS 의 neck/head 처리와 같음.
+filter:
+  mechanical_limits:
+    r_shoulder_pitch: [-3.31, 1.22]
+    r_shoulder_roll:  [-1.57, 1.74]
+    r_shoulder_yaw:   [-2.27, 2.27]
+    r_elbow:          [0.0, 2.44]
+    l_shoulder_pitch: [-3.31, 1.22]
+    l_shoulder_roll:  [-1.74, 1.57]
+    l_shoulder_yaw:   [-2.27, 2.27]
+    l_elbow:          [0.0, 2.44]
+
+publisher:
+  type: mujoco
+  mujoco:
+    model_path: ./models/booster_t1/booster_t1_upperbody.xml
+
+# safe_pose 팔 = menagerie t1.xml `home` keyframe 의 팔 자세(Shoulder_Pitch 0 → pitch, Shoulder_Roll
+# l -1.4 / r +1.4 → roll(팔을 아래로 내림), Elbow_Pitch 0 → yaw, Elbow_Yaw l -0.4 / r +0.4 → 정규 elbow 0.4)
+# 에서 roll 만 바꿈: ±1.4 → ±1.1 (upstream `home` 과 다름, 시뮬 전용 프로필의 선택). 이유: `home` 에서
+# 상완(AR3/AL3) 메쉬가 몸통(Trunk) 메쉬에서 13.9 mm — 회피 margin 15 mm 를 캡슐 모델로는 만족 불가.
+# 캡슐(models/collision/booster_t1_upperbody.json) 최악 간격(측정): roll ±1.4 +2.5 mm, ±1.3 +9.1,
+# ±1.2 +15.7, ±1.1 +22.4 mm → ≥ ~18 mm 인 가장 작은 변경 = ±1.1. 기계 한계(위 mechanical_limits)와
+# soft limit 안. 근거: models/booster_t1/README.md "Self-collision model".
+# keyframe 의 머리/허리 값은 0(생성 모델에서도 0 고정). safety.yaml 의 값은 UBP 용이라 덮어씀.
+# wrist_yaw/wrist_pitch/neck/head/torso_yaw 는 상속(0; T1 모델에 관절 없음).
+safety:
+  safe_pose:
+    r_shoulder_pitch: 0.0
+    r_shoulder_roll: 1.1
+    r_shoulder_yaw: 0.0
+    r_elbow: 0.4
+    l_shoulder_pitch: 0.0
+    l_shoulder_roll: -1.1
+    l_shoulder_yaw: 0.0
+    l_elbow: 0.4

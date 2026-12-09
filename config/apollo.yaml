@@ -1,0 +1,104 @@
+# Apptronik Apollo SIMULATION profile for the numerical IK (Mode N, --ik numeric / run_eval --mode numik).
+# 실행: `--config .\config\apollo.yaml`. 모델: models/apollo/apollo_upperbody.xml (mujoco_menagerie
+# apptronik_apollo 파생, 고정 베이스 상체 — models/apollo/README.md, tools/models/make_apollo_upperbody.py).
+#
+# g1.yaml 과 같은 구조: ubp.yaml 과 같은 파일들을 include 하고 로봇 모델/관절 한계/퍼블리셔/safe_pose 만
+# 덮어쓴다. 하드웨어 경로는 그대로: dynamixel/udp 퍼블리셔는 HARDWARE_ROBOT_MODEL("ubp") 로 고정이라
+# 이 프로필(robot.model_path = apollo_upperbody)과 짝지으면 시작 거부(core/teleop_step.py
+# check_publisher_model). pybullet 퍼블리셔(ubp.urdf)도 같은 이유로 거부. 사용 가능한
+# 퍼블리셔: mock, mujoco(아래 apollo_upperbody.xml).
+# Mode A(해석 IK)는 Apollo 용 운동학 표가 없다. G1 과 같이 retarget.robot.kinematics 를
+# upperbody_sim 으로 두어, 이 프로필의 Mode A 가 하드웨어(ubp)·mujoco(apollo_upperbody) 퍼블리셔와
+# 짝지어지면 가드가 거부하게 한다. mock 에서는 upperbody_sim 해석 IK 가 돌지만 아무것도 구동 안 함.
+#
+# 팔 구조가 G1 과 다르다(일반화 확인용으로 그대로 둠): 어깨 순서 roll(aa, 축 x) → yaw(ie, 축 z) →
+# pitch(fe, 축 = z 축 둘레로 15° 기운 y), G1 은 pitch → roll → yaw. 이름만 정규 이름으로 바꿨고
+# 축·순서는 Apollo 그대로(make_apollo_upperbody.py). 어깨 yaw 범위가 ±0.471 rad(±27°)로 좁다.
+include:
+  - tracker.yaml
+  - retarget.yaml
+  - robot.yaml
+  - filter.yaml
+  - joint_limit.yaml
+  - publisher.yaml
+  - safety.yaml
+  - runtime.yaml
+  - self_collision.yaml
+
+retarget:
+  robot:
+    kinematics: upperbody_sim
+
+robot:
+  model_path: ./models/apollo/apollo_upperbody.xml
+  # 운영자 torso 프레임 T(+x right, +y up, +z fwd; core/aligner.py: 왼손 좌표계 라벨) →
+  # Apollo world(+x 전방, +y 왼쪽, +z 위, 오른손 좌표계): (x,y,z)_A = (z_T, -x_T, y_T), G1 과 같음.
+  # 근거(이 세션에서 MuJoCo 로 측정): 왼팔(l_*) 어깨 중심 y = +0.2 m, 오른팔 y = -0.2 m;
+  # 정규 elbow + (굽힘)가 손목을 +x 로 보냄(elbow 1.5 rad: 전완 방향 x = +0.96); 전면 카메라
+  # (torso_oak_d_pro_w_front) 가 +x 쪽. 따라서 전방 = +x, 왼쪽 = +y, 위 = +z.
+  # det = -1 은 T 가 왼손 좌표계라서이며 물리적으로는 항등(미러 아님): 운영자 오른팔 → Apollo 오른팔.
+  operator_to_robot_R: [[0, 0, 1], [-1, 0, 0], [0, 1, 0]]
+  arms:
+    right:
+      # base→tip(Apollo 운동학 순서). numik 은 마지막 관절을 elbow 로 쓴다(core/robot_model.py).
+      joints: [r_shoulder_roll_joint, r_shoulder_yaw_joint, r_shoulder_pitch_joint, r_elbow_joint]
+      # shoulder_aa_link 원점 = 어깨 3축 교점(축 간 거리 <= 4.4e-8 m, 무작위 200 자세):
+      # |elbow - shoulder| 0.318575 m, 무작위 500 자세에서 변동 6.5e-8 m.
+      shoulder_body: r_shoulder_aa_link
+      elbow_body: r_elbow_fe_link            # 원점 = elbow 축 위
+      # wrist_pitch_link 원점 = 손목 yaw/pitch 축 교점: |wrist - elbow| 0.264244 m, 변동 5e-16 m
+      # (전완 비틀림 wrist_yaw 가 0 일 때. 손목 중심이 비틀림 축에서 25 mm 떨어져 있어 비틀림
+      # 전 범위에서는 0.2605~0.2680 m; Mode N 은 손목을 명령하지 않음).
+      wrist_body: r_wrist_pitch_link
+    left:
+      joints: [l_shoulder_roll_joint, l_shoulder_yaw_joint, l_shoulder_pitch_joint, l_elbow_joint]
+      shoulder_body: l_shoulder_aa_link
+      elbow_body: l_elbow_fe_link
+      wrist_body: l_wrist_pitch_link
+
+# Apollo 기계 한계 = models/apollo/apollo_upperbody.xml jnt_range (menagerie apptronik_apollo.xml 값
+# 그대로, 넓히지 않음). elbow 는 정규 규약(0 = 편 팔, + = 굽힘)으로 재매개화: elbow = -q_apollo,
+# Apollo [-2.61799, 0.174533] → [-0.174533, 2.61799] (0 에서 상완-전완 13.3° 과신전 — Apollo 링크
+# 오프셋). wrist_yaw = Apollo wrist_roll(전완 비틀림 축). Apollo wrist_yaw 는 제거(0 고정).
+# IK 전용 좁힘(joint_limit.yaml robot.joint_limits: shoulder_yaw ±1.57, elbow 0~)은 그대로
+# 상속되고 load_config 가 soft limit(x joint_limits_factor)와 교집합.
+# neck_yaw / head_pitch: 생성 모델에서 목 관절은 제거(0 고정). Mode N 은 이 둘을 명령하지 않으며,
+# build_filter(REQUIRED_LIMIT_JOINTS)가 항목을 요구하므로 joint_limit.yaml 값을 그대로 상속한다
+# (mujoco 퍼블리셔는 액추에이터 없는 관절을 무시).
+filter:
+  mechanical_limits:
+    r_shoulder_pitch: [-2.18166, 0.610865]
+    r_shoulder_roll:  [-1.6057, 0.122173]
+    r_shoulder_yaw:   [-0.471239, 0.471239]
+    r_elbow:          [-0.174533, 2.61799]
+    r_wrist_yaw:      [-1.65806, 1.65806]
+    r_wrist_pitch:    [-1.588, 0.75]
+    l_shoulder_pitch: [-2.18166, 0.610865]
+    l_shoulder_roll:  [-0.122173, 1.6057]
+    l_shoulder_yaw:   [-0.471239, 0.471239]
+    l_elbow:          [-0.174533, 2.61799]
+    l_wrist_yaw:      [-1.65806, 1.65806]
+    l_wrist_pitch:    [-0.75, 1.588]
+
+publisher:
+  type: mujoco
+  mujoco:
+    model_path: ./models/apollo/apollo_upperbody.xml
+
+# safe_pose 팔 = menagerie apptronik_apollo.xml `stand` keyframe 의 팔 자세(shoulder aa ±0.2 →
+# roll l +0.2 / r -0.2, ie 0 → yaw 0, fe 0.1 → pitch 0.1, elbow_fe -0.4 → 정규 0.4, 손목 0).
+# safety.yaml 의 값은 UBP 용이라 덮어씀. neck/head/torso_yaw 는 상속(0).
+safety:
+  safe_pose:
+    r_shoulder_pitch: 0.1
+    r_shoulder_roll: -0.2
+    r_shoulder_yaw: 0.0
+    r_elbow: 0.4
+    r_wrist_yaw: 0.0
+    r_wrist_pitch: 0.0
+    l_shoulder_pitch: 0.1
+    l_shoulder_roll: 0.2
+    l_shoulder_yaw: 0.0
+    l_elbow: 0.4
+    l_wrist_yaw: 0.0
+    l_wrist_pitch: 0.0

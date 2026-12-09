@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import math
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -41,7 +42,9 @@ from core.types import JointCommand
 ROOT = Path(__file__).resolve().parents[1]
 CYCLE = 1.0 / 30.0
 ROBOTS = {"ubp": "models/ubp.xml", "upperbody_sim": "models/upperbody_sim.xml",
-          "g1_upperbody": "models/g1/g1_upperbody.xml"}
+          "g1_upperbody": "models/g1/g1_upperbody.xml",
+          "apollo_upperbody": "models/apollo/apollo_upperbody.xml",
+          "booster_t1_upperbody": "models/booster_t1/booster_t1_upperbody.xml"}
 
 
 def _model(robot: str) -> CollisionModel:
@@ -110,22 +113,161 @@ def test_numpy_fk_equals_mujoco(robot: str) -> None:
             np.testing.assert_allclose(f.R[i], d.xmat[bid].reshape(3, 3), atol=1e-9, rtol=0)
 
 
-def test_exported_models_are_current_and_cover_their_geometry() -> None:
+# Robots whose export is too slow for the default run (apollo_upperbody: ~24 min, ~1.2 GB
+# working set; booster_t1_upperbody: ~102 s). Their full re-fit check runs only with FULL_EXPORT_CHECK_ENV=1.
+EXPENSIVE_EXPORTS = {"apollo_upperbody", "booster_t1_upperbody"}
+FULL_EXPORT_CHECK_ENV = "ITU_FULL_EXPORT_CHECK"
+
+
+_VERTEX_CACHE: dict[str, list[tuple[str, str, str, np.ndarray]]] = {}
+
+
+def _modelled_vertices(ex: Any, robot: str) -> list[tuple[str, str, str, np.ndarray]]:
+    """(body, label, mesh, body-frame vertices outside a crop_ball) of every modelled mesh.
+    Kept for the last robot only, so the tests using it load a model (Apollo: ~0.7 GB
+    working set while loading) once, not once each."""
+    if robot not in _VERTEX_CACHE:
+        _VERTEX_CACHE.clear()
+        _VERTEX_CACHE[robot] = _load_modelled_vertices(ex, robot)
+    return _VERTEX_CACHE[robot]
+
+
+def _load_modelled_vertices(ex: Any, robot: str) -> list[tuple[str, str, str, np.ndarray]]:
+    import mujoco  # noqa: PLC0415
+
+    spec = ex.SPECS[robot]
+    cache = mujoco.mj_getCache()  # as export(): no compiler cache (memory)
+    capacity = mujoco.mj_getCacheCapacity(cache)
+    mujoco.mj_setCacheCapacity(cache, 0)
+    try:
+        m = mujoco.MjModel.from_xml_path(str(ROOT / spec.model))
+    finally:
+        mujoco.mj_setCacheCapacity(cache, capacity)
+    d0 = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d0)
+    name = lambda t, i: mujoco.mj_id2name(m, t, i)  # noqa: E731
+    B, G, M = mujoco.mjtObj.mjOBJ_BODY, mujoco.mjtObj.mjOBJ_GEOM, mujoco.mjtObj.mjOBJ_MESH
+    labels = ex._label_map(spec)
+    out = []
+    for g in range(m.ngeom):
+        b = int(m.geom_bodyid[g])
+        body = name(B, b)
+        mesh = name(M, int(m.geom_dataid[g])) if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH else None
+        if (mesh is not None and int(m.geom_group[g]) != 3 and mesh not in spec.extra_meshes) or \
+                m.geom_type[g] == mujoco.mjtGeom.mjGEOM_PLANE:
+            continue
+        lab = next((labels[k] for k in (f"{body}/{name(G, g)}", f"{body}/{mesh}", body) if k in labels), None)
+        if lab is None:
+            continue
+        assert mesh is not None and spec.mesh_fit == "solid", (robot, body, "only solid mesh fits are checked here")
+        i = int(m.geom_dataid[g])
+        v = np.array(m.mesh_vert[m.mesh_vertadr[i]:m.mesh_vertadr[i] + m.mesh_vertnum[i]], dtype=np.float64)
+        R = np.zeros(9)
+        mujoco.mju_quat2Mat(R, m.geom_quat[g])
+        P = v @ R.reshape(3, 3).T + np.array(m.geom_pos[g], dtype=np.float64)
+        crop = ex._crop_ball(spec, body, lab)
+        if crop is not None:
+            cb = mujoco.mj_name2id(m, B, crop[0])
+            centre = d0.xmat[b].reshape(3, 3).T @ (d0.xpos[cb] - d0.xpos[b])
+            P = P[np.linalg.norm(P - centre, axis=1) > crop[1]]
+        out.append((body, lab, mesh, P))
+    return out
+
+
+def _vertex_coverage_check(ex: Any, robot: str, data: dict[str, Any]) -> None:
+    """Every vertex of every modelled mesh (outside a crop_ball) lies in a stored capsule of
+    its body / label, exactly (1e-9 m, as the exporter): the vertices are a subset of the
+    exporter's own fit samples. And the stored capsules are on exactly the modelled
+    (body, label) pairs."""
+    caps: dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray, float]]] = {}
+    for c in data["capsules"]:
+        caps.setdefault((c["body"], c["group"]), []).append((np.array(c["a"]), np.array(c["b"]), c["radius"]))
+    seen = set()
+    for body, lab, mesh, P in _modelled_vertices(ex, robot):
+        gap = np.full(len(P), np.inf)
+        for a, bb, r in caps[(body, lab)]:
+            np.minimum(gap, ex._seg_dist(P, a, bb) - r, out=gap)
+        assert np.all(gap <= 1e-9), (robot, body, lab, mesh, float(gap.max()))
+        seen.add((body, lab))
+    assert seen == set(caps), (robot, set(caps) ^ seen)
+
+
+@pytest.mark.parametrize("robot", sorted(ROBOTS))
+def test_exported_models_are_current_and_cover_their_geometry(robot: str) -> None:
+    """The committed JSON is current for the current model file and exporter Spec, and every
+    fitted body reports coverage 1.0.
+
+    Default run, every robot: the JSON's model sha256 (line endings normalised) equals the
+    model file's, and every fit coverage is 1.0. Then:
+
+    * robots not in EXPENSIVE_EXPORTS (ubp, upperbody_sim, g1_upperbody): full re-fit,
+      ``export_collision_model.py --robot <r> --check`` reproduces the JSON (1e-9).
+    * EXPENSIVE_EXPORTS (apollo_upperbody, export ~24 min; booster_t1_upperbody, export
+      ~102 s): NO re-fit for either in a default run. Instead the JSON's
+      fit parameters (``source``: cells, split depths, voxel, crop_ball, region_fit) and arm
+      entries (elbow / wrist body, self_pairs) equal the current Spec, the capsules sit on
+      exactly the modelled (body, label) pairs, and every mesh vertex of every modelled mesh
+      (outside a crop_ball) lies in a stored capsule of its body / label (exact, 1e-9 m).
+      NOT verified by default for these robots: that the stored capsules are what the
+      current exporter code would fit (a change of the fitting functions, or of a Spec
+      field not recorded in ``source`` such as extra_meshes or labels, is not detected
+      unless it uncovers a vertex); coverage of the exporter's 2.5 mm surface grid and
+      interior solid samples (only the vertices, a subset of them, are checked: the grid
+      alone took 205 s for Apollo); the recorded fit statistics (volumes, point counts).
+      The body / joint tree is checked against MuJoCo by test_numpy_fk_equals_mujoco.
+      Set ITU_FULL_EXPORT_CHECK=1 to run the full re-fit for these robots as well
+      (Apollo: ~24 min, ~1.2 GB working set).
+    """
     pytest.importorskip("mujoco")  # the exporter reads the model files with it
     sys.path.insert(0, str(ROOT / "tools" / "models"))
     try:
         import export_collision_model as ex
     finally:
         sys.path.remove(str(ROOT / "tools" / "models"))
-    # Regenerating from the current model files reproduces the committed JSON
-    # (records the model's sha256: a model edit without re-export fails here).
-    assert ex.main(["--all", "--check"]) == 0
-    for robot in ROBOTS:
-        data = json.loads((ROOT / "models" / "collision" / f"{robot}.json").read_text(encoding="utf-8"))
-        assert data["source"]["sha256_lf"] == ex.file_sha256(ROOT / ROBOTS[robot])
-        for items in data["fit"].values():
-            for it in items:
-                assert it.get("coverage", 1.0) == 1.0, (robot, it)
+    assert sorted(ex.SPECS) == sorted(ROBOTS)  # every exported robot is checked here
+    data = json.loads((ROOT / "models" / "collision" / f"{robot}.json").read_text(encoding="utf-8"))
+    # Records the model's sha256: a model edit without re-export fails here.
+    assert data["source"]["sha256_lf"] == ex.file_sha256(ROOT / ROBOTS[robot])
+    for items in data["fit"].values():
+        for it in items:
+            assert it.get("coverage", 1.0) == 1.0, (robot, it)
+    if robot not in EXPENSIVE_EXPORTS or os.environ.get(FULL_EXPORT_CHECK_ENV) == "1":
+        # Regenerating from the current model file reproduces the committed JSON.
+        assert ex.main(["--robot", robot, "--check"]) == 0
+        return
+    spec = ex.SPECS[robot]
+    src = data["source"]
+    assert (src["model"], src["box_cell_m"], src["mesh_cell_m"], src["mesh_cell"], src["mesh_fit"],
+            src["mesh_voxel_m"], src["split_depth"]) == \
+        (spec.model, spec.box_cell_m, spec.mesh_cell_m, spec.mesh_cell or {}, spec.mesh_fit,
+         spec.mesh_voxel_m, spec.split_depth or {})
+    assert src.get("crop_ball", {}) == {k: [c, r] for k, (c, r) in (spec.crop_ball or {}).items()}
+    assert src.get("region_fit", {}) == {k: [list(c), r, cl, dp]
+                                         for k, (c, r, cl, dp) in (spec.region_fit or {}).items()}
+    for side in ex.SIDES:
+        arm = data["arms"][side]
+        assert (arm["elbow_body"], arm["wrist_body"]) == (ex._expand(spec.elbow_body, side),
+                                                          ex._expand(spec.wrist_body, side))
+        assert arm["self_pairs"] == [[ex._expand(a, side), ex._expand(b, side)] for a, b in spec.self_pairs]
+    _vertex_coverage_check(ex, robot, data)
+
+
+def test_cheap_export_check_fails_on_an_uncovered_vertex() -> None:
+    """The default-run check of EXPENSIVE_EXPORTS is not vacuous: in an in-memory copy of
+    apollo_upperbody.json with one body's capsules 5 mm thinner, mesh vertices lie outside
+    them and _vertex_coverage_check fails (the JSON file is not touched)."""
+    pytest.importorskip("mujoco")
+    sys.path.insert(0, str(ROOT / "tools" / "models"))
+    try:
+        import export_collision_model as ex
+    finally:
+        sys.path.remove(str(ROOT / "tools" / "models"))
+    data = json.loads((ROOT / "models" / "collision" / "apollo_upperbody.json").read_text(encoding="utf-8"))
+    for c in data["capsules"]:
+        if c["body"] == "r_wrist_yaw_link":
+            c["radius"] -= 0.005
+    with pytest.raises(AssertionError, match="r_wrist_yaw_link"):
+        _vertex_coverage_check(ex, "apollo_upperbody", data)
 
 
 def _box_mesh(lo: tuple[float, ...], hi: tuple[float, ...]) -> tuple[np.ndarray, np.ndarray]:
@@ -230,6 +372,9 @@ def test_same_arm_pairs_are_the_explicit_non_adjacent_list() -> None:
         "upperbody_sim": {("hand_link", "shoulder_yaw_link"), ("hand_link", "elbow_link")},
         "g1_upperbody": {("wrist_roll_link", "shoulder_yaw_link"), ("wrist_pitch_link", "shoulder_yaw_link"),
                          ("wrist_yaw_link", "shoulder_yaw_link"), ("wrist_yaw_link", "elbow_link")},
+        "apollo_upperbody": {("wrist_roll_link", "shoulder_fe_link"), ("wrist_yaw_link", "shoulder_fe_link"),
+                             ("wrist_pitch_link", "shoulder_fe_link"), ("wrist_pitch_link", "elbow_fe_link")},
+        "booster_t1_upperbody": set(),  # only adjacent same-arm bodies are modelled (Spec)
     }
     for robot, pairs in expected.items():
         m = _model(robot)
@@ -363,6 +508,9 @@ def test_track_passes_clear_targets_and_follows_from_the_previous_command(synth_
     assert track_arm_clear(m, raw, "right", prev, AVOID, limits)[0] == q
 
 
+SAMPLE_TRIES = 20000  # rejection-sampling bound per sample() call
+
+
 @pytest.mark.parametrize("robot", sorted(ROBOTS))
 def test_tracking_on_robot_models_keeps_the_margin_and_never_worsens(robot: str) -> None:
     """From a previous command with clearance >= margin, any raw target ends at
@@ -372,15 +520,18 @@ def test_tracking_on_robot_models_keeps_the_margin_and_never_worsens(robot: str)
     limits = {j: (-math.pi, math.pi) for j in m.joints}
     rng = np.random.default_rng(11)
 
-    def sample(ok: Any) -> dict[str, float]:
-        while True:
+    def sample(ok: Any, what: str) -> dict[str, float]:
+        # Bounded rejection sampling (same draws as before): a model whose right arm
+        # (almost) never satisfies the predicate fails here instead of looping forever.
+        for _ in range(SAMPLE_TRIES):
             pose = {j: float(rng.uniform(-1.6, 1.6)) for j in m.joints}
             if ok(m.group_clearance(pose)["right"]):
                 return pose
+        pytest.fail(f"{robot}: no pose with right-group clearance {what} in {SAMPLE_TRIES} draws")
 
     for _ in range(12):
-        prev = sample(lambda c: c >= AVOID.margin_m)
-        raw = {**prev, **{j: v for j, v in sample(lambda c: -0.05 < c < 0.0).items()
+        prev = sample(lambda c: c >= AVOID.margin_m, ">= margin")
+        raw = {**prev, **{j: v for j, v in sample(lambda c: -0.05 < c < 0.0, "in (-0.05, 0)").items()
                           if j in m.arms["right"].ik_joints}}
         c_raw = m.group_clearance(raw)["right"]
         q, info = track_arm_clear(m, raw, "right", prev, AVOID, limits)
@@ -633,7 +784,7 @@ def _shuffled(robot: str, seed: int) -> CollisionModel:
     return CollisionModel(data)
 
 
-@pytest.mark.parametrize("robot", ["ubp", "g1_upperbody"])
+@pytest.mark.parametrize("robot", ["ubp", "g1_upperbody", "apollo_upperbody", "booster_t1_upperbody"])
 def test_results_do_not_depend_on_the_capsule_order_in_the_json(robot: str) -> None:
     """Capsules are put in a canonical order at load: the same capsules in
     another JSON order give bitwise the same pairs, avoidance and gate."""
@@ -936,7 +1087,8 @@ def test_build_safety_config_requires_a_model_for_hardware() -> None:
 
 @pytest.mark.parametrize("name, kind", [
     ("ubp.yaml", "dynamixel"), ("bench_first_teleop.yaml", "dynamixel"), ("default.yaml", "dynamixel"),
-    ("loose_visibility.yaml", "dynamixel"), ("g1.yaml", "mujoco"),
+    ("loose_visibility.yaml", "dynamixel"), ("g1.yaml", "mujoco"), ("apollo.yaml", "mujoco"),
+    ("booster_t1.yaml", "mujoco"),
 ])
 def test_shipped_safe_poses_are_collision_free(name: str, kind: str) -> None:
     cfg = load_config(ROOT / "config" / name)

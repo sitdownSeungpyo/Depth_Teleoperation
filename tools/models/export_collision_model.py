@@ -45,7 +45,7 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -53,6 +53,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "models" / "collision"
 FORMAT = "itu-self-collision/1"
 SIDES = {"right": "r", "left": "l"}
+# Points per chunk of the solid-fit coverage check (memory bound only).
+COVERAGE_CHUNK = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,16 @@ class Spec:
     mesh_fit: str = "columns"
     mesh_voxel_m: float = 0.0025
     split_depth: dict[str, int] | None = None
+    # Solid fit only: "<body>/<label>" -> (centre body, radius m). Solid samples within
+    # the radius of the centre body's origin (taken in <body>'s frame at qpos0) are
+    # dropped before the fit, i.e. that part of the solid is NOT modelled (Apollo: the
+    # shoulder housing at the proximal end of the upper arm, see models/apollo/README.md).
+    crop_ball: dict[str, tuple[str, float]] | None = None
+    # Solid fit only: "<body>/<label>" -> (centre bodies, radius m, cell m, split depth).
+    # Solid samples within the radius of any centre body's origin (in <body>'s frame at
+    # qpos0) are fitted with that finer cell / split depth, the rest with the body's
+    # mesh_cell / split_depth (Apollo: the torso around the shoulder pockets).
+    region_fit: dict[str, tuple[tuple[str, ...], float, float, int]] | None = None
     # Same-arm body pairs checked against each other ("{p}" / "{side}" expanded
     # per arm). Every other same-arm pair is excluded: adjacent bodies overlap
     # around the joint between them in every pose (the capsules are inflated
@@ -144,6 +156,100 @@ SPECS: dict[str, Spec] = {
                     ("{side}_wrist_yaw_link", "{side}_shoulder_yaw_link"),
                     ("{side}_wrist_yaw_link", "{side}_elbow_link")),
     ),
+    "apollo_upperbody": Spec(
+        model="models/apollo/apollo_upperbody.xml",
+        # Solid fit to the visual meshes (as G1): menagerie's collision primitives leave
+        # mesh vertices up to 91 mm (torso) / 67 mm (hand) outside, so they are not used
+        # (labels are "<body>/<mesh>" keys, which the primitives do not match). Same body
+        # split as G1: the shoulder aa / ie links that sit on the torso are not modelled;
+        # the upper arm is the fe link, the forearm the elbow + wrist roll links, the hand
+        # the wrist yaw + wrist pitch links (Ability hand meshes included). The waist
+        # links (torso roll / pitch, rigid at 0) are labelled pelvis.
+        labels={"base_link/pelvis_link": "pelvis", "torso_roll_link/torso_roll_link": "pelvis",
+                "torso_pitch_link/torso_pitch_link": "pelvis",
+                "torso_link/torso_link": "torso", "torso_link/neck_mount_fix_link": "torso",
+                "torso_link/battery_mount_fix": "torso",
+                "neck_yaw_link/neck_yaw_link": "head", "neck_pitch_link/afh_2_1_link": "head",
+                "{p}_shoulder_fe_link/{p}_shoulder_fe_link": "{p}_upper",
+                "{p}_elbow_fe_link/{p}_elbow_fe_link": "{p}_forearm",
+                "{p}_wrist_roll_link/{p}_wrist_roll_link": "{p}_forearm",
+                "{p}_wrist_yaw_link/{p}_wrist_yaw_link": "{p}_hand",
+                **{f"{{p}}_wrist_pitch_link/{mesh}": "{p}_hand"
+                   for mesh in ("{p}_wrist_pitch_link", "wrist_adapter", "wristmesh", "FB_palm_ref",
+                                "FB_palm_ref_MIR", "idx-F1", "idx-F2", "thumb-F1", "thumb-F2-left",
+                                "thumb-F1-MIR", "thumb-F2-right")}},
+        elbow_body="{p}_elbow_fe_link", wrist_body="{p}_wrist_pitch_link",
+        # Cells / split depths chosen so the avoidance margin (15 mm) is reachable: with G1's
+        # values (torso 12.5 mm, upper arm / forearm 20 mm) the capsule overshoot left the
+        # upper arm <= 11 mm from the torso in every pose (mesh gap at rest 26 mm). Torso:
+        # 6 mm cells within 0.10 m of either shoulder centre (region_fit), 25 mm elsewhere;
+        # upper arm 8 mm; forearm 10 mm. Prototype comparison: models/apollo/README.md.
+        mesh_cell={"torso_link/torso": 0.025, "neck_pitch_link/head": 0.025,
+                   "neck_yaw_link/head": 0.025, "base_link/pelvis": 0.0125,
+                   "{p}_shoulder_fe_link/{p}_upper": 0.008, "{p}_elbow_fe_link/{p}_forearm": 0.01,
+                   "{p}_wrist_roll_link/{p}_forearm": 0.01},
+        region_fit={"torso_link/torso": (("l_shoulder_aa_link", "r_shoulder_aa_link"), 0.10, 0.006, 3)},
+        extra_meshes=("pelvis_link", "torso_roll_link", "torso_pitch_link", "torso_link",
+                      "neck_mount_fix_link", "battery_mount_fix", "neck_yaw_link", "afh_2_1_link",
+                      *(f"{p}_{link}" for p in "rl" for link in
+                        ("shoulder_fe_link", "elbow_fe_link", "wrist_roll_link", "wrist_yaw_link",
+                         "wrist_pitch_link")),
+                      "wrist_adapter", "wristmesh", "FB_palm_ref", "FB_palm_ref_MIR", "idx-F1", "idx-F2",
+                      "thumb-F1", "thumb-F2-left", "thumb-F1-MIR", "thumb-F2-right"),
+        mesh_fit="solid",
+        split_depth={"torso_link/torso": 2, "{p}_shoulder_fe_link/{p}_upper": 4,
+                     "{p}_elbow_fe_link/{p}_forearm": 1, "{p}_wrist_roll_link/{p}_forearm": 1},
+        # Shoulder housing NOT modelled: the fe link's solid within 65 mm of the shoulder
+        # centre (shoulder_aa_link origin, the intersection of the three shoulder axes, so
+        # the cropped ball is the same world region in every pose). Uncropped, that
+        # housing sits ~2 mm from the torso mesh at rest and its covering capsules put
+        # the upper arm 16-17 mm into the torso capsules at qpos0 and the safe pose
+        # (SafetyLayer refuses to arm). 60 mm left +0.7 mm (left arm, qpos0); 65 mm gives
+        # +9.3 to +10.9 mm upper arm-torso (both arms, qpos0 and safe pose). Mesh-level
+        # reach of the cropped housing over the joint ranges: models/apollo/README.md.
+        crop_ball={"{p}_shoulder_fe_link/{p}_upper": ("{p}_shoulder_aa_link", 0.065)},
+        # Forearm (wrist roll link) and hand (wrist yaw / pitch links) vs own upper arm,
+        # hand (wrist pitch link) vs own elbow link. Survey (1000 random right-arm poses
+        # in the joint ranges, share in contact / min clearance): wrist roll-upper arm
+        # 15 % / -34.5 mm, wrist pitch-upper arm 0 % / +4.6 mm (inside the avoidance
+        # margin), wrist yaw-upper arm 0 % / +47 mm and wrist pitch-elbow link 0 % /
+        # +129 mm (kept as G1's equivalents; never in contact in the survey). Excluded
+        # (adjacent: in contact in 100 % of the poses): upper arm-elbow link, elbow
+        # link-wrist roll link, wrist roll / yaw / pitch links among themselves.
+        self_pairs=(("{p}_wrist_roll_link", "{p}_shoulder_fe_link"),
+                    ("{p}_wrist_yaw_link", "{p}_shoulder_fe_link"),
+                    ("{p}_wrist_pitch_link", "{p}_shoulder_fe_link"),
+                    ("{p}_wrist_pitch_link", "{p}_elbow_fe_link")),
+    ),
+    "booster_t1_upperbody": Spec(
+        model="models/booster_t1/booster_t1_upperbody.xml",
+        # Solid fit to the visual meshes (as Apollo): t1.xml's collision primitives leave
+        # visual vertices up to 21.5 mm (trunk), 34 mm (upper arm / forearm link) and
+        # 144 mm (waist) outside. Upper arm = AR3 / AL3 (shoulder yaw link), forearm + hand =
+        # the hand links. NOT modelled: the shoulder pitch / roll links AR1 / AR2 (AL1 /
+        # AL2) that sit on the trunk (as G1's / Apollo's torso-side shoulder links): AR1 is
+        # 0.4 mm from the trunk mesh and 0.0 mm from AR2; AR2 stays 9.2-10.9 mm from the
+        # trunk mesh for every roll 0.8-1.4 / pitch -1..1, so covering capsules would hold
+        # the arm below the avoidance margin in every pose. Measurements:
+        # models/booster_t1/README.md.
+        labels={"Trunk/Trunk": "torso", "Waist/Waist": "pelvis", "H1/H1": "head", "H2/H2": "head",
+                "AL3/AL3": "l_upper", "AR3/AR3": "r_upper",
+                "left_hand_link/left_hand_link": "l_forearm", "right_hand_link/right_hand_link": "r_forearm"},
+        # The wrist point is the geomless marker body {side}_hand_tip (no capsule; FK only).
+        elbow_body="{side}_hand_link", wrist_body="{side}_hand_tip",
+        # Trunk 8 mm cells within 0.12 m of either shoulder (AL2 / AR2 origin, region_fit),
+        # 15 mm elsewhere; upper arm 8 mm; hand link 10 mm (prototype: README).
+        mesh_cell={"Trunk/torso": 0.015, "Waist/pelvis": 0.02, "H1/head": 0.025, "H2/head": 0.025,
+                   "AL3/l_upper": 0.008, "AR3/r_upper": 0.008, "{side}_hand_link/{p}_forearm": 0.01},
+        region_fit={"Trunk/torso": (("AL2", "AR2"), 0.12, 0.008, 2)},
+        extra_meshes=("Trunk", "Waist", "H1", "H2", "AL3", "AR3", "left_hand_link", "right_hand_link"),
+        mesh_fit="solid",
+        split_depth={"Trunk/torso": 2, "AL3/l_upper": 2, "AR3/r_upper": 2, "{side}_hand_link/{p}_forearm": 2},
+        # No same-arm pairs: the hand link and the upper arm (AR3) meshes are 0.1 mm apart at
+        # the elbow for every elbow 0-2.44 / shoulder yaw +-2.27 (adjacent), and the hand
+        # link's other same-arm neighbours (AR2 >= 48.6 mm, AR1 >= 69 mm at elbow 2.44) are
+        # not modelled. The forearm folding onto the upper arm is NOT checked.
+    ),
 }
 
 
@@ -199,6 +305,23 @@ def surface_points(v: np.ndarray, f: np.ndarray, spacing: float) -> np.ndarray:
         w = np.array([(i / n, j / n, 1.0 - (i + j) / n) for i in range(n + 1) for j in range(n + 1 - i)])
         out.append(np.einsum("wk,tkd->twd", w, sel).reshape(-1, 3))
     return np.vstack(out)
+
+
+def _surface_point_chunks(v: np.ndarray, f: np.ndarray, spacing: float,
+                          max_points: int = 1 << 21) -> Iterator[np.ndarray]:
+    """surface_points(v, f, spacing) in pieces of at most ~``max_points`` points
+    (whole triangles; same per-point arithmetic, so the union of the pieces is the
+    same point set, in another order)."""
+    yield v
+    tri = v[f]
+    edge = np.max(np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2), axis=1)
+    nseg = np.ceil(edge / spacing).astype(int)
+    for n in sorted(set(nseg[edge > spacing].tolist())):
+        sel = tri[nseg == n]
+        w = np.array([(i / n, j / n, 1.0 - (i + j) / n) for i in range(n + 1) for j in range(n + 1 - i)])
+        step = max(1, max_points // len(w))
+        for k in range(0, len(sel), step):
+            yield np.einsum("wk,tkd->twd", w, sel[k:k + step]).reshape(-1, 3)
 
 
 def fit_columns(P: np.ndarray, cell: float) -> tuple[list[tuple[np.ndarray, np.ndarray, float]], float]:
@@ -341,8 +464,13 @@ def solid_samples(meshes: list[tuple[np.ndarray, np.ndarray]], g: float
                 if k1 >= k0:
                     idx[L] = slice(k0, k1 + 1)
                     occ[tuple(idx)] = True
-        ii = np.floor((surface_points(v, f, 0.5 * g) - lo) / g).astype(int)
-        surf_vox[ii[:, 0], ii[:, 1], ii[:, 2]] = True
+        # Voxels holding a g / 2 surface sample, marked a chunk of triangles at a time:
+        # the same points as surface_points(v, f, 0.5 * g) (a set, so the order does
+        # not matter), without holding them all (Apollo torso: ~4x its 8.2 M g-spaced
+        # samples, over 1 GB as one array).
+        for chunk in _surface_point_chunks(v, f, 0.5 * g):
+            ii = np.floor((chunk - lo) / g).astype(int)
+            surf_vox[ii[:, 0], ii[:, 1], ii[:, 2]] = True
         surf.append(surface_points(v, f, g))
     occ |= surf_vox
     occ = np.moveaxis(occ, L, 0).copy()
@@ -367,13 +495,16 @@ def fit_solid_columns(P: np.ndarray, L: int, g: float, t0: float, cell: float, d
     ``depth`` times, parts >= ``min_len``."""
     axis = np.eye(3)[L]
     basis = np.delete(np.eye(3), L, axis=0)
-    uv = P @ basis.T
-    t = P @ axis
-    lo, hi = uv.min(axis=0), uv.max(axis=0)
+    # P @ basis.T / P @ axis with unit basis vectors are exactly P's other columns /
+    # column L; taken column by column so no (N, 2) temporaries are held (memory).
+    cols = [d for d in range(3) if d != L]
+    t = P[:, L].copy()
+    lo = np.array([P[:, d].min() for d in cols])
+    hi = np.array([P[:, d].max() for d in cols])
     n = np.maximum(1, np.ceil((hi - lo) / (2.0 * cell) - 1e-9)).astype(int)
     half = (hi - lo) / (2.0 * n)
-    idx = np.minimum(((uv - lo) / (2.0 * half)).astype(int), n - 1)
-    key = idx[:, 0] * n[1] + idx[:, 1]
+    key = np.minimum(((P[:, cols[0]] - lo[0]) / (2.0 * half[0])).astype(int), n[0] - 1) * n[1]
+    key += np.minimum(((P[:, cols[1]] - lo[1]) / (2.0 * half[1])).astype(int), n[1] - 1)
     tk = np.floor((t - t0) / g).astype(int)
     out: list[tuple[np.ndarray, np.ndarray, float]] = []
 
@@ -439,6 +570,30 @@ def _mesh_cell(spec: Spec, body: str, label: str) -> float:
     return spec.mesh_cell_m
 
 
+def _region_fit(spec: Spec, body: str, label: str) -> tuple[tuple[str, ...], float, float, int] | None:
+    for k, (centres, radius, cell, depth) in (spec.region_fit or {}).items():
+        if k == f"{body}/{label}":
+            return tuple(centres), float(radius), float(cell), int(depth)
+    return None
+
+
+def _check_region_fit_keys(spec: Spec, fitted: set[str]) -> None:
+    """Every region_fit key names a solid-fitted "<body>/<label>" (a key that matches
+    nothing would otherwise fall back to the coarse fit silently)."""
+    unknown = sorted(set(spec.region_fit or {}) - fitted)
+    if unknown:
+        raise ValueError(f"region_fit keys match no solid-fitted body/label: {unknown}; "
+                         f"fitted: {sorted(fitted)}")
+
+
+def _crop_ball(spec: Spec, body: str, label: str) -> tuple[str, float] | None:
+    for k, (centre, radius) in (spec.crop_ball or {}).items():
+        for side in SIDES:
+            if _expand(k, side) == f"{body}/{label}":
+                return _expand(centre, side), float(radius)
+    return None
+
+
 def _split_depth(spec: Spec, body: str, label: str) -> int:
     for k, v in (spec.split_depth or {}).items():
         for side in SIDES:
@@ -452,7 +607,17 @@ def export(robot: str) -> dict[str, Any]:
 
     spec = SPECS[robot]
     path = ROOT / spec.model
-    m = mujoco.MjModel.from_xml_path(str(path))
+    # MuJoCo's compiler keeps decoded mesh assets in a process-wide cache (default
+    # 512 MB; 386 MB after loading apollo_upperbody, whose 51.8 MB of meshes take the
+    # load to ~1.1 GB working set). The exporter loads each model once, so the cache
+    # only costs memory: disable it for this load (compiled model unchanged).
+    cache = mujoco.mj_getCache()
+    capacity = mujoco.mj_getCacheCapacity(cache)
+    mujoco.mj_setCacheCapacity(cache, 0)
+    try:
+        m = mujoco.MjModel.from_xml_path(str(path))
+    finally:
+        mujoco.mj_setCacheCapacity(cache, capacity)
     name = lambda t, i: mujoco.mj_id2name(m, t, i)  # noqa: E731
     B, J, G, M = (mujoco.mjtObj.mjOBJ_BODY, mujoco.mjtObj.mjOBJ_JOINT,
                   mujoco.mjtObj.mjOBJ_GEOM, mujoco.mjtObj.mjOBJ_MESH)
@@ -534,28 +699,82 @@ def export(robot: str) -> dict[str, Any]:
             "point_bbox_volume_l": round(float(np.prod(P.max(0) - P.min(0))) * 1000, 4),
         })
 
+    _check_region_fit_keys(spec, {f"{name(B, b)}/{lab}" for b, lab in solids})
     for (b, lab), parts in sorted(solids.items(), key=lambda x: (x[0][0], x[0][1])):
         gv = spec.mesh_voxel_m
         S, V, L, vol_solid, t0 = solid_samples(parts, gv)
         P = np.vstack([S, V])
+        n_surf, n_inner = len(S), len(V)
+        del S, V  # P holds them (memory: Apollo torso ~9 M points)
+        crop = _crop_ball(spec, name(B, b), lab)
+        crop_note = ""
+        if crop is not None:
+            d0 = mujoco.MjData(m)
+            mujoco.mj_kinematics(m, d0)
+            cb = mujoco.mj_name2id(m, B, crop[0])
+            if cb < 0:
+                raise ValueError(f"{robot}: crop centre body {crop[0]} not found")
+            centre = d0.xmat[b].reshape(3, 3).T @ (d0.xpos[cb] - d0.xpos[b])
+            keep = np.linalg.norm(P - centre, axis=1) > crop[1]
+            crop_note = (f", {int((~keep).sum())} points within {crop[1] * 1000:g} mm of {crop[0]} "
+                         f"origin dropped (not modelled)")
+            P = P[keep]
         cell = _mesh_cell(spec, name(B, b), lab)
         depth = _split_depth(spec, name(B, b), lab)
-        new = fit_solid_columns(P, L, gv, t0, cell, depth)
-        gap = np.full(len(P), np.inf)  # running min: ~1.7 M points x 131 capsules (torso)
-        for a, bb, r in new:
-            np.minimum(gap, _seg_dist(P, a, bb) - r, out=gap)
-        inside = gap <= 1e-9
+        region = _region_fit(spec, name(B, b), lab)
+        n_points = len(P)
+        bbox_l = round(float(np.prod(P.max(0) - P.min(0))) * 1000, 4)
+        if region is None:
+            new = fit_solid_columns(P, L, gv, t0, cell, depth)
+            parts_P = [P]
+        else:
+            d0 = mujoco.MjData(m)
+            mujoco.mj_kinematics(m, d0)
+            centres = []
+            for cname in region[0]:
+                cb = mujoco.mj_name2id(m, B, cname)
+                if cb < 0:
+                    raise ValueError(f"{robot}: region centre body {cname} not found")
+                centres.append(d0.xmat[b].reshape(3, 3).T @ (d0.xpos[cb] - d0.xpos[b]))
+            near = np.zeros(len(P), dtype=bool)
+            for c in centres:  # chunked: the Apollo torso has ~9 M samples
+                for k in range(0, len(P), COVERAGE_CHUNK):
+                    near[k:k + COVERAGE_CHUNK] |= np.linalg.norm(P[k:k + COVERAGE_CHUNK] - c, axis=1) <= region[1]
+            # Each subset is covered by its own capsules, so the whole solid stays covered.
+            # P is split into the two subsets and dropped (memory: no third copy).
+            parts_P = [P[near], P[~near]]
+            P = None
+            del near
+            fine = fit_solid_columns(parts_P[0], L, gv, t0, region[2], region[3])
+            new = fine + fit_solid_columns(parts_P[1], L, gv, t0, cell, depth)
+            crop_note += (f", within {region[1] * 1000:g} mm of {' / '.join(region[0])} origin cell "
+                          f"{region[2] * 1000:g} mm, split depth {region[3]} ({len(fine)} cap)")
+        # Running min per point (~1.7 M points x 131 capsules on the G1 torso), over
+        # chunks of points so _seg_dist's per-point temporaries stay small (per-point
+        # result unchanged).
+        del P  # parts_P holds the samples
+        inside = np.empty(n_points, dtype=bool)
+        k0 = 0
+        for Pp in parts_P:
+            for k in range(0, len(Pp), COVERAGE_CHUNK):
+                Pc = Pp[k:k + COVERAGE_CHUNK]
+                gap = np.full(len(Pc), np.inf)
+                for a, bb, r in new:
+                    np.minimum(gap, _seg_dist(Pc, a, bb) - r, out=gap)
+                inside[k0 + k:k0 + k + len(Pc)] = gap <= 1e-9
+            k0 += len(Pp)
+        del parts_P
         vol_caps = _union_volume(new)
         for a, bb, r in new:
             caps.append({"body": name(B, b), "group": lab, "a": a.tolist(), "b": bb.tolist(), "radius": r})
         fit.setdefault(lab, []).append({
             "body": name(B, b),
-            "source": f"mesh solid, voxel {gv * 1000:g} mm, {len(S)} surface + {len(V)} interior points, "
-                      f"cell {cell * 1000:g} mm, axial split depth {depth}",
+            "source": f"mesh solid, voxel {gv * 1000:g} mm, {n_surf} surface + {n_inner} interior points, "
+                      f"cell {cell * 1000:g} mm, axial split depth {depth}{crop_note}",
             "capsules": len(new), "coverage": float(np.mean(inside)),
             "capsule_union_volume_l": round(vol_caps * 1000, 4),
             "solid_volume_l": round(vol_solid * 1000, 4),
-            "point_bbox_volume_l": round(float(np.prod(P.max(0) - P.min(0))) * 1000, 4),
+            "point_bbox_volume_l": bbox_l,
         })
 
     # bodies: every ancestor of a capsule body or an arm point
@@ -608,7 +827,11 @@ def export(robot: str) -> dict[str, Any]:
                    "box_cell_m": spec.box_cell_m, "mesh_cell_m": spec.mesh_cell_m,
                    "mesh_cell": spec.mesh_cell or {},
                    **({"mesh_fit": spec.mesh_fit, "mesh_voxel_m": spec.mesh_voxel_m,
-                       "split_depth": spec.split_depth or {}} if spec.mesh_fit != "columns" else {})},
+                       "split_depth": spec.split_depth or {}} if spec.mesh_fit != "columns" else {}),
+                   **({"crop_ball": {k: [c, r] for k, (c, r) in spec.crop_ball.items()}}
+                      if spec.crop_ball else {}),
+                   **({"region_fit": {k: [list(c), r, cl, dp] for k, (c, r, cl, dp) in spec.region_fit.items()}}
+                      if spec.region_fit else {})},
         "arms": arms,
         "bodies": bodies,
         "capsules": caps,

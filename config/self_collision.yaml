@@ -9,13 +9,24 @@
 #   ubp: hand vs own shoulder housing / upper arm / elbow ball, forearm vs own housing;
 #   upperbody_sim: hand vs own upper arm / elbow ball;
 #   G1: wrist roll / wrist pitch / wrist yaw link vs own upper arm, wrist yaw link (hand) vs
-#   own elbow link.
+#   own elbow link;
+#   Apollo (sim only): wrist roll / wrist yaw / wrist pitch link vs own upper arm
+#   (shoulder_fe link), wrist pitch link (hand) vs own elbow link (elbow_fe);
+#   Booster T1 (sim only): none (its modelled arm bodies, upper arm and hand link, are
+#   adjacent at the elbow).
 # NOT checked (no pair in the model):
 #   - the forearm folding onto its own upper arm (adjacent at the elbow; only the elbow joint
 #     range limits it), and the hand against its own forearm (adjacent at the wrist), all
 #     robots; on G1 also the hand / wrist links against each other and the wrist roll /
-#     pitch links against the elbow link;
-#   - shoulder links that sit on the torso (G1, upperbody_sim: not modelled at all).
+#     pitch links against the elbow link; on Apollo also the wrist roll / yaw / pitch links
+#     against each other and the wrist yaw link against the elbow link;
+#   - shoulder links that sit on the torso (G1, upperbody_sim: not modelled at all; Booster
+#     T1: the shoulder pitch / roll links AR1 / AR2, AL1 / AL2, 0.4 / 9.2-10.9 mm from the
+#     trunk mesh - models/booster_t1/README.md; Apollo: the shoulder aa / ie links);
+#   - Apollo's shoulder housing: the part of the upper arm (shoulder_fe link) within 65 mm of
+#     the shoulder centre is cropped from the fit (no capsule). It does reach the torso /
+#     pelvis / head meshes within the joint limits (down to 0.0 mm; 1.9 / 2.0 mm at rest);
+#     such contact is neither avoided nor held (models/apollo/README.md).
 # ubp's shoulder housing is checked only as models/ubp.xml draws it: a 35 mm PLACEHOLDER
 # sphere on the shoulder pitch joint (xacro JOINT_BALL_R; 36.9 mm clear of the torso
 # capsules in every pose), fitted with zero overshoot. Until the real housing is measured,
@@ -36,6 +47,8 @@ self_collision:
     ubp: models/collision/ubp.json
     upperbody_sim: models/collision/upperbody_sim.json
     g1_upperbody: models/collision/g1_upperbody.json
+    apollo_upperbody: models/collision/apollo_upperbody.json  # sim only (config/apollo.yaml)
+    booster_t1_upperbody: models/collision/booster_t1_upperbody.json  # sim only (config/booster_t1.yaml)
   # Added to every capsule radius (m), avoidance and backstop alike. The capsules already
   # cover the collision geometry with overshoot (box faces <= 11.4 mm ubp / 14.7 mm
   # upperbody_sim; G1: solid fit to the mesh solids at 2.5 mm voxels, every solid point

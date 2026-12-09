@@ -1,0 +1,117 @@
+# PAL Robotics TALOS SIMULATION profile for the numerical IK (Mode N, --ik numeric / run_eval --mode numik).
+# 실행: `--config .\config\talos.yaml`. 모델: models/talos/talos_upperbody.xml (mujoco_menagerie
+# pal_talos 파생, 고정 베이스 상체 — models/talos/README.md, tools/models/make_talos_upperbody.py).
+#
+# g1.yaml / apollo.yaml 과 같은 구조: ubp.yaml 과 같은 파일들을 include 하고 로봇 모델/관절 한계/
+# 퍼블리셔/safe_pose 만 덮어쓴다. 하드웨어 경로는 그대로: dynamixel/udp 퍼블리셔는
+# HARDWARE_ROBOT_MODEL("ubp") 로 고정이라 이 프로필(robot.model_path = talos_upperbody)과 짝지으면
+# 시작 거부(core/teleop_step.py check_publisher_model). pybullet 퍼블리셔(ubp.urdf)도 같은 이유로
+# 거부. 사용 가능한 퍼블리셔: mock, mujoco(아래 talos_upperbody.xml).
+# Mode A(해석 IK)는 TALOS 용 운동학 표가 없다. G1/Apollo 와 같이 retarget.robot.kinematics 를
+# upperbody_sim 으로 두어, 이 프로필의 Mode A 가 하드웨어(ubp)·mujoco(talos_upperbody) 퍼블리셔와
+# 짝지어지면 가드가 거부하게 한다. mock 에서는 upperbody_sim 해석 IK 가 돌지만 아무것도 구동 안 함.
+#
+# 팔 구조가 G1/Apollo 와 다르다: TALOS 어깨는 arm_1(축 z = 수직, 몸통 쪽) → arm_2(축 x = 전방) →
+# arm_3(축 z = 상완 방향)의 z-x-z 이고, arm_1 축과 arm_2 축이 0.1365 m 떨어져 있다(만나지 않음).
+# 정규 이름: arm_1 → shoulder_pitch(피치 축은 없음; 남은 하나라 이 이름), arm_2 → shoulder_roll,
+# arm_3 → shoulder_yaw. 축·순서는 TALOS 그대로(make_talos_upperbody.py).
+#
+# 자기충돌 모델 없음: models/collision/talos_upperbody.json 이 없고 self_collision.yaml models 에
+# talos_upperbody 가 등록돼 있지 않다(models/talos/README.md "Self-collision model"). 따라서
+# 자기충돌 회피(avoidance)와 SafetyLayer 백스톱이 모두 꺼져 있다 — 팔끼리·몸통과의 충돌을 막지 않는다.
+# 시뮬레이션 전용(mock / mujoco).
+include:
+  - tracker.yaml
+  - retarget.yaml
+  - robot.yaml
+  - filter.yaml
+  - joint_limit.yaml
+  - publisher.yaml
+  - safety.yaml
+  - runtime.yaml
+  - self_collision.yaml
+
+retarget:
+  robot:
+    kinematics: upperbody_sim
+
+robot:
+  model_path: ./models/talos/talos_upperbody.xml
+  # 운영자 torso 프레임 T(+x right, +y up, +z fwd; core/aligner.py: 왼손 좌표계 라벨) →
+  # TALOS world(+x 전방, +y 왼쪽, +z 위, 오른손 좌표계): (x,y,z)_TALOS = (z_T, -x_T, y_T), G1/Apollo 와 같음.
+  # 근거(이 세션에서 MuJoCo 로 측정): 왼팔(arm_left_*) 어깨점 y = +0.294 m, 오른팔 y = -0.294 m;
+  # 정규 elbow + (굽힘)가 손목을 +x 로 보냄(elbow 1.5 rad: 전완 방향 x = +0.989); 머리 카메라
+  # (orbbec 메쉬) 원점이 x = +0.049 m, z = 1.671 m(어깨 1.451 m 위). 따라서 전방 = +x, 왼쪽 = +y, 위 = +z.
+  # det = -1 은 T 가 왼손 좌표계라서이며 물리적으로는 항등(미러 아님): 운영자 오른팔 → TALOS 오른팔.
+  operator_to_robot_R: [[0, 0, 1], [-1, 0, 0], [0, 1, 0]]
+  arms:
+    right:
+      # base→tip(TALOS 운동학 순서 arm_1, arm_2, arm_3, arm_4). numik 은 마지막 관절을 elbow 로 쓴다.
+      joints: [r_shoulder_pitch_joint, r_shoulder_roll_joint, r_shoulder_yaw_joint, r_elbow_joint]
+      # arm_2_link 원점 = arm_2·arm_3 축 교점(arm_1 축과는 0.136589 m 떨어짐). 어깨 3축이 한 점에서
+      # 만나지 않으므로 이 점은 arm_1(shoulder_pitch)을 따라 반지름 0.136589 m 원 위를 움직인다
+      # (전 범위에서 두 위치 사이 최대 0.252384 m). numik/robot_model 은 매 프레임 이 body 의 현재
+      # 위치를 어깨로 읽으므로(core/robot_model.py solve_arm) 방향 재현에는 문제없고,
+      # |elbow - shoulder| 0.278918 m 는 무작위 500 자세에서 변동 3.9e-16 m.
+      # (arm_1_link 원점을 쓰면 같은 길이가 0.263~0.423 m 로 변해 쓸 수 없음.)
+      shoulder_body: arm_right_2_link
+      elbow_body: arm_right_4_link           # 원점 = elbow 축 위(상완 축에서 전방 0.02 m)
+      # arm_5_link 원점 = 손목 3축(arm_5/6/7) 교점(arm_6/7 원점과 같은 점): |wrist - elbow|
+      # 0.265056 m, 변동 5.0e-16 m(손목 관절 포함 무작위 500 자세).
+      wrist_body: arm_right_5_link
+    left:
+      joints: [l_shoulder_pitch_joint, l_shoulder_roll_joint, l_shoulder_yaw_joint, l_elbow_joint]
+      shoulder_body: arm_left_2_link
+      elbow_body: arm_left_4_link
+      wrist_body: arm_left_5_link
+
+# TALOS 기계 한계 = models/talos/talos_upperbody.xml jnt_range (menagerie talos.xml 값, 소수 6자리에서
+# 안쪽으로 반올림, 넓히지 않음). elbow 는 정규 규약(0 = 편 팔, + = 굽힘)으로 재매개화:
+# elbow = -q_talos, TALOS arm_4 [-2.23402, -0.00349066] → [0.00349066, 2.23402] (0 에서 상완-전완
+# 8.439° 과신전 — TALOS 링크 오프셋 ±0.02 m; 0 자체는 범위 밖 0.2°). shoulder_roll 도 0 이 범위 밖
+# (l [0.00872665, 2.87107], r [-2.87107, -0.00872665]). wrist_yaw = arm_5(전완 비틀림 축),
+# wrist_pitch = arm_6. arm_7 은 제거(0 고정).
+# IK 전용 좁힘(joint_limit.yaml robot.joint_limits: shoulder_yaw ±1.57, elbow 0~)은 그대로
+# 상속되고 load_config 가 soft limit(x joint_limits_factor)와 교집합.
+# neck_yaw / head_pitch: 생성 모델에서 머리 관절은 제거(0 고정). Mode N 은 이 둘을 명령하지 않으며,
+# build_filter(REQUIRED_LIMIT_JOINTS)가 항목을 요구하므로 joint_limit.yaml 값을 그대로 상속한다
+# (mujoco 퍼블리셔는 액추에이터 없는 관절을 무시).
+filter:
+  mechanical_limits:
+    r_shoulder_pitch: [-0.785398, 1.5708]
+    r_shoulder_roll:  [-2.87107, -0.008727]
+    r_shoulder_yaw:   [-2.42601, 2.42601]
+    r_elbow:          [0.003491, 2.23402]
+    r_wrist_yaw:      [-2.51327, 2.51327]
+    r_wrist_pitch:    [-1.37008, 1.37008]
+    l_shoulder_pitch: [-1.5708, 0.785398]
+    l_shoulder_roll:  [0.008727, 2.87107]
+    l_shoulder_yaw:   [-2.42601, 2.42601]
+    l_elbow:          [0.003491, 2.23402]
+    l_wrist_yaw:      [-2.51327, 2.51327]
+    l_wrist_pitch:    [-1.37008, 1.37008]
+
+publisher:
+  type: mujoco
+  mujoco:
+    model_path: ./models/talos/talos_upperbody.xml
+
+# safe_pose 팔 = menagerie talos_position.xml `walk_pose` keyframe 의 팔 자세(arm_1 l +0.3 / r -0.3
+# → pitch, arm_2 l +0.4 / r -0.4 → roll, arm_3 l -0.5 / r +0.5 → yaw, arm_4 -1.5 → 정규 elbow 1.5,
+# arm_5/6/7 0 → 손목 0). keyframe 의 torso_2 0.15 는 생성 모델에 관절이 없어 반영 안 됨(0 고정).
+# talos_motor.xml 의 이름 없는 keyframe(arm_2 ±0.16, arm_4 0)은 arm_4 = 0 이 범위 밖이라 쓰지 않음.
+# safety.yaml 의 값은 UBP 용이라 덮어씀. neck/head/torso_yaw 는 상속(0).
+safety:
+  safe_pose:
+    r_shoulder_pitch: -0.3
+    r_shoulder_roll: -0.4
+    r_shoulder_yaw: 0.5
+    r_elbow: 1.5
+    r_wrist_yaw: 0.0
+    r_wrist_pitch: 0.0
+    l_shoulder_pitch: 0.3
+    l_shoulder_roll: 0.4
+    l_shoulder_yaw: -0.5
+    l_elbow: 1.5
+    l_wrist_yaw: 0.0
+    l_wrist_pitch: 0.0

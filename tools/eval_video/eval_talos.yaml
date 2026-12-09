@@ -1,0 +1,20 @@
+# Evaluation config for the PAL Robotics TALOS sim profile: config/talos.yaml + the tracker /
+# publisher overrides of eval.yaml (MediaPipe world landmarks on CPU, mock publisher).
+# Same as eval_g1.yaml / eval_apollo.yaml: Mode N only (--mode numik): there is no Mode A
+# kinematics table for TALOS, so --mode analytic/both evaluates the ubp / upperbody_sim tables
+# with production gains, not TALOS (Mode N commands do not use retarget.*).
+#
+#   python tools/eval_video/run_eval.py --config tools/eval_video/eval_talos.yaml \
+#       --mode numik --clip wt_sofie --videos-root VIDEOS --out OUT/wt_sofie_talos
+include:
+  - ../../config/talos.yaml
+
+tracker:
+  realsense:
+    body_backend: mediapipe       # --backend overrides
+    use_world_landmarks: true     # MediaPipe -> world3d_hip (sidecar kind)
+    rtmpose_device: cpu           # no CUDA assumed
+    hmr2_device: cpu
+
+publisher:
+  type: mock

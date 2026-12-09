@@ -1,6 +1,7 @@
 // Self-collision port (core/self_collision.py): golden replay of
 // cpp/tests/golden/data/self_collision.json (gen_golden.py gen_self_collision)
-// for ubp, upperbody_sim and g1_upperbody, the SafetyLayer backstop scenarios,
+// for ubp, upperbody_sim, g1_upperbody and the sim-only booster_t1_upperbody /
+// apollo_upperbody, the SafetyLayer backstop scenarios,
 // and the fail-closed refusals of the config builders / SafetyLayer.
 #include "itu/app_runner.hpp"
 #include "itu/config.hpp"
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -126,6 +128,27 @@ void expect_info(const AvoidInfo& got, const golden::json& want, const std::stri
   EXPECT_EQ(got.changed, want[3].get<bool>()) << ctx << " changed";
 }
 
+// The golden replays below loop over data["robots"]; a dropped robot or an
+// emptied section would otherwise pass vacuously.
+void expect_golden_robots(const golden::json& data, std::initializer_list<const char*> sections) {
+  ASSERT_TRUE(data.contains("robots") && data["robots"].is_object());
+  std::set<std::string> keys;
+  for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) keys.insert(it.key());
+  EXPECT_EQ(keys, (std::set<std::string>{"ubp", "upperbody_sim", "g1_upperbody", "booster_t1_upperbody",
+                                         "apollo_upperbody"}));
+  for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {
+    for (const char* s : sections) {
+      ASSERT_TRUE(it.value().contains(s)) << it.key() << " missing " << s;
+      const auto& v = it.value()[s];
+      const bool filled = v.is_string() ? !v.get<std::string>().empty() : (v.is_structured() && !v.empty());
+      EXPECT_TRUE(filled) << it.key() << " " << s << " is empty";
+      if (std::string(s) == "avoid_arms")
+        for (std::size_t k = 0; k < v.size(); ++k)
+          EXPECT_FALSE(v[k].empty()) << it.key() << " avoid_arms sequence " << k << " is empty";
+    }
+  }
+}
+
 std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   std::ostringstream ss;
@@ -144,6 +167,7 @@ TEST(SelfCollision, Sha256KnownVectors) {
 
 TEST(SelfCollision, ModelGolden) {
   LOAD_GOLDEN_OR_SKIP("self_collision.json", data);
+  ASSERT_NO_FATAL_FAILURE(expect_golden_robots(data, {"model_path", "model"}));
   for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {
     const std::string robot = it.key();
     const auto& r = it.value();
@@ -192,6 +216,7 @@ TEST(SelfCollision, ModelGolden) {
 
 TEST(SelfCollision, FkGolden) {
   LOAD_GOLDEN_OR_SKIP("self_collision.json", data);
+  ASSERT_NO_FATAL_FAILURE(expect_golden_robots(data, {"model_path", "fk"}));
   for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {
     const auto& r = it.value();
     const CollisionModel m = CollisionModel::load(golden::repo_path(r["model_path"].get<std::string>()));
@@ -218,6 +243,7 @@ TEST(SelfCollision, FkGolden) {
 
 TEST(SelfCollision, ClearanceGolden) {
   LOAD_GOLDEN_OR_SKIP("self_collision.json", data);
+  ASSERT_NO_FATAL_FAILURE(expect_golden_robots(data, {"model_path", "clearance"}));
   for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {
     const auto& r = it.value();
     const CollisionModel m = CollisionModel::load(golden::repo_path(r["model_path"].get<std::string>()));
@@ -258,6 +284,7 @@ TEST(SelfCollision, ClearanceGolden) {
 
 TEST(SelfCollision, GateCheckGolden) {
   LOAD_GOLDEN_OR_SKIP("self_collision.json", data);
+  ASSERT_NO_FATAL_FAILURE(expect_golden_robots(data, {"model_path", "gate"}));
   int held = 0;
   for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {  // all at kTol
     const auto& r = it.value();
@@ -284,6 +311,7 @@ TEST(SelfCollision, GateCheckGolden) {
 
 TEST(SelfCollision, AvoidanceGolden) {
   LOAD_GOLDEN_OR_SKIP("self_collision.json", data);
+  ASSERT_NO_FATAL_FAILURE(expect_golden_robots(data, {"model_path", "limits", "avoid_cfg", "push", "track", "avoid_arms"}));
   for (auto it = data["robots"].begin(); it != data["robots"].end(); ++it) {
     const auto& r = it.value();
     const CollisionModel m = CollisionModel::load(golden::repo_path(r["model_path"].get<std::string>()));
