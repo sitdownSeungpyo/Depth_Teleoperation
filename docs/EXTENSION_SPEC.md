@@ -693,7 +693,7 @@ class DistanceBackend(Protocol):
 
 #### 5. 안전 동작
 
-구현(2026-12-10, 시뮬 전용, 기본 꺼짐) 기준. 상세와 실기 전제 조건(모두 미충족): `docs/GRIPPER.md`.
+구현(2026-12-10, 시뮬 전용, 기본 꺼짐) 기준. 상세와 실기 전제 조건(모두 미충족): `docs/GRIPPER.md`. C++ 앱은 그리퍼를 켠 설정을 시작 거부한다(R4-5). 그리퍼는 C++에 이식하지 않았다.
 
 | 상황 | 그리퍼 동작 | 근거 |
 |---|---|---|
@@ -714,7 +714,7 @@ class DistanceBackend(Protocol):
 | R4-2 | 그리퍼만 바뀌는 명령은 충돌 백스톱 hold를 일으키지 않는다(그리퍼가 캡슐을 움직이지 않음, 테스트로 고정) |
 | R4-3 | 그리퍼 상태 전환 지연(손 동작 → `g` 전환) ≤ 100 ms(제안값, 이산 모드, 30 fps) |
 | R4-4 | 녹화(WP1)의 `joint_order`에 그리퍼를 포함하고, 정규화 `g`는 진단 사이드카에 기록한다 |
-| R4-5 | C++ 앱 경로에서 그리퍼를 켜면 시작을 거부한다(이식 전까지, 조용한 무시 금지) |
+| R4-5 | C++ 앱 경로에서 그리퍼를 켜면 시작을 거부한다(이식 전까지, 조용한 무시 금지). 구현: C++ `load_config`(`cpp/src/config.cpp`, include 병합 뒤)가 `gripper.enabled: true`와 불리언이 아닌 `enabled`를 거부한다. 그리퍼 자체는 C++에 이식하지 않았다 |
 
 설정 키: `gripper.enabled`, `gripper.mode`(binary/proportional), `gripper.r_closed`(0.35), `gripper.r_open`(0.55), `gripper.joints.{r,l}.{q_open, q_closed}`, `gripper.max_velocity_rad_s`, `gripper.lost_hold_ms`(100)
 

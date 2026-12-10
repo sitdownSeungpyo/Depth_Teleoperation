@@ -176,8 +176,34 @@ void apply_joint_limit_policy(YAML::Node& cfg) {
   cfg["robot"]["joint_limits"] = out;
 }
 
+namespace {
+// The gripper (Python core/gripper.py, EXTENSION_SPEC R4-5) is not ported: an
+// enabled gripper refuses to start instead of being silently ignored.
+void refuse_enabled_gripper(const YAML::Node& cfg) {
+  if (!cfg.IsMap()) return;
+  const YAML::Node g = cfg["gripper"];
+  if (!g.IsDefined() || g.IsNull()) return;
+  // Same section checks as Python core/gripper.py gripper_config.
+  if (!g.IsMap()) throw std::runtime_error("config: gripper must be a mapping");
+  const YAML::Node en = g["enabled"];
+  if (!en.IsDefined()) return;  // Python: g.get("enabled", False)
+  bool enabled = false;
+  // A quoted scalar ("true") is a string in Python, not a bool: refuse it too;
+  // so are y / n, which yaml-cpp reads as bool but PyYAML does not.
+  if (!en.IsScalar() || en.Tag() == "!" || en.Scalar().size() < 2 ||
+      !YAML::convert<bool>::decode(en, enabled))
+    throw std::runtime_error("config: gripper.enabled must be true or false");
+  if (enabled)
+    throw std::runtime_error(
+        "config: gripper.enabled is true, but the C++ app has no gripper support (the gripper "
+        "would never be commanded); run the Python app or set gripper.enabled: false. "
+        "See docs/GRIPPER.md");
+}
+}  // namespace
+
 YAML::Node load_config(const fs::path& path) {
   YAML::Node cfg = load_merged(path);
+  refuse_enabled_gripper(cfg);
   apply_joint_limit_policy(cfg);
   return cfg;
 }

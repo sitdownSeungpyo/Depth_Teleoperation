@@ -1,0 +1,23 @@
+# Generated or byte-compared data: always LF in the working tree, whatever
+# core.autocrlf says. Their generators write LF and tests compare bytes or
+# hashes, so a CRLF checkout fails them. Everything else keeps the default.
+
+# Replay fixtures (cpp/tools/e2e/make_fixtures.py --check and
+# tests/test_e2e_tools.py compare bytes; tests/generate_fixtures.py writes them).
+*.jsonl text eol=lf
+
+# make_fixtures.py outputs, compared byte for byte with the committed files.
+cpp/tools/e2e/schedule_vectors.json text eol=lf
+cpp/tools/e2e/replay_vectors.json text eol=lf
+cpp/tests/vectors/*.json text eol=lf
+
+# Golden data (cpp/tools/golden/gen_golden.py, manifest records LF byte sizes;
+# tests/golden/*.json written by the Python dump tools).
+cpp/tests/golden/data/*.json text eol=lf
+tests/golden/*.json text eol=lf
+
+# IPC vectors (cpp/tools/ipc/gen_ipc_vectors.py writes LF, --check diffs text).
+cpp/tools/ipc/ipc_vectors.json text eol=lf
+
+# Exported collision models (tools/models/export_collision_model.py writes LF).
+models/collision/*.json text eol=lf
