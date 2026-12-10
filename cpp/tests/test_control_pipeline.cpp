@@ -1039,6 +1039,10 @@ TEST(ControlPipelineConfig, Rr8ShippedConfigsLimitEveryCommandedJoint) {
   int checked = 0;
   for (const auto& e : std::filesystem::directory_iterator(kRepo + "/config")) {
     if (e.path().extension() != ".yaml") continue;
+    if (e.path().filename() == "talos_gripper.yaml") {  // gripper not ported: refused (R4-5)
+      EXPECT_THROW(load_config(e.path()), std::runtime_error);
+      continue;
+    }
     const YAML::Node cfg = load_config(e.path());
     const YAML::Node mech = cfg["filter"] ? cfg["filter"]["mechanical_limits"] : YAML::Node();
     if (!mech || !mech.IsMap()) continue;

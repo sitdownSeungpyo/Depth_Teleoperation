@@ -146,3 +146,67 @@ TEST(Config, JointLimitPolicyMakesIkMatchFilterSoftLimits) {
   write_file(dir / "norobot.yaml", "filter:\n  mechanical_limits:\n    r_elbow: [0.0, 2.79]\n");
   EXPECT_FALSE(load_config(dir / "norobot.yaml")["robot"].IsDefined());
 }
+
+// R4-5 (docs/GRIPPER.md): the C++ port has no gripper; an enabled gripper must
+// refuse to start, never be silently ignored. Checked after include merging.
+namespace {
+std::string load_error(const fs::path& p) {
+  try {
+    load_config(p);
+  } catch (const std::runtime_error& e) {
+    return e.what();
+  }
+  return "";
+}
+}  // namespace
+
+TEST(Config, GripperEnabledRefusesToStart) {
+  const fs::path dir = make_tmp_dir("gripper_on");
+  write_file(dir / "base.yaml", "gripper:\n  enabled: true\n  mode: binary\n");
+  write_file(dir / "main.yaml", "include: base.yaml\nfilter:\n  joint_limits_factor: 0.9\n");
+  const std::string err = load_error(dir / "main.yaml");
+  EXPECT_NE(err.find("gripper.enabled"), std::string::npos) << err;
+  EXPECT_NE(err.find("docs/GRIPPER.md"), std::string::npos) << err;
+  // An override on top of an enabled include turns it off again.
+  write_file(dir / "off.yaml", "include: base.yaml\ngripper:\n  enabled: false\n");
+  EXPECT_NO_THROW(load_config(dir / "off.yaml"));
+  // The shipped gripper config is refused as well.
+  const std::string shipped =
+      load_error(fs::path(GOLDEN_REPO_ROOT) / "config" / "talos_gripper.yaml");
+  EXPECT_NE(shipped.find("docs/GRIPPER.md"), std::string::npos) << shipped;
+}
+
+TEST(Config, GripperAbsentOrDisabledIsUnchanged) {
+  const fs::path dir = make_tmp_dir("gripper_off");
+  const std::string body =
+      "robot:\n  joint_limits:\n    r_elbow: [0.0, 2.79]\n"
+      "filter:\n  joint_limits_factor: 0.9\n  mechanical_limits:\n    r_elbow: [0.0, 2.79]\n";
+  write_file(dir / "absent.yaml", body);
+  write_file(dir / "null.yaml", body + "gripper:\n");
+  write_file(dir / "noflag.yaml", body + "gripper:\n  mode: binary\n");
+  write_file(dir / "false.yaml", body + "gripper:\n  enabled: false\n  mode: binary\n");
+  const YAML::Node ref = load_config(dir / "absent.yaml");
+  for (const char* name : {"null.yaml", "noflag.yaml", "false.yaml"}) {
+    SCOPED_TRACE(name);
+    YAML::Node cfg;
+    ASSERT_NO_THROW(cfg = load_config(dir / name));
+    EXPECT_EQ(cfg["robot"]["joint_limits"]["r_elbow"][1].as<double>(),
+              ref["robot"]["joint_limits"]["r_elbow"][1].as<double>());
+    EXPECT_EQ(cfg["filter"]["joint_limits_factor"].as<double>(), 0.9);
+  }
+  EXPECT_FALSE(ref["gripper"].IsDefined());
+}
+
+TEST(Config, GripperNonBoolEnabledIsRefused) {
+  const fs::path dir = make_tmp_dir("gripper_nonbool");
+  int i = 0;
+  for (const char* v : {"1", "\"true\"", "'false'", "maybe", "n", "", "[true]", "{a: 1}"}) {
+    SCOPED_TRACE(v);
+    const fs::path p = dir / ("c" + std::to_string(i++) + ".yaml");
+    write_file(p, std::string("gripper:\n  enabled: ") + v + "\n");
+    const std::string err = load_error(p);
+    EXPECT_NE(err.find("gripper.enabled must be true or false"), std::string::npos) << err;
+  }
+  write_file(dir / "scalar.yaml", "gripper: true\n");
+  EXPECT_NE(load_error(dir / "scalar.yaml").find("gripper must be a mapping"), std::string::npos);
+}

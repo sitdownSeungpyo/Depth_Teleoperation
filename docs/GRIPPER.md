@@ -60,10 +60,11 @@ A gripper joint in `safety.safe_pose` is refused at start: the defined behaviour
 
 ## Open items
 
-- **C++ (F2).** The C++ app does not read the `gripper` section and ignores unknown config keys, so a config with
-  `gripper.enabled: true` runs there with no gripper and no refusal (violates R4-5). Handled separately (main
-  session). Port needs: assembler forwarding landmarks 4 / 8 without confidence, config parse + validation, the
-  gripper filter velocity, the channel, `_with_gripper` (including the freeze) and the publisher refusal.
+- **C++ (F2).** C++ refuses to start when `gripper.enabled` is true; gripper itself not ported. `load_config`
+  (`cpp/src/config.cpp`, after include merging) throws with a message naming `gripper.enabled` and this file;
+  a non-bool `enabled` or a non-mapping `gripper` is refused as in Python, an absent section or `enabled: false`
+  is unchanged. Port needs: assembler forwarding landmarks 4 / 8 without confidence, config parse + validation,
+  the gripper filter velocity, the channel, `_with_gripper` (including the freeze) and the publisher refusal.
 - WP1 recorder integration (R4-4) is not done.
 - A4-1 / A4-2 are not measured on recorded video.
 
@@ -78,7 +79,8 @@ A gripper joint in `safety.safe_pose` is refused at start: the defined behaviour
 3. Start is seeded from measured gripper feedback, never from a configured state. Not met (F4).
 4. `q_open` / `q_closed` margins come from measured hard stops, and a servo-side force / current limit is set.
    Not met (F5: simulation-model bounds only).
-5. C++ parity: the C++ app implements the gripper including the freeze, or refuses `gripper.enabled`. Not met (F2).
+5. C++ parity: the C++ app implements the gripper including the freeze, or refuses `gripper.enabled`. The refusal is in place
+   (C++ refuses to start); the gripper itself is not ported (F2).
 6. The conflict between the gripper being deliberately absent from `safe_pose` and the Dynamixel publisher's joint
    coverage is resolved (reviewer's condition; its exact form is set by that review). Not met.
 7. The UI shows the gripper state from the acknowledged (sent / fed-back) state, not the operator's hand. Not met.
