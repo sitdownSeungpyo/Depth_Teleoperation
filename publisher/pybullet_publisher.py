@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 class PyBulletPublisher(InterpolatingPublisherBase):
     """URDF 모델을 PyBullet에 로드 + JointCommand → setJointMotorControl2."""
 
+    ALLOWS_OBSERVER = True  # simulator: the WP1 recorder may observe set_target
+
     def __init__(
         self,
         urdf_path: Path,

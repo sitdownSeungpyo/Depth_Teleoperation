@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 class MuJoCoPublisher(InterpolatingPublisherBase):
     """MJCF/URDF 모델을 MuJoCo에 로드 + JointCommand → data.ctrl + mj_step."""
 
+    ALLOWS_OBSERVER = True  # simulator: the WP1 recorder may observe set_target
+
     def __init__(
         self,
         model_path: Path,
@@ -39,6 +41,14 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
         self._actuator_idx: dict[str, int] = {}
         self._sim_lock = threading.Lock()
         self._steps_per_emit: int = 1  # set after model load: real-time / timestep ratio
+        # WP1 recorder: qpos copied at the end of _emit (under _sim_lock) when
+        # enable_state_cache() was called; off by default (_emit unchanged
+        # apart from one bool check). The recorder reads only this reference
+        # and never calls current_joint_state() (which takes _sim_lock).
+        self._state_cache_on = False
+        self._state_cache: tuple[float, dict[str, float]] | None = None
+        self._qpos_addrs: tuple[Any, tuple[tuple[str, int], ...]] | None = None
+        self.state_cache_errors = 0
 
     def _load(self) -> None:
         import mujoco
@@ -112,6 +122,47 @@ class MuJoCoPublisher(InterpolatingPublisherBase):
                         self._viewer.sync()
                 except Exception as exc:  # noqa: BLE001
                     log.debug("viewer.sync failed: %s", exc)
+            if self._state_cache_on:
+                # Recording only: never lets an error reach _emit (a raise here
+                # would fault the publisher -> E-stop). On error: counted, cache off.
+                try:
+                    # Stamped AFTER stepping: the host time the stepped qpos was
+                    # copied (it is the state one emit period of sim time after
+                    # this tick's command was applied).
+                    self._state_cache = (self._clock(), self._read_qpos_locked())
+                except Exception:  # noqa: BLE001
+                    self.state_cache_errors += 1
+                    self._state_cache_on = False
+                    self._state_cache = None
+                    log.exception("MuJoCo state cache failed; disabled for this run "
+                                  "(recording continues without measured state)")
+
+    def enable_state_cache(self) -> None:
+        """Copy the joint positions at the end of every _emit (WP1 recorder,
+        ``state_source="measured_sim"``). Call before start()."""
+        self._state_cache_on = True
+
+    def cached_joint_state(self) -> tuple[float, dict[str, float]] | None:
+        """(publisher-clock time the qpos was copied, after stepping; joint
+        positions) of the last _emit with the cache enabled, or None. Takes no
+        lock (one reference read). None after a cache error (cache disabled)."""
+        return self._state_cache
+
+    def _read_qpos_locked(self) -> dict[str, float]:
+        """Canonical joint name -> qpos. _sim_lock held."""
+        addrs = self._qpos_addrs
+        if addrs is None or addrs[0] is not self._model:
+            mujoco = self._mj
+            table = []
+            for j in range(self._model.njnt):
+                jname = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, j)
+                if jname is None:
+                    continue
+                canonical = jname[:-6] if jname.endswith("_joint") else jname
+                table.append((canonical, int(self._model.jnt_qposadr[j])))
+            addrs = self._qpos_addrs = (self._model, tuple(table))
+        qpos = self._data.qpos
+        return {name: float(qpos[a]) for name, a in addrs[1]}
 
     @property
     def actuator_names(self) -> list[str]:

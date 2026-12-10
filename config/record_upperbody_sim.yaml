@@ -1,0 +1,37 @@
+# Recording profile for app/main.py (--record), simulator only: webcam / video input
+# (config/webcam.yaml), Mode A (the only mode app/main.py runs) computed for the
+# upperbody_sim kinematics, so the robot recorded is upperbody_sim (registry: sim_only)
+# and --publisher mujoco drives models/upperbody_sim.xml (check_publisher_model).
+#
+#   python -m app.main --config .\config\record_upperbody_sim.yaml --tracker video \
+#       --video clip.mp4 --publisher mock --allow-no-deadman --record     (arm: auto below)
+#   python -m app.main --config .\config\record_upperbody_sim.yaml --publisher mujoco \
+#       --deadman --record                                                (webcam, keys)
+#
+# G1 is NOT recordable through app/main.py: G1 needs Mode N (numerical IK) and
+# app/main.py runs Mode A only; config/g1.yaml under Mode A is refused at start (its
+# safe_pose penetrates the upperbody_sim collision model). See config/record_g1.yaml.
+include:
+  - webcam.yaml
+  - recorder.yaml
+
+retarget:
+  robot:
+    kinematics: upperbody_sim
+
+publisher:
+  mujoco:
+    model_path: ./models/upperbody_sim.xml
+
+recorder:
+  # Every joint Mode A sends (the SafetyLayer's accumulated sent pose), in dataset order.
+  joint_order: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow,
+                l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow,
+                torso_yaw, neck_yaw, head_pitch]
+  # Dataset joints: joint_order minus torso_yaw. Mode A computes torso_yaw, but
+  # models/upperbody_sim.xml has no such joint (the mujoco publisher ignores it), so it
+  # has no measured_sim state; it is still recorded in action.jsonl, and listed in each
+  # state line's "absent", but not exported.
+  export_joints: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow,
+                  l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow,
+                  neck_yaw, head_pitch]

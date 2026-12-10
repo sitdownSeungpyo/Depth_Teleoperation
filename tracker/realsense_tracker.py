@@ -115,6 +115,7 @@ class RealSenseTracker(PoseFrameTracker):
         self._depth_scale: float = 0.001
         self._intrinsics: Any = None
         self._hw_offset: float | None = None  # rs_hw_ts - perf_counter offset
+        self._bundle_seq = 0  # FrameBundle.frame_id, counted only while bundle_sink is set (WP1)
 
     def _open_pipeline(self) -> None:
         rs = _import_realsense()
@@ -283,7 +284,24 @@ class RealSenseTracker(PoseFrameTracker):
         _hw_ts_unused = self._convert_hw_ts(float(color_frame.get_timestamp()))
         ts = time.perf_counter()
 
-        return self._skeleton_from_color(color_image, depth_image, ts)
+        frame = self._skeleton_from_color(color_image, depth_image, ts)
+        if frame is not None and self.bundle_sink is not None:
+            # WP1 recorder only: librealsense reuses the frame buffers once the
+            # frameset is released, so the recorder gets copies (made after
+            # inference; nothing above changes). Not run on a real camera yet.
+            # Imported here so the RealSense import graph is unchanged when off.
+            from tracker.camera_source import FrameBundle
+
+            self._bundle_seq += 1
+            self._pending_bundle = FrameBundle(
+                frame_id=self._bundle_seq,
+                ts=ts,
+                color_bgr=np.array(color_image, copy=True),
+                depth_u16=np.array(depth_image, copy=True),
+                intrinsics=self._intr_params,
+                depth_scale=self._depth_scale,
+            )
+        return frame
 
     def _run(self) -> None:
         rs = _import_realsense()

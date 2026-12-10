@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
@@ -66,6 +66,15 @@ class PoseFrameTracker:
         # Most recent raw body detection (bbox + wrist image coords) for monitors.
         self._latest_detection: Any = None
         self._last_mp_timestamp_ms: int = 0  # body backends in VIDEO mode need monotonic ts
+        # WP1 recorder (EXTENSION_SPEC WP1 §6): when set, the capture half puts
+        # the FrameBundle of each published SkeletonFrame in _pending_bundle and
+        # _publish hands it to this sink inside the same lock section as the
+        # frame (bundle.ts == frame.timestamp). None (default): no bundle is
+        # built or copied and _publish is unchanged apart from one None check.
+        # The sink must not block (the recorder only appends to its queue).
+        self.bundle_sink: Callable[[Any], None] | None = None
+        self._pending_bundle: Any = None
+        self.bundle_sink_errors = 0
 
     def latest(self) -> SkeletonFrame | None:
         with self._lock:
@@ -84,6 +93,15 @@ class PoseFrameTracker:
             elif self._reacquired_pending:
                 frame.operator_reacquired = True
             self._latest = frame
+            bundle = self._pending_bundle
+            if bundle is not None:
+                self._pending_bundle = None
+                sink = self.bundle_sink
+                if sink is not None:
+                    try:
+                        sink(bundle)
+                    except Exception:  # noqa: BLE001 - recording never stops tracking
+                        self.bundle_sink_errors += 1
 
     def latest_color(self) -> NDArray[np.uint8] | None:
         """Most recent BGR color frame (for live monitors). None until first capture."""

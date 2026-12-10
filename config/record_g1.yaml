@@ -1,0 +1,16 @@
+# Unitree G1 recorder settings for the Mode N (numerical IK) pipeline: TeleopStep(mode="numik")
+# + SafetyLayer + a simulator publisher (as tools/eval_video/run_eval.py builds it).
+#
+# NOT runnable with app/main.py --record: app/main.py runs Mode A only, and config/g1.yaml
+# under Mode A is refused at start (G1 safe_pose penetrates the upperbody_sim collision model
+# its Mode A kinematics name). A live Mode N entry point is not part of WP1; the recorder
+# itself is mode-agnostic (recorder.session.RecordingController(mode="numik")), tested with
+# this profile in tests/test_recorder_noninterference.py.
+include:
+  - g1.yaml
+  - recorder.yaml
+
+recorder:
+  # Mode N sends these 8 joints for G1 (config/g1.yaml robot.arms; no wrist / neck / torso).
+  joint_order: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow,
+                l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow]

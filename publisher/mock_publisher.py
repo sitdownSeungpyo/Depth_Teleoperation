@@ -11,6 +11,8 @@ from publisher.base import InterpolatingPublisherBase
 
 
 class MockPublisher(InterpolatingPublisherBase):
+    ALLOWS_OBSERVER = True  # simulator: the WP1 recorder may observe set_target
+
     def __init__(
         self,
         rate_hz: int = 100,

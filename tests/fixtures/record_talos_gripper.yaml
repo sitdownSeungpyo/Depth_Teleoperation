@@ -1,0 +1,16 @@
+# TEST PROFILE (kept out of config/: tests/test_gripper.py pins talos_gripper.yaml as the only
+# config/ profile with the gripper on). TALOS + gripper (WP4(a), config/talos_gripper.yaml) recorder settings, EXTENSION_SPEC R4-4:
+# the gripper joints are in joint_order, and every step of steps.jsonl carries the per-hand
+# normalised g (+ ratio, lost) under "gripper" (diagnostic sidecar).
+#
+# Mode N only (as config/record_g1.yaml): NOT runnable with app/main.py --record, which runs
+# Mode A only. Used by TeleopStep(mode="numik") pipelines; tested in
+# tests/test_recorder_noninterference.py and tests/test_recorder_review.py. Simulation only.
+include:
+  - ../../config/talos_gripper.yaml
+  - ../../config/recorder.yaml
+
+recorder:
+  # Mode N sends these 10 joints for TALOS with the gripper on (no wrist / neck / torso).
+  joint_order: [r_shoulder_pitch, r_shoulder_roll, r_shoulder_yaw, r_elbow, r_gripper,
+                l_shoulder_pitch, l_shoulder_roll, l_shoulder_yaw, l_elbow, l_gripper]

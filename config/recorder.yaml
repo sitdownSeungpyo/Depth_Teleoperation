@@ -1,0 +1,31 @@
+# WP1 demonstration recorder defaults (docs/EXTENSION_SPEC.md WP1, README "Demonstration
+# recording"). Included by the record_*.yaml profiles; a profile adds recorder.joint_order.
+# Used only with `python -m app.main ... --record` (simulator publishers only).
+#
+# PRIVACY: recordings contain the operator's camera image. They are written under `root`
+# on this machine only (recordings/ is gitignored); nothing uploads them.
+#
+# All values are PROPOSED (EXTENSION_SPEC WP1 §9), not measured: throughput, disk use and
+# queue high water on this PC are not measured yet (A1-5).
+recorder:
+  root: ./recordings          # relative = to the REPOSITORY root (gitignored recordings/), not the
+                              # current directory; <root>/<YYYYmmdd_HHMMSS>_<pid>/episode_<NNNNNN>/
+  fps: 30                     # dataset fps the exporter resamples to (Q2)
+  queue_frames: 256           # bounded hand-off; full -> drop newest and count (R1-3)
+  queue_bytes: 268435456      # image bundles waiting in the queue, bytes (256 MiB); over -> drop, count
+  jpeg_quality: 95            # color frames (cv2 JPEG)
+  max_stale_frac: 0.05        # exporter: episodes with more stale ticks are left out
+  min_episode_s: 2.0          # shorter episodes are marked too_short (left out by default)
+  collision_hold_abort_s: 1.0 # self-collision backstop holding an arm longer -> aborted
+  writer_join_timeout_s: 5.0  # shutdown flush bound; unfinished episodes stay incomplete
+  task: ""                    # LeRobot task string written to every episode
+  # arm: key -> the start key arms recording (needs --deadman for the hotkey backend);
+  # arm: auto -> armed at launch and again after every episode (no keys; unlabelled).
+  arm: key
+  # Must differ from each other and from the deadman (space), E-stop (esc) and reset (r)
+  # keys (refused at start otherwise). start toggles: idle -> armed -> (episode) -> stop.
+  keys:
+    start: n
+    label_success: y
+    label_fail: f
+    discard: x

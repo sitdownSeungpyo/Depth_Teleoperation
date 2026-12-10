@@ -406,6 +406,58 @@ only**):
 5. Gravity calibration for the camera mount (no IMU).
 6. A recorded risk decision by the owner.
 
+### Demonstration recording (simulation only, WP1)
+
+`--record` writes raw teleoperation episodes for later conversion to a LeRobot dataset
+(docs/EXTENSION_SPEC.md WP1, tools/dataset/README.md). Simulator publishers only (`mock`, `mujoco`,
+`pybullet`); every hardware publisher is refused before anything opens.
+
+```powershell
+# video file, no keys: episodes start on their own (recorder.arm auto) and stay unlabelled
+python -m app.main --config .\config\record_upperbody_sim.yaml --tracker video --video clip.mp4 `
+    --publisher mock --allow-no-deadman --record
+# webcam + MuJoCo, operator keys (start/stop n, label y / f / x discard; needs --deadman)
+python -m app.main --config .\config\record_upperbody_sim.yaml --publisher mujoco --deadman --record
+python tools\dataset\export_lerobot.py recordings --dry-run
+```
+
+- **Privacy**: episodes contain the operator's camera image. They are written under `recorder.root`
+  on this machine only; nothing uploads them. A relative `recorder.root` (default `./recordings`) is
+  resolved against the repository root, not the current directory, so it is always the gitignored
+  `recordings/`; an absolute root outside the repository is logged as not ignored.
+- **Safety-generated motion is not data**: each step records `ramping` / `held` (+ reason) /
+  `low_confidence` flags from the SafetyLayer's read-only accessors; a ramp to `safe_pose` aborts the
+  episode, and the exporter rejects ramping episodes and trims (start / end) or rejects (middle) held
+  steps (tools/dataset/README.md).
+- **What is recorded**: every command after the SafetyLayer (an observer on the publisher's `set_target`),
+  per-frame diagnostics (stage, raw / filtered targets, safety status), the observation state with an
+  explicit `state_source` (`measured_sim` = MuJoCo qpos; `commanded` = mock / pybullet, the command, never
+  presented as measured), color frames (JPEG), depth (16-bit PNG) only from a source with depth (RealSense;
+  webcam / video: `has_depth: false`, no zero images), and metadata (robot, profile / config sha256, git
+  commit, camera source, clock anchor).
+- **Episodes** follow the safety state: start on the first command frame with the deadman held, no E-stop,
+  no HOLD and calibration done (after the start key, or at once with `recorder.arm: auto`); end on the stop
+  key or a deadman release; abort on E-stop, HOLD, source loss, operator re-acquisition or a self-collision
+  hold longer than 1 s. Episodes shorter than 2 s are marked `too_short`.
+- **Never in the way of control**: the observer and the tracker's bundle sink only append to a bounded
+  queue (drop newest and count when full); encoding and disk I/O run on a writer thread; a writer error stops
+  recording only; shutdown waits at most `recorder.writer_join_timeout_s` (5 s) and leaves an unfinished
+  episode marked `incomplete`. Tests drive the same replay with recording off and on (normal, slow writer,
+  full queue, failing writer) and require bit-identical commands (host test, mock publisher).
+- **Limits**: `app/main.py` runs Mode A only, so the recorded robot is `upperbody_sim`
+  (`config/record_upperbody_sim.yaml`); Unitree G1 needs Mode N and is not recordable through the app yet
+  (`config/record_g1.yaml` is for Mode N pipelines). RealSense bundles (color + depth + intrinsics) are tested
+  with fake frames only. Throughput, disk use and queue high water over a long session are not measured
+  (A1-5). The LeRobot writer is unverified against lerobot (tools/dataset/README.md).
+- **Hardware recording: conditions (hardware-safety review, 2026-12-10) — none met, simulator only.**
+  Hardware publisher classes refuse an observer (`ALLOWS_OBSERVER`), and `--record` refuses every
+  non-sim publisher. Before any hardware recording: (1) a read-only SafetyLayer accessor for the pose
+  feedback it already read (the recorder must never read the bus); (2) the F1 / F3 / F5 fixes kept;
+  (3) non-interference shown on the real publisher class with a fake bus WITH the observer set;
+  (4) measured interpolation jitter and GIL contention with the writer under load (possibly a
+  separate writer process); (5) RealSense copy latency measured against the source timeout;
+  (6) a separate hardware-safety review.
+
 ### Apollo, Booster T1 and TALOS (simulation only)
 
 Three more upper-body models run through the numerical-IK path (Mode N) of the G1 profile. They are **simulation

@@ -594,8 +594,11 @@ def _build_safety(
     loop_dt: float,
     with_hotkey: bool,
     publisher_kind: str,
+    extra_keys: tuple[str, ...] = (),
 ) -> tuple[SafetyLayer, PynputHotkey | None, str]:
-    """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key)."""
+    """Build the SafetyLayer. Returns (safety, hotkey backend or None, reset key).
+    ``extra_keys``: further keys the hotkey backend listens to (the WP1
+    recorder keys, simulator runs only); empty = the keys as before."""
     reset_key = str(cfg["safety"].get("reset_key", "r"))
     # main.py runs Mode A (TeleopStep's default): with mock, the self-collision
     # backstop checks the Mode A kinematics model.
@@ -607,7 +610,7 @@ def _build_safety(
         )
     hotkey = (
         PynputHotkey(
-            [safety_cfg.deadman_key, safety_cfg.estop_key, reset_key],
+            [safety_cfg.deadman_key, safety_cfg.estop_key, reset_key, *extra_keys],
             deadman_key=safety_cfg.deadman_key,
             estop_key=safety_cfg.estop_key,
             reset_key=reset_key,
@@ -778,11 +781,19 @@ def run(
     dxl_jog: str | None = None,
     dxl_jog_scripted: bool = False,
     video: Path | None = None,
+    record: bool = False,
 ) -> dict[str, float]:
     # Before anything touches a device (camera, serial port).
     check_deadman_policy(publisher_kind, require_deadman)
     if tracker_kind is not None:
         check_source_policy(tracker_kind, publisher_kind)
+    rcfg: Any = None
+    if record:
+        from recorder.session import check_record_policy
+
+        check_record_policy(publisher_kind)  # simulator publishers only
+        if dxl_jog_scripted:
+            raise ValueError("--record cannot be combined with --dxl-jog-scripted")
     if dxl_jog is not None and publisher_kind != "dynamixel":
         raise ValueError("--dxl-jog requires --publisher dynamixel")
     if dxl_jog_scripted and dxl_jog is None:
@@ -809,6 +820,12 @@ def run(
         _apply_source_timeout(cfg, tracker_kind)
     if video is not None:
         cfg.setdefault("tracker", {}).setdefault("video", {})["path"] = str(video)
+    if record:
+        from recorder.session import check_record_keys, parse_recorder_config
+
+        # WP1 recorder config and key checks (R1-5, R1-10), before any device opens.
+        rcfg = parse_recorder_config(cfg)
+        check_record_keys(rcfg, cfg.get("safety") or {}, hotkeys=require_deadman)
     main_cfg = cfg.get("main", {})
     loop_rate = float(main_cfg.get("loop_rate_hz", 60))
     loop_dt = 1.0 / loop_rate
@@ -850,7 +867,8 @@ def run(
             check_source_timing(cfg, tracker_kind, loop_dt)
         publisher = _build_publisher(cfg, publisher_kind, dxl_jog)
         safety, hotkey, reset_key = _build_safety(
-            cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind
+            cfg, publisher, loop_dt, with_hotkey=require_deadman, publisher_kind=publisher_kind,
+            extra_keys=tuple(rcfg.keys.values()) if rcfg is not None and require_deadman else (),
         )
         reset_was_pressed = False
 
@@ -891,6 +909,14 @@ def run(
             "자동으로 rest pose 캡쳐 후 robot zero 로 매핑됩니다.",
             step.target_calib_frames / loop_rate,
         )
+        rec: Any = None
+        if rcfg is not None:
+            from recorder.session import setup_recording
+
+            # WP1: observer on publisher.set_target, tracker bundle sink, state source.
+            rec = setup_recording(cfg, rcfg, config_path, tracker_kind=tracker_kind,
+                                  tracker=tracker, publisher_kind=publisher_kind,
+                                  publisher=publisher, safety=safety, step=step, hotkey=hotkey)
 
         latencies: list[float] = []
         start = time.perf_counter()
@@ -931,7 +957,10 @@ def run(
     # Start-up is inside the try: a failed start (e.g. the publisher refusing,
     # after rolling back its own torque enables) still stops the safety layer /
     # publisher and the tracker in the finally block.
+    rec_summary: dict[str, float] = {}
     try:
+        if rec is not None:
+            rec.recorder.start()  # session directory + writer thread
         tracker.start()
         safety.start()
         pump.start()
@@ -955,12 +984,16 @@ def run(
                     raise stream_error[0]
                 break  # end of a non-looping replay
             reset_was_pressed = _poll_reset_key(safety, hotkey, reset_key, reset_was_pressed)
-            step.on_source_timeout(now)
+            lost = step.on_source_timeout(now)
+            if rec is not None and (lost is not None or frame is None):
+                rec.tick(now, lost, None)  # WP1: never raises
             if frame is None:
                 continue
             res = step.on_frame(
                 frame, now=now, gravity_up=resolve_gravity_up(tracker, gravity_up)
             )
+            if rec is not None:
+                rec.tick(now, res, frame)
             if post_calib_start is None and res.calibration_done is not None:
                 post_calib_start = time.perf_counter()
             if res.stage != "cmd":
@@ -1007,11 +1040,16 @@ def run(
         try:
             safety.stop()
         finally:
-            tracker.stop()
-            if pump.ident is not None:
-                pump.join(timeout=2.0)
-                if pump.is_alive():
-                    log.error("tracker pump thread did not stop within 2 s")
+            try:
+                tracker.stop()
+                if pump.ident is not None:
+                    pump.join(timeout=2.0)
+                    if pump.is_alive():
+                        log.error("tracker pump thread did not stop within 2 s")
+            finally:
+                if rec is not None:
+                    # Ends an open episode ("shutdown"), flushes with a bounded wait.
+                    rec_summary = rec.close(time.perf_counter())
 
     end = time.perf_counter()
     base = post_calib_start if post_calib_start is not None else start
@@ -1021,7 +1059,12 @@ def run(
         "rate_hz": frame_count / elapsed,
         "latency_p95_s": _percentile(latencies, 95),
         "latency_p50_s": _percentile(latencies, 50),
+        **rec_summary,
     }
+    if rec_summary:
+        print(f"recorder: episodes={rec_summary['rec_episodes']:.0f} "
+              f"dropped={rec_summary['rec_dropped']:.0f} "
+              f"flushed={'yes' if rec_summary['rec_flushed'] else 'NO'}")
     print(
         f"frames={summary['frames']:.0f} "
         f"rate={summary['rate_hz']:.1f} Hz "
@@ -1078,8 +1121,17 @@ def main() -> None:
         help="with --dxl-jog: ignore tracking (no camera); JOINT follows a fixed sine "
              "(amplitude 0.15 rad, peak 0.24 rad/s) while the deadman is held",
     )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="WP1 demonstration recorder (simulator publishers only): raw episodes under "
+             "recorder.root (default ./recordings, gitignored; contains the operator's camera "
+             "image, never uploaded). Needs a recorder: section with joint_order in --config",
+    )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
+    if args.record and args.publisher not in SIM_PUBLISHERS:
+        parser.error(f"--record is simulator-only; refused with --publisher {args.publisher}")
     if args.publisher not in SIM_PUBLISHERS:
         if args.allow_no_deadman:
             parser.error(f"--allow-no-deadman is simulator-only; refused with --publisher "
@@ -1132,6 +1184,7 @@ def main() -> None:
         dxl_jog=args.dxl_jog,
         dxl_jog_scripted=args.dxl_jog_scripted,
         video=args.video,
+        record=args.record,
     )
 
 
