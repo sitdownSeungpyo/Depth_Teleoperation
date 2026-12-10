@@ -28,12 +28,37 @@ import hashlib
 import json
 import logging
 import math
+import os
 import platform
 import sys
 import tempfile
 from pathlib import Path
 
-import numpy as np
+_BLAS_THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _pin_blas_threads() -> None:
+    """Force single-thread BLAS. Must run before numpy's first import.
+
+    The BLAS thread count changes reduction order, which moves results by ~1e-10
+    (Apollo self-collision avoidance) against the 1e-12 golden tolerance, so a
+    caller that forgot OPENBLAS_NUM_THREADS=1 got a false `--check` mismatch.
+    """
+    if "numpy" in sys.modules:
+        raise RuntimeError(
+            "gen_golden.py: numpy was imported before BLAS threads could be pinned to 1; "
+            "import this script before numpy (or set OPENBLAS_NUM_THREADS/OMP_NUM_THREADS/"
+            "MKL_NUM_THREADS=1 in the environment)")
+    for var in _BLAS_THREAD_VARS:
+        old = os.environ.get(var)
+        if old is not None and old != "1":
+            print(f"warning: gen_golden.py overriding {var}={old!r} -> '1'", file=sys.stderr)
+        os.environ[var] = "1"
+
+
+_pin_blas_threads()
+
+import numpy as np  # noqa: E402
 
 # repo root = cpp/tools/golden/ -> up 3
 ROOT = Path(__file__).resolve().parents[3]
@@ -1969,6 +1994,7 @@ def main() -> int:
     # input, E-stop, missing slew reference ...) while the scripted scenarios run;
     # they are pinned behaviour, not generator errors (those raise).
     logging.disable(logging.CRITICAL)
+    print("BLAS threads: " + ", ".join(f"{v}={os.environ[v]}" for v in _BLAS_THREAD_VARS))
     if args.check:
         return check(args.data_dir)
     manifest = write_all(args.data_dir, generate_all())
